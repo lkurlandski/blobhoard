@@ -52,6 +52,7 @@ wheel = [
 sdist = [
     "blobhoard-*/PKG-INFO",
     "blobhoard-*/pyproject.toml",
+    "blobhoard-*/pyproject.toml.orig",  # newer uv_build keeps the original next to its normalized copy
     "blobhoard-*/README.md",
     "blobhoard-*/LICENSE",
     "blobhoard-*/src/blobhoard/*",
