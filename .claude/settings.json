@@ -13,7 +13,7 @@
       "Bash(git diff:*)",
       "Bash(git log:*)"
     ],
-    "deny": [
+    "ask": [
       "Bash(uv run python release/publish.py:*)",
       "Bash(git push:*)"
     ]
