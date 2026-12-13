@@ -1,0 +1,87 @@
+[project]
+name = "blobhoard"
+version = "0.1.0.dev0"
+description = "A sharded, content-addressed store for large binary objects on parallel filesystems."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Luke Kurlandski" }]
+classifiers = [
+    "Development Status :: 1 - Planning",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+    "Intended Audience :: Science/Research",
+    "Topic :: System :: Archiving",
+]
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.100",
+    "pre-commit>=4.0",
+    "pytest>=8.3",
+    "ruff>=0.12",
+    "ty>=1.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.11,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "blobhoard"
+module-root = "src"
+# The sdist gets the package, the tests and the top-level public files; nothing else.
+source-include = ["tests/**"]
+source-exclude = ["**/__pycache__/**", "**/*.pyc"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "SIM", "RUF", "C4", "PT", "PTH", "PL", "TID", "N", "S", "BLE", "A",
+]
+ignore = [
+    "PLR2004", # magic numbers are normal in format code (offsets, sizes)
+    "PLR0913", # argument counts are reviewed by hand
+    "S101",    # assert is fine; tests rely on it and the library uses it for invariants only
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "PLR"]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.ty.environment]
+python-version = "3.12"
+extra-paths = ["tests"]
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.pytest.ini_options]
+minversion = "8.3"
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+xfail_strict = true
+filterwarnings = ["error"]
+markers = [
+    "slow: long-running tests (large objects); skipped unless --run-slow is given",
+    "real_data: benchmarks on a real dataset; needs BLOBHOARD_REAL_DATA=<path>",
+]

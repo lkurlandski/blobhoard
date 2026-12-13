@@ -1,0 +1,25 @@
+# Runs on the dev branch only; this file is not exported to main.
+# Checks the release tooling, then exports the public tree, builds the sdist and wheel,
+# scans everything for private artifacts and runs the tests inside the export.
+name: Release guard
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --frozen
+      - run: uv run --frozen ty check --config-file release/ty.toml
+      - run: uv run --frozen pytest release/tests
+      - run: uv run --frozen python release/export.py --list
+      - run: uv run --frozen python release/guard.py
