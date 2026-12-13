@@ -23,7 +23,9 @@
 ## Riskiest assumptions, ranked (revised)
 
 1. **R1: chunk-shuffled reads (64 MiB, many shards) stream at >= WebDataset throughput on
-   Lustre/GPFS, including disk-backed storage.** Test first: Milestone 1 spike.
+   Lustre/GPFS, including disk-backed storage.** Mitigated by design: chunk size and window are
+   user-tunable, so a wrong default is cheap to fix. Measured in the benchmark milestone
+   (spike deprioritized by the user, 2026-12-13).
 2. **R2: chunk shuffle over a random layout is close enough to IID** (B9). If not: smaller
    chunks, bigger windows, or exact shuffle as default on flash.
 3. **R3: catalog at 10^9 records.** Newest-wins lookups over several SQLite files, merge time of

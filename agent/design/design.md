@@ -457,11 +457,10 @@ Everything else (SQLite, hashing, CRC-32, mmap, threads, argparse) is in the sta
 
 Each milestone ends with its tests passing and is usable on its own.
 
-1. **Format core and the streaming spike.** `_zip`, `_zstd`, `_index`, `_shard`; round trips;
-   conformance against `zipfile`, `unzip`, `7z`, `bsdtar` (from the probe in
-   `agent/notes/zip-tool-probe.py`). A spike on a real parallel filesystem measuring sequential,
-   chunk-shuffled and exact-shuffled reads (throughput and IID quality) before the stream API is
-   built on it.
+1. **Format core.** `_zip`, `_zstd`, `_index`, `_shard`; round trips; conformance against
+   `zipfile`, `unzip`, `7z`, `bsdtar` (from the probe in `agent/notes/zip-tool-probe.py`).
+   (A streaming spike on a parallel filesystem was considered here and deprioritized: chunk size
+   and window are user-tunable, so their defaults are settled by the benchmarks in milestone 7.)
 2. **Store.** Snapshots, catalog files, `create`/`open`/`Writer`/`get`/`read`/`open`/`view`/
    `copy_to`, random placement, lock and commit protocol, dedup, deletes. Crash-injection tests.
 3. **Maintenance and integrity.** Merge policy, `optimize`, `reshuffle`, compaction, GC,

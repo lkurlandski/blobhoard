@@ -10,8 +10,21 @@
     (pre-review recommendations; superseded where decisions say so), `phase1-capabilities.md`,
     `zip-tool-probe.{md,py}`.
   - Decisions #11-#27 accepted by the user (2026-12-13).
-- **Next: Milestone 1** (format core + streaming spike on a real parallel filesystem). First
-  step: add `numpy` and `backports.zstd; python_version < "3.14"` (#21).
+- **Phase 1 committed** on `dev` (99c0919), not pushed.
+- **Next session: Milestone 1, format core** (agreed 2026-12-13; see design.md §8.3):
+  1. Add `numpy` and `backports.zstd; python_version < "3.14"` (#21); `uv lock`; decision entry.
+  2. `_zip.py`, `_zstd.py` (seekable frames, range decode), `_shard.py` (streaming writer with
+     dedup roll-back and header patching; pread/mmap reader), `_index.py` (lookup, chunk
+     table, merge, rebuild from shards). Property-based round trips; bounded-memory tests.
+  3. Conformance tests from `agent/notes/zip-tool-probe.py` against `zipfile`, `unzip`, `7z`,
+     `bsdtar` (skip tools that are missing); expectations per FORMAT.md §5.7.
+  4. Optional: draft an upstream CPython report on `zipfile` reading only the first frame of
+     multi-frame zstd members.
+  5. `/check` and `/guard`, then stop for review.
+- **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
+  size is user-tunable, so the 64 MiB default is not a design risk; measure it later in the
+  benchmark milestone. Not part of Milestone 1.
+- Nothing is pushed yet; `git push` always needs the user's approval.
 
 ## Where Phase 0 differs from the kickoff brief (user decisions)
 
