@@ -10,7 +10,7 @@ feature must trace back to a concrete problem we solve better; otherwise cut it 
 
 Work proceeds in phases (0: setup, 1: design, then implementation milestones).
 **Stop at the end of each phase and wait for the user's review.** No library code until the
-Phase 1 design is approved. Current phase and plans: `agent/plans/`. Decisions: `agent/decisions.md`.
+Phase 1 design is approved. Current phase: `agent/plans/status.md`; the full brief: `agent/plans/kickoff.md`. Decisions: `agent/decisions.md`.
 
 ## Public/private boundary (most important rule)
 
