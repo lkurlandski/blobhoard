@@ -1,10 +1,17 @@
 # Status
 
 - **Phase 0 (setup): done and approved, 2026-12-13.**
-- **Phase 1 (design): next.** Follow `kickoff.md` sections "Background" and "Phase 1".
-  Deliverables: public `docs/design.md`, `docs/FORMAT.md`, API stubs; dev-only analysis in
-  `agent/` (competitive analysis, re-evaluation of brainstormed ideas, capability
-  classification, open questions, ranked riskiest assumptions). Then stop for review.
+- **Phase 1 (design): complete pending the user's final look at the revised documents
+  (2026-12-13).** Three review rounds (`agent/notes/phase1-review-{1,2,3}.md`); all open
+  questions resolved (`agent/notes/phase1-questions-and-risks.md`).
+  - Design (dev-only per #23): `agent/design/design.md`, `agent/design/FORMAT.md`,
+    `agent/design/api/blobhoard/{__init__,torch}.pyi`.
+  - Analysis: `agent/notes/phase1-competitive-analysis.md`, `phase1-reevaluation.md`
+    (pre-review recommendations; superseded where decisions say so), `phase1-capabilities.md`,
+    `zip-tool-probe.{md,py}`.
+  - Decisions #11-#27 accepted by the user (2026-12-13).
+- **Next: Milestone 1** (format core + streaming spike on a real parallel filesystem). First
+  step: add `numpy` and `backports.zstd; python_version < "3.14"` (#21).
 
 ## Where Phase 0 differs from the kickoff brief (user decisions)
 
@@ -16,9 +23,9 @@
 - PyPI trusted publishing via `.github/workflows/publish.yml` on `v*` tags; the pending
   publisher and the `pypi` environment are configured.
 
-## Open items going into Phase 1
+## Notes for Phase 1 review
 
-- zstd: recommended as a required dependency (default codec, readers must support it) but to
-  be argued with measurements in the design; not added yet.
-- NumPy: expected, not added yet.
-- No release has been cut; `main` does not exist yet, and `publish.py` has not run end to end.
+- `agent/design/api/blobhoard/torch.pyi` imports torch, so `ty check` can only check
+  `agent/design/api/blobhoard/__init__.pyi` (passes) until torch is a dev dependency.
+- Some competitor facts are from memory, not yet measured; the analysis marks web-checked
+  ones with [w]. Public claims in design.md §4 are all tied to benchmarks/tests.

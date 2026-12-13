@@ -1,0 +1,558 @@
+"""Proposed public API of blobhoard (design draft, not implemented).
+
+A store holds large binary objects in a few big ZIP shards on a shared filesystem. Objects are
+identified by the SHA-256 of their content (``Digest``) and found by user keys (``str``)
+recorded in a catalog together with typed metadata columns.
+
+Quick tour::
+
+    import blobhoard
+
+    # Create a store and ingest a batch.
+    store = blobhoard.create("/lustre/proj/hoard", schema={"label": int, "source": str})
+    with store.writer() as w:
+        for path in sorted(Path("/data/raw").rglob("*.bin")):
+            w.put(path, key=str(path.relative_to("/data/raw")), meta={"label": 0, "source": "raw"})
+    # Leaving the block commits snapshot 2 atomically; readers see all of it or none.
+
+    # Read.
+    store = blobhoard.open("/lustre/proj/hoard")
+    data = store.get("a/b/c.bin")  # whole object as bytes
+    header = store.read("a/b/c.bin", 0, 4096)  # byte range, also inside compressed objects
+    store.copy_to("ckpt/step-1000.pt", "/tmp/step-1000.pt")  # stream a 40 GB object to disk
+    with store.open("video/0001.mp4") as f:  # seekable file object
+        f.seek(1 << 30)
+        chunk = f.read(1 << 20)
+
+    # Select once, save, stream many times.
+    sel = store.select("label = ? AND size > ?", (3, 1 << 20))
+    parts = sel.split({"train": 0.9, "val": 0.1}, seed=0)
+    parts["train"].save("/lustre/proj/train.sel", columns=["label"])
+    train = blobhoard.Selection.load(store, "/lustre/proj/train.sel")
+    for item in store.stream(train, seed=0, epoch=0):
+        consume(item.columns["label"], item.read())
+"""
+
+import os
+from collections.abc import Buffer, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from types import TracebackType
+from typing import IO, BinaryIO, Literal, Self, TypedDict, override
+
+__version__: str
+
+type MetaValue = int | float | str | bytes | None
+"""A value of a user metadata column."""
+
+type ColumnType = type[int] | type[float] | type[str] | type[bytes]
+"""Python types allowed in a schema; they map to SQLite INTEGER, REAL, TEXT and BLOB."""
+
+type Source = Buffer | BinaryIO | os.PathLike[str]
+"""What ``Writer.put`` accepts: bytes-like data, a readable binary file, or a path."""
+
+# ----------------------------------------------------------------------------------------------
+# Identity
+# ----------------------------------------------------------------------------------------------
+
+class Digest:
+    """SHA-256 digest of an object's original content: the identity of the content.
+
+    Methods that take a ``Ref`` interpret a ``str`` as a user key and a ``Digest`` as content
+    identity, so there is never any doubt about which one is meant.
+
+    >>> d = Digest.from_hex("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+    >>> d.hex()[:8]
+    '9f86d081'
+    """
+
+    def __init__(self, raw: bytes, /) -> None:
+        """Wrap 32 raw digest bytes. Raises ``ValueError`` for any other length."""
+    @classmethod
+    def from_hex(cls, text: str, /) -> Self: ...
+    @classmethod
+    def of(cls, data: Buffer, /) -> Self:
+        """Compute the digest of in-memory data."""
+    def hex(self) -> str: ...
+    def __bytes__(self) -> bytes: ...
+    @override
+    def __eq__(self, other: object, /) -> bool: ...
+    def __lt__(self, other: Self, /) -> bool: ...
+    @override
+    def __hash__(self) -> int: ...
+
+type Ref = str | Digest
+"""A user key (``str``) or a content digest (``Digest``)."""
+
+@dataclass(frozen=True, slots=True)
+class ObjectInfo:
+    """Location and size of one stored object, plus the record when looked up by key."""
+
+    digest: Digest
+    size: int
+    """Original size in bytes."""
+    stored_size: int
+    """Bytes occupied in the shard (after compression, without headers)."""
+    compressed: bool
+    key: str | None
+    """The key used for the lookup; ``None`` when looked up by digest."""
+    meta: Mapping[str, MetaValue] | None
+    """The record's metadata columns; ``None`` when looked up by digest."""
+
+# ----------------------------------------------------------------------------------------------
+# Opening and creating
+# ----------------------------------------------------------------------------------------------
+
+def create(
+    path: str | os.PathLike[str],
+    *,
+    schema: Mapping[str, ColumnType] | None = None,
+    indexed: Sequence[str] = (),
+) -> Store:
+    """Create an empty store at ``path`` (which must not exist) and open it.
+
+    ``schema`` declares typed, nullable metadata columns. ``indexed`` names columns that get
+    an SQL index, which speeds up ``select`` filters on them.
+
+    Raises ``FileExistsError`` if ``path`` exists.
+    """
+
+def open(  # noqa: A001 - mirrors builtins.open on purpose, as tarfile.open and zipfile do
+    path: str | os.PathLike[str],
+    *,
+    snapshot: int | None = None,
+    verify_reads: bool = False,
+) -> Store:
+    """Open a store for reading at its newest snapshot, or at ``snapshot``.
+
+    Opening costs a handful of metadata operations whatever the store's size: the descriptor,
+    one listing of ``snapshots/``, the manifest and its index files. Shards are opened lazily.
+
+    With ``verify_reads=True`` every whole-object read also checks the SHA-256.
+
+    The returned ``Store`` may be created before ``fork``; each process reopens its own file
+    handles on first use. It pickles by path and snapshot number.
+    """
+
+# ----------------------------------------------------------------------------------------------
+# Store (read side)
+# ----------------------------------------------------------------------------------------------
+
+class Store:
+    """A read-only view of one snapshot of a store. Thread-safe."""
+
+    @property
+    def path(self) -> str: ...
+    @property
+    def snapshot(self) -> int:
+        """The snapshot this view reads. It does not change until ``refresh``."""
+    @property
+    def schema(self) -> Mapping[str, ColumnType]: ...
+    def refresh(self) -> bool:
+        """Move to the newest snapshot. Returns ``True`` if it changed."""
+    def snapshots(self) -> list[SnapshotInfo]:
+        """All retained snapshots, oldest first."""
+
+    # Lookup ---------------------------------------------------------------------------------
+
+    def __len__(self) -> int:
+        """Number of records (keys)."""
+    def __contains__(self, ref: object, /) -> bool: ...
+    def stat(self, ref: Ref, /) -> ObjectInfo:
+        """Size, location and metadata. Raises ``KeyError`` if absent."""
+    def meta(self, key: str, /) -> Mapping[str, MetaValue]: ...
+    def keys(self, digest: Digest, /) -> list[str]:
+        """All keys whose content is ``digest`` (more than one after deduplication)."""
+
+    # Reading --------------------------------------------------------------------------------
+
+    def get(self, ref: Ref, /) -> bytes:
+        """The whole object. One ``pread`` for uncompressed objects.
+
+        Holds the object in memory: for objects that may not fit, use ``open`` or ``copy_to``.
+        """
+    def read(self, ref: Ref, offset: int, size: int, /) -> bytes:
+        """Bytes ``[offset, offset + size)`` of the object, clipped to its end.
+
+        For compressed objects only the zstd frames that overlap the range are read and
+        decompressed (frames are 2 MiB by default).
+        """
+    def readinto(self, ref: Ref, buffer: Buffer, /, offset: int = 0) -> int:
+        """Read into a caller-provided writable buffer (for example a pinned tensor)."""
+    def view(self, ref: Ref, /) -> memoryview:
+        """Zero-copy read-only view of an uncompressed object, backed by ``mmap``.
+
+        Raises ``ValueError`` for compressed objects. With the default 4 KiB alignment the view
+        starts on a page boundary, so ``numpy.frombuffer`` works with any dtype.
+        The view keeps the shard mapped until it is released.
+        """
+    def open(self, ref: Ref, /) -> ObjectReader:
+        """A seekable, read-only binary file object for the object. Memory use is bounded by
+        one zstd frame regardless of object size."""
+    def copy_to(self, ref: Ref, dest: str | os.PathLike[str] | IO[bytes], /) -> int:
+        """Stream the object to a path or writable file. Returns the number of bytes."""
+
+    # Selection and streaming ----------------------------------------------------------------
+
+    def select(
+        self,
+        where: str | None = None,
+        params: Sequence[MetaValue] | Mapping[str, MetaValue] = (),
+        *,
+        keys: Iterable[str] | None = None,
+    ) -> Selection:
+        """Select records by an SQL ``WHERE`` fragment over ``key``, ``size`` and the schema
+        columns, and/or by an explicit list of keys.
+
+        >>> sel = store.select("source = :src AND size < :max", {"src": "web", "max": 1 << 30})
+
+        Parameters are always bound, never interpolated. The catalog is opened read-only, so a
+        fragment cannot modify the store.
+        """
+    def all(self) -> Selection:
+        """Every record of the snapshot."""
+    def stream(
+        self,
+        selection: Selection | None = None,
+        *,
+        shuffle: Literal["chunks", "exact", "none"] = "chunks",
+        seed: int = 0,
+        epoch: int = 0,
+        rank: int | None = None,
+        world_size: int | None = None,
+        worker: int | None = None,
+        num_workers: int | None = None,
+        uneven: Literal["truncate", "repeat", "allow"] = "truncate",
+        window: int = 16,
+        prefetch_bytes: int = 256 << 20,
+    ) -> Stream:
+        """Iterate over a selection (default: all records), partitioned and shuffled.
+
+        The order is a pure function of (selection, seed, epoch, rank, world_size, worker,
+        num_workers): rerunning with the same arguments yields the same items.
+
+        Partitioning: ``rank``/``world_size`` default to the ``RANK``/``WORLD_SIZE`` environment
+        variables (else 0/1); ``worker``/``num_workers`` default to a single worker. The PyTorch
+        adapter fills them in from ``torch.distributed`` and ``get_worker_info``.
+
+        ``shuffle="chunks"`` (default) visits the store's chunks (about 64 MiB of physically
+        adjacent objects, each read with one request) in a random order and mixes the objects of
+        ``window`` consecutive chunks. The writer places objects randomly, so this gives near-IID
+        items at sequential-read speed. ``"exact"`` is a uniform permutation of all objects at
+        one read per object; ``"none"`` reads in physical order. No object data is buffered for
+        shuffling, so memory stays at ``prefetch_bytes`` whatever the object size.
+
+        ``uneven`` decides what happens when the selection doesn't divide evenly between ranks:
+        ``"truncate"`` drops the excess so every rank yields the same count (safe for
+        collective operations), ``"repeat"`` pads with items from the start, ``"allow"`` does
+        neither.
+        """
+    def verify(
+        self, level: Literal["quick", "structure", "full"] = "quick", *, jobs: int = 1
+    ) -> VerifyReport:
+        """Check the snapshot.
+
+        ``quick``: every referenced file exists with the expected size; index trailers hash
+        correctly. ``structure``: also compares every shard's central directory with the
+        index. ``full``: also reads and hashes every object.
+        """
+    def writer(
+        self,
+        *,
+        on_conflict: Literal["error", "replace", "skip"] = "error",
+        compression_level: int = 3,
+        shard_size: int = 2 << 30,
+        chunk_size: int = 64 << 20,
+        alignment: int = 4096,
+        expected_bytes: int | None = None,
+        max_open_shards: int = 256,
+        seed: int | None = None,
+        commit_every: int | None = None,
+        threads: int | None = None,
+        break_stale_lock: bool = False,
+        message: str = "",
+    ) -> Writer:
+        """Start writing a new snapshot based on this one (take the writer lock).
+
+        ``on_conflict`` decides what ``put`` does when a key exists with *different* content
+        (same content is always a no-op).
+
+        Placement: objects are spread at random over ``ceil(expected_bytes / shard_size)`` open
+        shards (16 if ``expected_bytes`` is not given; at most ``max_open_shards``), so every
+        shard is a random sample of the batch. ``seed`` makes placement reproducible.
+        ``alignment`` (a power of two up to 32 KiB) aligns object data in the shards;
+        ``chunk_size`` is the streaming read unit recorded in the index.
+
+        ``commit_every`` (bytes) publishes intermediate
+        snapshots during a long ingest, so an interruption loses at most that much work.
+        ``threads`` hashes and compresses objects in parallel (default: CPU count, max 16).
+
+        Raises ``LockedError`` if another writer holds the lock.
+        """
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None
+    ) -> None: ...
+
+@dataclass(frozen=True, slots=True)
+class SnapshotInfo:
+    number: int
+    parent: int | None
+    created: str
+    objects: int
+    records: int
+    stored_bytes: int
+    message: str
+
+class ObjectReader(BinaryIO):
+    """Seekable read-only file object over one stored object (see ``Store.open``)."""
+
+    @property
+    def digest(self) -> Digest: ...
+    @property
+    def size(self) -> int: ...
+
+# ----------------------------------------------------------------------------------------------
+# Writer
+# ----------------------------------------------------------------------------------------------
+
+class Writer:
+    """Adds, replaces and deletes records; publishes them as one new snapshot.
+
+    Changes are invisible to readers until ``commit``. Using the writer as a context manager
+    commits on normal exit and aborts (discarding everything since the last commit) on an
+    exception. There is at most one writer per store.
+    """
+
+    def put(
+        self,
+        source: Source,
+        *,
+        key: str | None = None,
+        meta: Mapping[str, MetaValue] | None = None,
+        compress: bool | None = None,
+    ) -> Digest:
+        """Store one object and its record.
+
+        ``source`` is read once, in chunks, so objects larger than memory are fine. ``key``
+        defaults to the hex digest. Content already in the store is not written again.
+        ``compress=None`` compresses with zstd unless the first frame saves less than 5%.
+        """
+    def put_many(
+        self,
+        items: Iterable[tuple[str | None, Source, Mapping[str, MetaValue] | None]],
+        *,
+        skip_existing_keys: bool = False,
+    ) -> int:
+        """``put`` each ``(key, source, meta)``, hashing and compressing in parallel.
+
+        With ``skip_existing_keys=True`` keys already present are skipped without reading their
+        source, which makes re-running an interrupted ingest cheap. Returns the number stored.
+        """
+    def ingest(self, source: IngestSource, *, skip_existing_keys: bool = True) -> int:
+        """Ingest from a directory, file list, tar/WebDataset shards or another store."""
+    def update_meta(self, key: str, meta: Mapping[str, MetaValue]) -> None: ...
+    def add_column(self, name: str, type_: ColumnType, *, indexed: bool = False) -> None: ...
+    def delete(self, key: str) -> None:
+        """Remove a record. The content is removed when no other key refers to it."""
+    def commit(self, message: str | None = None) -> int:
+        """Publish everything written so far as a new snapshot and return its number.
+
+        Raises ``ConcurrentCommitError`` if another writer published first (possible only if the
+        lock was broken); nothing is lost from the store, but this writer's changes are not
+        published.
+        """
+    def abort(self) -> None: ...
+    def optimize(
+        self,
+        *,
+        reshuffle: bool | Sequence[str] = False,
+        min_dead_fraction: float = 0.25,
+    ) -> int:
+        """Merge all index files into one and all catalog files into one, rewrite shards with
+        at least ``min_dead_fraction`` deleted bytes, merge undersized shards, and commit.
+        Returns the snapshot number. Recommended after any large ingest: the result is the
+        fastest layout for reading.
+
+        ``reshuffle=True`` also rewrites every shard into one random layout across all batches
+        (a full read and write of the data); a list of batch ids reshuffles only those. Use it
+        when batches differ systematically, for example data ingested class by class.
+
+        Commits also merge index and catalog files automatically when several of similar size
+        accumulate, so their number stays logarithmic in the store size without ``optimize``.
+        """
+    def gc(self, *, keep_snapshots: int = 2, keep_for_seconds: float = 86400.0) -> GcReport:
+        """Delete snapshots beyond the retention policy and files no retained snapshot uses.
+
+        A snapshot is kept if it is among the newest ``keep_snapshots`` *or* younger than
+        ``keep_for_seconds``, so readers that opened it recently keep working.
+        """
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None
+    ) -> None: ...
+
+class IngestSource:
+    """Where ``Writer.ingest`` reads from. Build one with the constructors below."""
+
+    @classmethod
+    def directory(
+        cls,
+        root: str | os.PathLike[str],
+        *,
+        pattern: str = "**/*",
+        key: Literal["relative", "digest"] = "relative",
+    ) -> Self:
+        """Every regular file under ``root``; keys are POSIX paths relative to ``root``."""
+    @classmethod
+    def files(cls, paths: Iterable[str | os.PathLike[str]], *, root: str | None = None) -> Self: ...
+    @classmethod
+    def tar(cls, paths: Iterable[str | os.PathLike[str]], *, webdataset: bool = False) -> Self:
+        """Members of tar files. With ``webdataset=True`` keys keep the WebDataset
+        ``<sample>.<ext>`` names so samples can be regrouped by key prefix."""
+    @classmethod
+    def store(cls, store: Store, selection: Selection | None = None) -> Self:
+        """Records (with metadata) from another store, without recompressing."""
+
+# ----------------------------------------------------------------------------------------------
+# Selection
+# ----------------------------------------------------------------------------------------------
+
+class Selection:
+    """A reproducible set of records of one snapshot.
+
+    Select once, stream many times: a query over an unindexed column of a 10^9-record catalog
+    can take minutes, so save the result with ``save`` and load it in every rank and job.
+    """
+
+    @property
+    def snapshot(self) -> int: ...
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[str]:
+        """Keys, in key order."""
+    def total_size(self) -> int: ...
+    def split(
+        self,
+        fractions: Mapping[str, float],
+        *,
+        seed: int = 0,
+        by: Literal["digest", "key"] | str = "digest",
+    ) -> dict[str, Selection]:
+        """Deterministic hash split. ``fractions`` must sum to 1.
+
+        ``by="digest"`` (default) puts identical content in the same part, so duplicates cannot
+        leak between train and test. ``by="key"`` or a column name (for example a group id)
+        splits by that value instead.
+        """
+    def sample(self, n: int | float, *, seed: int = 0) -> Selection:
+        """A seeded random subset of ``n`` records (an int) or of a fraction (a float)."""
+    def spec(self) -> SelectionSpec:
+        """How the selection was made (informative)."""
+    def save(self, path: str | os.PathLike[str], *, columns: Sequence[str] = ()) -> None:
+        """Write the selection (its objects' rows) to a file, with ``columns`` materialized so
+        that streams can yield them without catalog lookups (for example labels)."""
+    @classmethod
+    def load(cls, store: Store, path: str | os.PathLike[str]) -> Self:
+        """Load a saved selection. Raises ``ValueError`` if ``store`` is not the store and
+        snapshot it was made from (re-open with ``snapshot=`` the saved number)."""
+
+class SelectionSpec(TypedDict):
+    """JSON-serializable description of a selection."""
+
+    store_id: str
+    snapshot: int
+    where: str | None
+    params: list[MetaValue] | dict[str, MetaValue]
+    keys_digest: str | None
+    """SHA-256 of the explicit key list, if one was given (the list itself is not stored)."""
+    steps: list[dict[str, object]]
+    """The ``split``/``sample`` operations applied, in order."""
+
+# ----------------------------------------------------------------------------------------------
+# Streaming
+# ----------------------------------------------------------------------------------------------
+
+class Item:
+    """One object yielded by a ``Stream``."""
+
+    digest: Digest
+    size: int
+    columns: Mapping[str, MetaValue]
+    """The selection's materialized columns (free; see ``Selection.save``)."""
+    @property
+    def key(self) -> str:
+        """A name of the object (looked up in the catalog on first access)."""
+    @property
+    def meta(self) -> Mapping[str, MetaValue]:
+        """All metadata of ``key`` (looked up in the catalog on first access)."""
+    def read(self) -> bytes:
+        """The object's bytes. Objects up to the chunk size come from the prefetched chunk;
+        larger ones are read on demand."""
+    def open(self) -> ObjectReader:
+        """Stream the object without holding it in memory."""
+
+class Stream(Iterable[Item]):
+    """Iterator over a selection for one (rank, worker) slot. See ``Store.stream``."""
+
+    @override
+    def __iter__(self) -> Iterator[Item]: ...
+    def __len__(self) -> int:
+        """Items this slot yields in one epoch."""
+    def state_dict(self) -> StreamState:
+        """Position after the last item yielded; save it with the training checkpoint."""
+    def load_state_dict(self, state: StreamState) -> None:
+        """Continue exactly after the saved position. The selection, seed and partitioning
+        must match the saved ones (checked)."""
+    def set_epoch(self, epoch: int) -> None: ...
+
+class StreamState(TypedDict):
+    selection: SelectionSpec
+    seed: int
+    epoch: int
+    world_size: int
+    rank: int
+    consumed: int
+    """Items yielded by this rank in this epoch (across its workers)."""
+
+# ----------------------------------------------------------------------------------------------
+# Reports and errors
+# ----------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True, slots=True)
+class Problem:
+    path: str
+    message: str
+    digest: Digest | None
+
+@dataclass(frozen=True, slots=True)
+class VerifyReport:
+    level: str
+    objects_checked: int
+    bytes_checked: int
+    problems: list[Problem]
+    @property
+    def ok(self) -> bool: ...
+
+@dataclass(frozen=True, slots=True)
+class GcReport:
+    snapshots_removed: list[int]
+    files_removed: int
+    bytes_freed: int
+
+class BlobhoardError(Exception):
+    """Base class of the library's own errors."""
+
+class FormatError(BlobhoardError):
+    """A file does not conform to the format, or uses an unsupported version."""
+
+class LockedError(BlobhoardError):
+    """Another writer holds the store's lock."""
+
+class ConcurrentCommitError(BlobhoardError):
+    """Another writer published the snapshot number this writer tried to publish."""
+
+class SnapshotExpiredError(BlobhoardError):
+    """A file of the open snapshot was garbage-collected; reopen the store."""
+
+class IntegrityError(BlobhoardError):
+    """Object content does not match its digest."""
