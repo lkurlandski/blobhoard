@@ -28,6 +28,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from typing import cast
 
 from blobhoard._errors import FormatError
 from blobhoard._snapshot import FORMAT_VERSION
@@ -50,6 +51,8 @@ type MetaValue = int | float | str | bytes | None
 PAGE_SIZE = 65536
 CACHE_KIB = 256 << 10
 MAX_KEY_BYTES = 4096
+# Records fetched at once by queries (and checked against newer files in one statement).
+QUERY_BATCH = 10_000
 RESERVED_COLUMNS = ("key", "digest", "size")
 _COLUMN_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
 
@@ -499,6 +502,29 @@ def _with_digest(
             yield str(row[0]), -rank, 0, b""
 
 
+def _fill_temp(db: sqlite3.Connection, keys: Sequence[str]) -> None:
+    """
+    Replace the connection's temporary key table with `keys`.
+    """
+    db.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS blobhoard_keys (key TEXT PRIMARY KEY) WITHOUT ROWID"
+    )
+    db.execute("DELETE FROM temp.blobhoard_keys")
+    db.executemany("INSERT OR IGNORE INTO temp.blobhoard_keys VALUES (?)", ((k,) for k in keys))
+
+
+def _mentioned(db: sqlite3.Connection, keys: Sequence[str]) -> set[str]:
+    """
+    Which of `keys` the file of `db` has in `records` or `deleted_keys`.
+    """
+    _fill_temp(db, keys)
+    rows = db.execute(
+        "SELECT key FROM records WHERE key IN (SELECT key FROM temp.blobhoard_keys) "
+        "UNION ALL SELECT key FROM deleted_keys WHERE key IN (SELECT key FROM temp.blobhoard_keys)"
+    )
+    return {str(k) for (k,) in rows}
+
+
 class Catalogs:
     """
     The catalog files of one snapshot, combined newest-wins. Thread-safe.
@@ -587,6 +613,88 @@ class Catalogs:
         finally:
             for f in files:
                 f.db.close()
+
+    def query(
+        self,
+        where: str | None,
+        params: Sequence[MetaValue] | Mapping[str, MetaValue],
+        *,
+        keys: Iterable[str] | None = None,
+        columns: Sequence[str] = (),
+    ) -> Iterator[tuple[str, bytes, tuple[MetaValue, ...]]]:
+        """
+        (key, digest, values of `columns`) of every record of the snapshot (newest wins) that
+        matches `where` and, if given, is one of `keys`. Not in any particular order.
+
+        The fragment sees `key`, `size` and every schema column (NULL in files that lack it).
+        Each file is queried on its own read-only connection; a match from an older file counts
+        only if no newer file mentions its key.
+
+        Args:
+            where: An SQL expression, or None for every record.
+            params: Values bound to the fragment's placeholders (never interpolated).
+            keys: Restrict the result to these keys.
+            columns: Schema columns (or "key", "size") whose values to return.
+
+        Raises:
+            ValueError: The fragment is not valid SQL for this schema.
+            FormatError: A catalog file is not valid.
+        """
+        names = [c.name for c in self.schema]
+        for name in columns:
+            if name not in (*names, "key", "size"):
+                raise ValueError(f"Unknown column {name!r}; the schema has {names}.")
+        wanted = sorted(set(keys)) if keys is not None else None
+        files = [_File(self.root / p, self.schema) for p in self.paths]
+        try:
+            for i, f in enumerate(files):
+                yield from self._query_file(
+                    f, files[i + 1 :], where=where, params=params, wanted=wanted, columns=columns
+                )
+        finally:
+            for f in files:
+                f.db.close()
+
+    def _query_file(
+        self,
+        f: _File,
+        newer: Sequence[_File],
+        *,
+        where: str | None,
+        params: Sequence[MetaValue] | Mapping[str, MetaValue],
+        wanted: Sequence[str] | None,
+        columns: Sequence[str],
+    ) -> Iterator[tuple[str, bytes, tuple[MetaValue, ...]]]:
+        present = {c.name for c in f.present}
+        projected = ", ".join(
+            _quote(c.name) if c.name in present else f"NULL AS {_quote(c.name)}"
+            for c in self.schema
+        )
+        # Names are validated identifiers; the user's fragment is the documented interface, runs
+        # on a read-only connection, and sits on lines of its own so a trailing "--" comment
+        # cannot swallow the conditions added after it.
+        inner = f"SELECT key, digest, size{', ' if projected else ''}{projected} FROM records"  # noqa: S608
+        conditions = [f"(\n{where}\n)"] if where is not None else []
+        if wanted is not None:
+            _fill_temp(f.db, wanted)
+            conditions.append("key IN (SELECT key FROM temp.blobhoard_keys)")
+        outputs = "".join(f", {_quote(c)}" for c in columns)
+        sql = f"SELECT key, digest{outputs} FROM ({inner})"  # noqa: S608 - see above
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        try:
+            cursor = f.db.execute(sql, params)
+        except sqlite3.Error as e:
+            raise ValueError(f"Invalid selection {where!r}: {e}") from None
+        while batch := cursor.fetchmany(QUERY_BATCH):
+            hidden: set[str] = set()
+            if newer:
+                batch_keys = [str(row[0]) for row in batch]
+                for g in newer:
+                    hidden |= _mentioned(g.db, batch_keys)
+            for key, digest, *values in batch:
+                if key not in hidden:
+                    yield str(key), bytes(digest), cast("tuple[MetaValue, ...]", tuple(values))
 
     def __len__(self) -> int:
         """

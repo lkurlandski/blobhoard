@@ -537,16 +537,26 @@ Readers MUST ignore tables, indexes and `blobhoard_info` rows they do not know.
 
 A saved selection is a file a user may keep anywhere (inside the store or not) that records a
 set of objects of one snapshot, so that many jobs can stream it without re-running the query.
-It is a ZIP archive whose entries all use method 0:
+It is a ZIP archive whose entries all use method 0 (stored):
 
 | Entry | Content |
 |---|---|
-| `selection.json` | `{"format": "blobhoard-selection", "format_version": [1, 0], "store_id": ..., "snapshot": ..., "spec": {...}}`; `spec` describes how it was made (informative) |
-| `rows.npy` | NumPy `.npy` (format 1.0 or 2.0) array of dtype `<u8`: strictly increasing global rows (section 7.1) |
-| `columns/<name>.npy` | optional: one array per materialized metadata column, aligned with `rows.npy` |
+| `selection.json` | `{"format": "blobhoard-selection", "format_version": [1, 0], "store_id": ..., "snapshot": ..., "spec": {...}, "columns": {"<name>": "<SQL type>", ...}}`; `spec` describes how it was made (informative); `columns` lists the materialized columns |
+| `rows.npy` | `<u8`, shape `(n,)`: strictly increasing global rows (section 7.1) of the snapshot |
+| `digests.npy` | `u1`, shape `(n, 32)`: the objects' digests, aligned with `rows.npy` |
+| `columns/<name>.npy` | INTEGER (`<i8`) or REAL (`<f8`) column, shape `(n,)` |
+| `columns/<name>.offsets.npy`, `columns/<name>.data.npy` | TEXT or BLOB column: `<u8` offsets, shape `(n + 1,)`, starting at 0, non-decreasing, ending at the length of `data`; `u1` data (UTF-8 for TEXT). Value `i` is `data[offsets[i]:offsets[i+1]]` |
+| `columns/<name>.null.npy` | `bool`, shape `(n,)`: true where the value is NULL (the other arrays then hold 0 or an empty value). Present only if some value is NULL |
 
-A selection is valid only for the snapshot it names; readers MUST check `store_id` and
-`snapshot`.
+Arrays are NumPy `.npy` files (format 1.0 or 2.0, C order, no object dtypes). Writers SHOULD
+start every entry's data on a 64-byte boundary (by padding the local header's extra field, as in
+section 5.3), so that readers can memory-map the arrays in place. An object's column values come
+from the smallest of its keys whose record matched the selection's query.
+
+Rows are valid only for the snapshot named in `selection.json`; readers MUST check `store_id`
+and `snapshot` before using them. Digests do not depend on the snapshot: a reader MAY map them to
+rows of another snapshot of the same store (and then sort rows and column values by the new
+rows), reporting digests that snapshot does not contain.
 
 ## 12. Garbage
 

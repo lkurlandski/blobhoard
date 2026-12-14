@@ -28,6 +28,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import TracebackType
 from typing import IO
+from typing import TYPE_CHECKING
 from typing import BinaryIO
 from typing import Literal
 from typing import Self
@@ -52,6 +53,10 @@ from blobhoard._snapshot import Column
 from blobhoard._snapshot import Manifest
 from blobhoard._snapshot import Stats
 from blobhoard._view import View
+
+if TYPE_CHECKING:
+    from blobhoard.select import Selection
+    from blobhoard.stream import Stream
 
 __all__ = [
     "ColumnType",
@@ -628,6 +633,106 @@ class Store:
         All keys whose content is `digest` (more than one after deduplication), sorted.
         """
         return self._view.catalogs.keys_for(bytes(digest))
+
+    ############################################################################
+    # Selection and streaming
+    ############################################################################
+
+    def select(
+        self,
+        where: str | None = None,
+        params: Sequence[MetaValue] | Mapping[str, MetaValue] = (),
+        *,
+        keys: Iterable[str] | None = None,
+    ) -> Selection:
+        """
+        Select objects by an SQL `WHERE` fragment over `key`, `size` and the schema columns,
+        and/or by an explicit list of keys. An object is selected if any of its records matches.
+
+        >>> sel = store.select("source = :src AND size < :max", {"src": "web", "max": 1 << 30})
+
+        Parameters are always bound, never interpolated, and must be int, float, str or None.
+        Catalog files are opened read-only, so a fragment cannot modify the store. Filters on
+        indexed columns are fast; others scan the catalog, so save large selections and load
+        them in later jobs.
+
+        Raises:
+            ValueError: The fragment is not valid SQL for this schema.
+        """
+        from blobhoard.select import _run_select  # noqa: PLC0415 - select.py imports this module
+
+        return _run_select(self, self._view, where, params, keys)
+
+    def all(self) -> Selection:
+        """
+        Every object of the snapshot (no catalog query; streams it without materializing rows).
+        """
+        from blobhoard.select import _select_all  # noqa: PLC0415 - select.py imports this module
+
+        return _select_all(self, self._view)
+
+    def stream(
+        self,
+        selection: Selection | None = None,
+        *,
+        shuffle: Literal["chunks", "exact", "none"] = "chunks",
+        seed: int = 0,
+        epoch: int = 0,
+        rank: int | None = None,
+        world_size: int | None = None,
+        worker: int | None = None,
+        num_workers: int | None = None,
+        uneven: Literal["truncate", "repeat", "allow"] = "truncate",
+        window: int = 4,
+        prefetch_bytes: int = 256 << 20,
+    ) -> Stream:
+        """
+        Iterate over a selection (default: every object), partitioned and shuffled.
+
+        The order is a pure function of (selection, shuffle, window, seed, epoch, rank,
+        world_size, num_workers, uneven): rerunning with the same arguments yields the same
+        items, on any machine.
+
+        Partitioning: `rank`/`world_size` default to the `RANK`/`WORLD_SIZE` environment
+        variables (else 0/1). `num_workers` splits each rank's share between that many workers;
+        `worker` picks one of them (as in a data loader's worker process), and `worker=None`
+        iterates the whole rank, taking items from its workers in turn.
+
+        `shuffle="chunks"` (default) visits the selected objects of the index's chunks (about
+        64 MiB of physically adjacent objects, each read with one request) in a random order,
+        and mixes the objects of `window` consecutive chunks of a worker. The writer places
+        objects randomly, so this gives near-IID items at sequential-read speed. `"exact"` is
+        a uniform permutation of all objects at one read per object; `"none"` reads in
+        physical order.
+
+        Memory: mixing a window holds all of its chunks, so a worker uses about `window` chunks
+        (64 MiB each by default) plus `prefetch_bytes`: about 512 MiB at the defaults, whatever
+        the object size (objects above 64 MiB are read only when used). A larger `window` mixes
+        more objects from more shards at a cost of one chunk of memory per step.
+
+        `uneven` decides what happens when ranks get different counts: `"truncate"` cuts every
+        rank to the smallest count (safe for collective operations), `"repeat"` pads ranks by
+        repeating their own items, `"allow"` does neither.
+
+        Raises:
+            ValueError: Invalid arguments, or a selection of another snapshot.
+        """
+        from blobhoard.stream import Stream  # noqa: PLC0415 - stream.py imports this module
+
+        return Stream(
+            self,
+            self.all() if selection is None else selection,
+            shuffle=shuffle,
+            seed=seed,
+            epoch=epoch,
+            rank=rank,
+            world_size=world_size,
+            worker=worker,
+            num_workers=num_workers,
+            uneven=uneven,
+            window=window,
+            prefetch_bytes=prefetch_bytes,
+        )
 
     ############################################################################
     # Reading

@@ -211,16 +211,18 @@ class Store:
         *,
         keys: Iterable[str] | None = None,
     ) -> Selection:
-        """Select records by an SQL ``WHERE`` fragment over ``key``, ``size`` and the schema
-        columns, and/or by an explicit list of keys.
+        """Select objects by an SQL ``WHERE`` fragment over ``key``, ``size`` and the schema
+        columns, and/or by an explicit list of keys. An object is selected if any of its
+        records matches (a selection holds objects, not records).
 
         >>> sel = store.select("source = :src AND size < :max", {"src": "web", "max": 1 << 30})
 
-        Parameters are always bound, never interpolated. The catalog is opened read-only, so a
-        fragment cannot modify the store.
+        Parameters are always bound, never interpolated, and must be int, float, str or None.
+        The catalog is opened read-only, so a fragment cannot modify the store.
         """
     def all(self) -> Selection:
-        """Every record of the snapshot."""
+        """Every object of the snapshot (no catalog query; streams without materializing
+        rows)."""
     def stream(
         self,
         selection: Selection | None = None,
@@ -233,24 +235,30 @@ class Store:
         worker: int | None = None,
         num_workers: int | None = None,
         uneven: Literal["truncate", "repeat", "allow"] = "truncate",
-        window: int = 16,
+        window: int = 4,
         prefetch_bytes: int = 256 << 20,
     ) -> Stream:
         """Iterate over a selection (default: all records), partitioned and shuffled.
 
-        The order is a pure function of (selection, seed, epoch, rank, world_size, worker,
-        num_workers): rerunning with the same arguments yields the same items.
+        The order is a pure function of (selection, shuffle, window, seed, epoch, rank,
+        world_size, num_workers, uneven): rerunning with the same arguments yields the same
+        items, on any machine and NumPy version.
 
         Partitioning: ``rank``/``world_size`` default to the ``RANK``/``WORLD_SIZE`` environment
-        variables (else 0/1); ``worker``/``num_workers`` default to a single worker. The PyTorch
+        variables (else 0/1). ``num_workers`` (default 1) splits a rank's share between workers;
+        ``worker`` picks one (a data loader worker process), and ``worker=None`` iterates the
+        whole rank, taking items from its workers in turn as a data loader does. The PyTorch
         adapter fills them in from ``torch.distributed`` and ``get_worker_info``.
 
-        ``shuffle="chunks"`` (default) visits the store's chunks (about 64 MiB of physically
-        adjacent objects, each read with one request) in a random order and mixes the objects of
-        ``window`` consecutive chunks. The writer places objects randomly, so this gives near-IID
-        items at sequential-read speed. ``"exact"`` is a uniform permutation of all objects at
-        one read per object; ``"none"`` reads in physical order. No object data is buffered for
-        shuffling, so memory stays at ``prefetch_bytes`` whatever the object size.
+        ``shuffle="chunks"`` (default) visits the selected objects of the index's chunks (about
+        64 MiB of physically adjacent objects, each read with one request) in a random order,
+        dealt to workers, and mixes the objects of ``window`` consecutive chunks of a worker.
+        The writer places objects randomly, so this gives near-IID items at sequential-read
+        speed. ``"exact"`` is a uniform permutation of all objects at one read per object;
+        ``"none"`` reads in physical order. Memory is about ``window`` chunks plus
+        ``prefetch_bytes`` (about 512 MiB at the defaults; a larger ``window`` mixes more);
+        objects stored in more than 64 MiB are read only when used, so memory does not grow
+        with object size.
 
         ``uneven`` decides what happens when the selection doesn't divide evenly between ranks:
         ``"truncate"`` drops the excess so every rank yields the same count (safe for
@@ -447,7 +455,7 @@ class IngestSource:
 # ----------------------------------------------------------------------------------------------
 
 class Selection:
-    """A reproducible set of records of one snapshot.
+    """A reproducible set of objects of one snapshot (``len`` counts objects).
 
     Select once, stream many times: a query over an unindexed column of a 10^9-record catalog
     can take minutes, so save the result with ``save`` and load it in every rank and job.
@@ -456,8 +464,8 @@ class Selection:
     @property
     def snapshot(self) -> int: ...
     def __len__(self) -> int: ...
-    def __iter__(self) -> Iterator[str]:
-        """Keys, in key order."""
+    def __iter__(self) -> Iterator[Digest]:
+        """The members' digests, in physical order (keys: ``store.keys(digest)``)."""
     def total_size(self) -> int: ...
     def split(
         self,
@@ -469,20 +477,32 @@ class Selection:
         """Deterministic hash split. ``fractions`` must sum to 1.
 
         ``by="digest"`` (default) puts identical content in the same part, so duplicates cannot
-        leak between train and test. ``by="key"`` or a column name (for example a group id)
-        splits by that value instead.
+        leak between train and test, and does not depend on the snapshot. ``by="key"`` or a
+        column name (for example a group id) splits by that value instead (from each object's
+        smallest matching key).
         """
     def sample(self, n: int | float, *, seed: int = 0) -> Selection:
-        """A seeded random subset of ``n`` records (an int) or of a fraction (a float)."""
+        """A seeded random subset of ``n`` objects (an int) or of a fraction (a float); samples
+        with one seed are nested."""
     def spec(self) -> SelectionSpec:
         """How the selection was made (informative)."""
     def save(self, path: str | os.PathLike[str], *, columns: Sequence[str] = ()) -> None:
-        """Write the selection (its objects' rows) to a file, with ``columns`` materialized so
-        that streams can yield them without catalog lookups (for example labels)."""
+        """Write the selection (its objects' rows and digests) to a file, with ``columns``
+        materialized (from each object's smallest matching key) so that streams can yield them
+        without catalog lookups (for example labels)."""
     @classmethod
-    def load(cls, store: Store, path: str | os.PathLike[str]) -> Self:
-        """Load a saved selection. Raises ``ValueError`` if ``store`` is not the store and
-        snapshot it was made from (re-open with ``snapshot=`` the saved number)."""
+    def load(
+        cls,
+        store: Store,
+        path: str | os.PathLike[str],
+        *,
+        remap: bool = False,
+        missing: Literal["error", "drop"] = "error",
+    ) -> Self:
+        """Load a saved selection (memory-mapped). Raises ``ValueError`` if ``store`` is another
+        store, or at another snapshot than the saved one unless ``remap=True``, which maps the
+        saved digests onto the store's snapshot; ``missing`` decides whether objects that
+        snapshot no longer has raise or are dropped."""
 
 class SelectionSpec(TypedDict):
     """JSON-serializable description of a selection."""
@@ -494,7 +514,7 @@ class SelectionSpec(TypedDict):
     keys_digest: str | None
     """SHA-256 of the explicit key list, if one was given (the list itself is not stored)."""
     steps: list[dict[str, object]]
-    """The ``split``/``sample`` operations applied, in order."""
+    """The ``split``/``sample``/remap operations applied, in order."""
 
 # ----------------------------------------------------------------------------------------------
 # Streaming
@@ -509,13 +529,13 @@ class Item:
     """The selection's materialized columns (free; see ``Selection.save``)."""
     @property
     def key(self) -> str:
-        """A name of the object (looked up in the catalog on first access)."""
+        """The object's smallest key (looked up in the catalog on first access)."""
     @property
     def meta(self) -> Mapping[str, MetaValue]:
         """All metadata of ``key`` (looked up in the catalog on first access)."""
     def read(self) -> bytes:
-        """The object's bytes. Objects up to the chunk size come from the prefetched chunk;
-        larger ones are read on demand."""
+        """The object's bytes. Objects stored in up to 64 MiB come from the prefetched chunk;
+        larger ones are read now."""
     def open(self) -> ObjectReader:
         """Stream the object without holding it in memory."""
 
@@ -525,20 +545,25 @@ class Stream(Iterable[Item]):
     @override
     def __iter__(self) -> Iterator[Item]: ...
     def __len__(self) -> int:
-        """Items this slot yields in one epoch."""
+        """Items this stream (one worker, or the whole rank) yields in one epoch."""
     def state_dict(self) -> StreamState:
-        """Position after the last item yielded; save it with the training checkpoint."""
+        """Position after the last item yielded; save it with the training checkpoint. Only
+        the stream of a whole rank knows it (a single worker's stream raises ``ValueError``)."""
     def load_state_dict(self, state: StreamState) -> None:
-        """Continue exactly after the saved position. The selection, seed and partitioning
-        must match the saved ones (checked)."""
+        """Continue exactly after the saved position; a worker's stream skips its share. The
+        selection, shuffle, window, seed, partitioning and ``uneven`` must match (checked)."""
     def set_epoch(self, epoch: int) -> None: ...
 
 class StreamState(TypedDict):
     selection: SelectionSpec
+    shuffle: str
+    window: int
     seed: int
     epoch: int
     world_size: int
     rank: int
+    num_workers: int
+    uneven: str
     consumed: int
     """Items yielded by this rank in this epoch (across its workers)."""
 

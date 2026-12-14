@@ -17,15 +17,23 @@ import tracemalloc
 from collections.abc import Callable
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
 
+from blobhoard import Selection
+from blobhoard import SelectionSpec
+from blobhoard import Store
 from blobhoard import _catalog
 from blobhoard import _index
+from blobhoard import stream as stream_module
 from blobhoard._catalog import Record
 from blobhoard._catalog import WorkingCatalog
+from blobhoard._random import Permutation
+from blobhoard._random import derive_key
 from blobhoard._snapshot import Column
+from blobhoard._view import View
 
 OBJECT_SIZE = 100_000
 SHARD_ROWS = 20_000  # about 2 GB shards of 100 KB objects
@@ -267,3 +275,80 @@ def test_catalog_at_scale(tmp_path: Path):
             "lookup warm us": round(lookup_us, 1),
         },
     )
+
+
+################################################################################
+# Stream planning
+################################################################################
+
+
+class _SyntheticView:
+    """
+    The parts of a snapshot view that planning uses, over one synthetic index file.
+    """
+
+    def __init__(self, index: _index.Index) -> None:
+        self.indexes = [index]
+        self.row_bases = np.array([0, len(index)], dtype=np.int64)
+        self.deleted_global_rows = np.zeros(0, dtype=np.int64)
+        self.deleted = np.zeros(0, dtype="V32")
+
+
+def _selection(view: _SyntheticView, rows: np.ndarray | None) -> Selection:
+    spec = cast(
+        "SelectionSpec",
+        {
+            "store_id": "",
+            "snapshot": 0,
+            "where": None,
+            "params": [],
+            "keys_digest": None,
+            "steps": [],
+        },
+    )
+    return Selection(cast("Store", object()), cast("View", view), rows, spec)  # store unused
+
+
+def _plan(selection: Selection, slots: int) -> np.ndarray:
+    units = stream_module._units(selection)
+    order = Permutation(len(units.count), derive_key("units", 0, 0))(np.arange(len(units.count)))
+    slot_of = np.arange(len(order)) % slots
+    return np.bincount(slot_of, weights=units.count[order], minlength=slots)
+
+
+def test_planning_memory_does_not_grow_with_rows(tmp_path: Path):
+    peaks = []
+    for rows in (64_000, 512_000):
+        _write_synthetic(tmp_path / f"{rows}.idx", rows, 0, 1, block=1 << 14)
+        view = _SyntheticView(_index.Index(tmp_path / f"{rows}.idx"))
+        peaks.append(_peak(lambda view=view: _plan(_selection(view, None), 64)))
+    # Only per-chunk arrays (about 80 bytes per 640 rows) grow.
+    assert peaks[1] < peaks[0] + (1 << 20)
+
+
+@pytest.mark.slow
+def test_planning_at_scale(tmp_path: Path):
+    rows = _scale_rows()
+    root = _scale_dir(tmp_path)
+    _write_synthetic(root / "plan.idx", rows, 0, 1)
+    view = _SyntheticView(_index.Index(root / "plan.idx"))
+    results: dict[str, object] = {"rows": rows}
+    for name, selected in (("all", None), ("every 10th row", np.arange(0, rows, 10))):
+        selection = _selection(view, selected)
+        tracemalloc.start()
+        started = time.perf_counter()
+        lengths = _plan(selection, 256)
+        results[f"plan {name} s"] = round(time.perf_counter() - started, 2)
+        results[f"plan {name} peak MB"] = round(tracemalloc.get_traced_memory()[1] / 1e6, 1)
+        tracemalloc.stop()
+        assert int(lengths.sum()) == len(selection)
+    # An exact shuffle evaluates the permutation only at a worker's own positions.
+    permutation = Permutation(rows, derive_key("exact", 0, 0))
+    positions = 7 + 256 * np.arange(min(rows // 256, 1 << 20))
+    started = time.perf_counter()
+    permutation(positions)
+    results["exact: us per position"] = round(
+        (time.perf_counter() - started) / max(len(positions), 1) * 1e6, 3
+    )
+    (root / "plan.idx").unlink()
+    _report("planning", results)

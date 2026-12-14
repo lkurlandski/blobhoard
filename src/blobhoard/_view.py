@@ -52,6 +52,8 @@ class View:
             except (FormatError, OSError) as e:
                 self.damaged[manifest.deleted] = str(e)
         self.catalogs = _catalog.Catalogs(root, manifest.catalogs, manifest.schema)
+        self._bases: np.ndarray | None = None
+        self._deleted_rows: np.ndarray | None = None
 
     @classmethod
     def load(cls, root: Path, store_id: str, number: int | None) -> View:
@@ -134,3 +136,66 @@ class View:
         """
         rows = index.find_many(self.deleted)
         return np.sort(rows[rows >= 0])
+
+    ############################################################################
+    # Global rows
+    ############################################################################
+
+    @property
+    def row_bases(self) -> np.ndarray:
+        """
+        The global row of each index file's first row, plus the total row count at the end
+        (FORMAT.md section 7.1).
+        """
+        if self._bases is None:
+            sizes = [len(index) for index in self.indexes]
+            self._bases = np.concatenate([[0], np.cumsum(sizes, dtype=np.int64)]).astype(np.int64)
+        return self._bases
+
+    @property
+    def deleted_global_rows(self) -> np.ndarray:
+        """
+        The global rows of deleted objects, sorted (int64).
+        """
+        if self._deleted_rows is None:
+            bases = self.row_bases
+            parts = [self.deleted_rows(index) + bases[i] for i, index in enumerate(self.indexes)]
+            self._deleted_rows = np.sort(np.concatenate([np.zeros(0, np.int64), *parts]))
+        return self._deleted_rows
+
+    def rows_of(self, digests: np.ndarray) -> np.ndarray:
+        """
+        The global rows of V32 `digests` (-1 where a digest is not an object of the snapshot).
+        """
+        rows = np.full(len(digests), -1, dtype=np.int64)
+        for i, index in enumerate(self.indexes):
+            pending = np.flatnonzero(rows < 0)
+            if not len(pending):
+                break
+            found = index.find_many(digests[pending])
+            hit = found >= 0
+            rows[pending[hit]] = found[hit] + self.row_bases[i]
+        if len(self.deleted):
+            rows[np.isin(rows, self.deleted_global_rows)] = -1
+        return rows
+
+    def split_rows(self, rows: np.ndarray) -> list[tuple[int, slice]]:
+        """
+        For sorted global `rows`: (index file number, slice of `rows` in that file).
+        """
+        cuts = np.searchsorted(rows, self.row_bases)
+        return [
+            (i, slice(int(cuts[i]), int(cuts[i + 1])))
+            for i in range(len(self.indexes))
+            if cuts[i + 1] > cuts[i]
+        ]
+
+    def locations_of(self, rows: np.ndarray) -> np.ndarray:
+        """
+        The location records (`_index.LOCATION_DTYPE`) of sorted global `rows`.
+        """
+        out = np.empty(len(rows), dtype=_index.LOCATION_DTYPE)
+        indexes = self.indexes
+        for i, part in self.split_rows(rows):
+            out[part] = indexes[i].locations[rows[part] - self.row_bases[i]]
+        return out

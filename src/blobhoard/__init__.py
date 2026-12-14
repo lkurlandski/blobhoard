@@ -9,6 +9,8 @@ from blobhoard._errors import FormatError
 from blobhoard._errors import IntegrityError
 from blobhoard._errors import LockedError
 from blobhoard._errors import SnapshotExpiredError
+from blobhoard.select import Selection
+from blobhoard.select import SelectionSpec
 from blobhoard.store import ColumnType
 from blobhoard.store import Digest
 from blobhoard.store import GcReport
@@ -24,6 +26,9 @@ from blobhoard.store import VerifyReport
 from blobhoard.store import Writer
 from blobhoard.store import create
 from blobhoard.store import open  # noqa: A004 - the module-level entry point, like tarfile.open
+from blobhoard.stream import Item
+from blobhoard.stream import Stream
+from blobhoard.stream import StreamState
 
 try:
     __version__: str = version("blobhoard")
@@ -38,16 +43,21 @@ __all__ = [
     "FormatError",
     "GcReport",
     "IntegrityError",
+    "Item",
     "LockedError",
     "MetaValue",
     "ObjectInfo",
     "ObjectReader",
     "Problem",
     "Ref",
+    "Selection",
+    "SelectionSpec",
     "SnapshotExpiredError",
     "SnapshotInfo",
     "Source",
     "Store",
+    "Stream",
+    "StreamState",
     "VerifyReport",
     "Writer",
     "__version__",

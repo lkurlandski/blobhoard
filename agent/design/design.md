@@ -242,37 +242,58 @@ columns (labels), and every rank and every later job loads that file instead of 
 an unoptimized store with several catalog files, queries run against each file and resolve
 "newest wins", which is slower; another reason to `optimize`.
 
+A selection is a set of **objects**, not records (#47): an object is selected if any of its
+records matches, and its materialized values come from its smallest matching key. Saved
+selections also hold the objects' digests (#48), so `Selection.load(..., remap=True)` maps them
+onto a newer snapshot after the one they were made from is garbage-collected. Splits hash the
+digest by default (independent of the snapshot) or a key or column value; samples take the
+objects with the smallest seeded hash, so they are nested.
+
 ### 5.6 Streaming (#19)
 
 The idea is to **shuffle the read plan, not the data**, over a randomly laid-out store.
 
-1. *Units.* The planner works on the index's chunks (~64 MiB of physically adjacent objects,
-   ~640 objects at 100 KB). For a selection, it maps the selected global rows to chunks
-   (vectorized `searchsorted`), drops empty chunks, and splits sparse ones into smaller reads
-   (gaps above 1 MiB are not read).
-2. *Shuffle.* Chunks are permuted with a PRNG seeded by (seed, epoch). Each worker reads its
-   chunks one at a time with one request each, so it reads part of one shard, then part of
-   another: about one seek per 64 MiB (~3% on disk-backed storage, ~0 on flash), a different
-   order every epoch, and even load across workers. The objects of 16 consecutive chunks
-   (a **window**, ~1 GiB) are mixed before being yielded. Since each chunk is a random sample of
-   its batch, batches are near-IID; the remaining structure is that the same ~640 objects
-   arrive within the same window each epoch.
+1. *Units.* The planner works on **units**: the selected objects of one index chunk (~64 MiB of
+   physically adjacent objects, ~640 objects at 100 KB). It counts the selected rows per chunk
+   (vectorized `searchsorted` over the chunk table; for `Store.all()` straight from the chunk
+   table and the deletion list, without materializing rows) and drops empty chunks. Units are
+   defined only by chunk membership, so a lazy `all()` and a saved copy of it plan identically.
+   Gaps of more than 1 MiB between selected objects of a unit are skipped at read time (one
+   request per run).
+2. *Shuffle.* Units are permuted with a keyed bijection seeded by (seed, epoch) (#50) and dealt
+   round-robin to the `world_size x num_workers` slots. Each slot groups its units into
+   **windows** of `window` consecutive units (default 4, #55) and yields a window's objects in a random order. Each
+   worker reads one unit with one request, then part of another shard: about one seek per
+   64 MiB (~3% on disk-backed storage, ~0 on flash), a different order every epoch, and even
+   load across workers. Since each chunk is a random sample of its batch, batches are near-IID;
+   the remaining structure is that the same ~640 objects arrive within the same window each
+   epoch.
 3. *Exact shuffle* (`shuffle="exact"`): a uniform permutation of all selected objects, one read
-   per object. For flash storage or when exactness matters.
-4. *Partition.* Windows are dealt round-robin to the `world_size x num_workers` slots; per-rank
-   counts are equalized (truncate by default) so collective operations never hang.
-5. *Read.* Each worker prefetches upcoming chunks with a few threads, bounded by
-   `prefetch_bytes` (256 MiB). Objects are yielded as slices of the chunk buffer; objects larger
-   than a chunk are read on demand. Memory does not depend on object size.
-6. *Resume.* The order is a pure function of (selection, seed, epoch, world size, workers).
-   State is that plus the number of items the rank has consumed; on resume each worker
-   recomputes the plan and skips. PyTorch's `DataLoader` takes items from workers round-robin,
-   so per-worker positions follow from the rank's count. Elastic resume onto a different world
-   size is later.
+   per object. The permutation is evaluated only at a worker's own positions, so it needs no
+   permutation array at any scale (0.15 us per position). For flash storage or when exactness
+   matters.
+4. *Partition and balance.* Per-rank counts are equalized (truncate by default, or repeat a
+   rank's own items) so collective operations never hang. Units are dealt whole, so ranks
+   differ by about one unit before balancing; truncation drops at most that.
+5. *Read.* Each worker prefetches upcoming units with 4 threads, bounded by `prefetch_bytes`
+   (256 MiB). Objects are yielded as slices of the unit buffers; objects stored in more than
+   64 MiB are never prefetched and are read when used (`Item.read`/`Item.open`). Mixing a window
+   needs the whole window resident, so memory is about `window` units plus `prefetch_bytes`:
+   ~512 MiB per worker at the defaults (`window=4`, #55); users raise `window` for more mixing.
+6. *Resume.* The order is a pure function of (selection, shuffle, window, seed, epoch, world
+   size, workers, uneven). State is that plus the number of items the rank has consumed; on
+   resume each worker recomputes the plan and skips its share. PyTorch's `DataLoader` takes items
+   from workers in turn (skipping exhausted ones), so per-worker positions follow from the rank's
+   count; `Store.stream(worker=None)` reproduces that interleaving in one process. Elastic resume
+   onto a different world size is later.
 7. *Names and metadata in the stream.* Items carry the digest and any materialized selection
-   columns at no cost. `item.key` and full metadata are looked up in the catalog on first access
-   (a catalog read per item), so training loops that need labels should materialize them in the
-   saved selection.
+   columns at no cost. `item.key` (the object's smallest key) and full metadata are looked up in
+   the catalog on first access (a catalog read per item), so training loops that need labels
+   should materialize them in the saved selection.
+
+Measured planning cost (synthetic index of 10^8 rows, py3.13, local NVMe, at 5a5901a plus the
+Milestone 4 working tree): all objects 0.02 s / 19 MB peak; a 10^7-object selection 0.2 s /
+28 MB.
 
 ### 5.7 Snapshots, writing and concurrency (#18)
 

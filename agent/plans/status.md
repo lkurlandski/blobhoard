@@ -96,8 +96,28 @@
     deletion list as a Python set in memory; full reshuffle keeps 16 bytes per object; repair
     keeps the referenced digests (32 bytes per object); catalog merges insert later files' keys
     into a b-tree (random inserts for interleaved keys).
-- **Next: Milestone 4 (selection and streaming).** Later fix noted: bulk-load path for
-  catalog writes (~30 us per record today).
+- **Milestone 4 (selection and streaming): implemented and approved 2026-12-14** (not
+  committed yet). Scope and questions: `agent/notes/m4-scope-and-questions.md` (section 4: what
+  changed while building, one open question on window memory). Decisions #47-#55 accepted
+  (#55: default `window=4`).
+  - New modules: `_random.py` (SplitMix64, keyed Feistel permutation; pinned outputs),
+    `select.py` (`Selection`: query, split, sample, save/load with digests and typed columns,
+    remap), `stream.py` (planner over chunk units, round-robin dealing, windows, exact shuffle,
+    truncate/repeat balancing, prefetching reader, `Item`, `StreamState`, resume).
+  - `_catalog.Catalogs.query` (newest-wins `WHERE` over several files, read-only, temp key
+    tables); `_view.View` global-row helpers; `Store.select/all/stream`.
+  - FORMAT.md 11 rewritten (digests, column encoding, alignment, remapping); design.md 5.5/5.6
+    and the API stub updated.
+  - Tests: `tests/test_{random,select,stream}.py` + planning tests in `test_scale.py` (336 pass,
+    3.13): model-based query test across commits, shared content, every column type and NULL,
+    aligned plain ZIP, remap after optimize, damaged files; every shuffle mode covers the
+    selection once, determinism, disjoint slots, truncate/repeat, resume at every cut for rank
+    and worker streams, fresh interpreter and fork agree, large/sparse/compressed reads, flat
+    memory vs object size, planning memory flat vs rows.
+  - Measured (synthetic 10^8-row index, py3.13, local NVMe, at 5a5901a + working tree): plan
+    all 0.02 s / 19 MB; a 10^7-object selection 0.2 s / 28 MB; exact shuffle 0.15 us/position.
+  - Deferred: DataLoader wiring and batch-granularity worker interleaving (Milestone 5); a
+    bulk-load path for catalog writes; subset reshuffle (#51).
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
   size is user-tunable, so the 64 MiB default is not a design risk; measure it later in the
   benchmark milestone. Not part of Milestone 1.
