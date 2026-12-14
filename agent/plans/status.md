@@ -57,11 +57,47 @@
     `stats.records`; a property test recounts objects, records and stored bytes from the files.
   - Deferred: parallel `put_many`/`threads` (Milestone 5), merge policy, `optimize`, GC,
     `verify` (Milestone 3); garbage left by crashes is collected by GC then.
-- **Next session: Milestone 3, maintenance and integrity** (design.md section 8.3): geometric
-  merge policy for index and catalog files, `optimize`, compaction, `reshuffle`, GC with
-  retention, `verify` (quick/structure/full, including the #36 stats check), index rebuild;
-  scale tests at 10^9 synthetic entries. Start by reading design.md 5.4, 5.5 and 5.7 and
-  FORMAT.md 7.8, 8, 10.3 and 12; stop for review at the end.
+- **Milestone 3 (maintenance and integrity): done and approved 2026-12-14.**
+  - Decisions #37-#40 accepted by the user (index may omit dead entries; `min_dead_fraction`
+    default 0.10; `Writer.repair()`; `reshuffle: bool` only). #41-#46 accepted after review
+    (merge policy kept inside commit with no size cap; GC defaults kept, docstring warns
+    against GC under long fixed-snapshot readers).
+  - New modules: `_view.py` (snapshot view, moved from `store.py`, tolerates damaged files),
+    `_maintain.py` (geometric merge at commit, `optimize` with compaction/undersized-shard
+    merging/reshuffle, `gc`), `_verify.py` (`verify` at three levels, `plan_repair`).
+  - `_index.py`: one streaming section writer; `merge_indexes` with dropped rows and shards in
+    bounded memory (range-by-range k-way merge of lookup columns, prefix ties resolved by full
+    digest); `find_many` (vectorized lookups); blockwise `Index.verify`; `check_unique`;
+    `rebuild_index(keep=...)`. `write_index` now leaves out empty shards.
+  - `_catalog.py`: `WorkingCatalog.absorb`, `merge` (newest-wins, tombstones kept unless the run
+    starts at the oldest file), deferred index creation, 256 MiB cache, `Catalogs.iter_live`.
+    Fixed a late-binding bug in `iter_live` found by the property test.
+  - `_shard.ShardWriter.copy` (byte-for-byte entry copy). Public: `Store.verify`,
+    `Writer.optimize/gc/repair`, `Problem`, `VerifyReport`, `GcReport`.
+  - A reader whose catalog file was collected now gets `SnapshotExpiredError` (was a raw
+    sqlite3 error).
+  - FORMAT.md 7, 7.6, 7.8, 8, 10.3, 12 updated for #37 and the catalog-merge rule; stub and
+    design.md updated.
+  - Tests: `tests/test_{maintain,verify,scale}.py` plus additions to `test_index.py` and
+    `test_catalog.py` (264 pass, 3.12-3.14): dict-model property test through
+    optimize/reshuffle/gc; crash injection while optimizing (6 points); corruption of shards,
+    directories, index files (trailer, header, lost file), deletion list, manifest stats, catalog
+    records and catalog files, each verified and repaired where possible; bounded memory for
+    merge/verify vs row count and for optimize vs object size.
+  - Scale runs (`tests/test_scale.py --run-slow`, 7846132 plus the M3 working tree, Python
+    3.13.9, x86_64, local NVMe, warm page cache):
+    - index, 10^9 rows (80.1 GB): write 8 inputs 361 s; merge 8 -> 1 187 s, peak 706 MB;
+      verify 113 s, peak 1185 MB (the per-row "seen" array is 1 byte per row); find 8.4 µs
+      warm; find_many 1.4 µs per digest.
+    - catalog, 10^8 rows (13.9 GB): write two halves 3008 s (row-by-row inserts through the
+      writer, about 30 µs per row; a bulk-load path is a later optimization); merge 2 -> 1
+      177 s; lookup 22 µs warm.
+  - Known limits (documented in decisions): commit holds the new batch's locations and the
+    deletion list as a Python set in memory; full reshuffle keeps 16 bytes per object; repair
+    keeps the referenced digests (32 bytes per object); catalog merges insert later files' keys
+    into a b-tree (random inserts for interleaved keys).
+- **Next: Milestone 4 (selection and streaming).** Later fix noted: bulk-load path for
+  catalog writes (~30 us per record today).
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
   size is user-tunable, so the 64 MiB default is not a design risk; measure it later in the
   benchmark milestone. Not part of Milestone 1.

@@ -260,11 +260,13 @@ class Store:
     def verify(
         self, level: Literal["quick", "structure", "full"] = "quick", *, jobs: int = 1
     ) -> VerifyReport:
-        """Check the snapshot.
+        """Check the snapshot and report every problem (never raises for damage).
 
-        ``quick``: every referenced file exists with the expected size; index trailers hash
-        correctly. ``structure``: also compares every shard's central directory with the
-        index. ``full``: also reads and hashes every object.
+        ``quick``: every referenced file exists with the expected size; index files and the
+        deletion list pass their checksums and structural checks; object and byte counts.
+        ``structure``: also compares every shard's central directory with the index, runs
+        SQLite's quick_check on catalog files, and checks that records and objects reference
+        each other, and the record count. ``full``: also reads and hashes every object.
         """
     def writer(
         self,
@@ -387,24 +389,26 @@ class Writer:
         """Discard everything since the last commit; the writer stays open."""
     def close(self) -> None:
         """Discard uncommitted changes and release the lock."""
-    def optimize(
-        self,
-        *,
-        reshuffle: bool | Sequence[str] = False,
-        min_dead_fraction: float = 0.25,
-    ) -> int:
-        """Merge all index files into one and all catalog files into one, rewrite shards with
-        at least ``min_dead_fraction`` deleted bytes, merge undersized shards, and commit.
-        Returns the snapshot number. Recommended after any large ingest: the result is the
-        fastest layout for reading.
+    def optimize(self, *, reshuffle: bool = False, min_dead_fraction: float = 0.10) -> int:
+        """Commit, then merge all index files into one (without deleted objects) and all catalog
+        files into one; rewrite shards with at least ``min_dead_fraction`` dead bytes and
+        combine shards whose live data would fill less than half of ``shard_size``. Returns the
+        snapshot number. Recommended after any large ingest: the result is the fastest layout
+        for reading. Dead space in shards below the threshold stays until a later rewrite.
 
         ``reshuffle=True`` also rewrites every shard into one random layout across all batches
-        (a full read and write of the data); a list of batch ids reshuffles only those. Use it
-        when batches differ systematically, for example data ingested class by class.
+        (a full read and write of the data). Use it when batches differ systematically, for
+        example data ingested class by class. (Reshuffling a subset is decided with
+        ``Selection`` in Milestone 4.)
 
         Commits also merge index and catalog files automatically when several of similar size
         accumulate, so their number stays logarithmic in the store size without ``optimize``.
         """
+    def repair(self) -> int:
+        """Rebuild what can be derived again and commit it: damaged index files (from their
+        shards' central directories), the deletion list (from the catalogs) and the manifest's
+        counts. Catalog files cannot be rebuilt (keys exist only there); a damaged one makes
+        ``repair`` raise ``FormatError``. Returns the snapshot number."""
     def gc(self, *, keep_snapshots: int = 2, keep_for_seconds: float = 86400.0) -> GcReport:
         """Delete snapshots beyond the retention policy and files no retained snapshot uses.
 

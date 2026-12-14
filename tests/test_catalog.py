@@ -201,3 +201,63 @@ def test_combined_files_match_a_dict_model(commits: list[list[tuple[str, str, in
             expected = sorted(k for k, r in model.items() if r.digest == _digest(str(value)))
             assert catalogs.keys_for(_digest(str(value))) == expected
         catalogs.close()
+
+
+@given(commits=_ops, data=st.data())
+def test_merging_a_run_of_newest_files_keeps_the_meaning(
+    commits: list[list[tuple[str, str, int]]], data: st.DataObject
+):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        model: dict[str, Record] = {}
+        paths = []
+        for number, ops in enumerate(commits):
+            base = Catalogs(root, paths, SCHEMA)
+            working = WorkingCatalog(root / f"w{number}", SCHEMA)
+            for op, key, value in ops:
+                if op == "put":
+                    record = _record(key, str(value), label=value)
+                    working.put(record)
+                    model[key] = record
+                elif key in model:
+                    working.delete(key, in_base=base.lookup(key) is not None)
+                    del model[key]
+            base.close()
+            paths.append(_publish(root, f"{number}.sqlite", working))
+        start = data.draw(st.integers(0, len(paths) - 1))
+        _catalog.merge(
+            [root / p for p in paths[start:]],
+            SCHEMA,
+            out=root / "merged.sqlite",
+            work=root / "merge-work",
+            tombstones=start > 0,
+        )
+        assert not (root / "merge-work").exists()
+        catalogs = Catalogs(root, [*paths[:start], "merged.sqlite"], SCHEMA)
+        for key in "abcdef":
+            assert catalogs.lookup(key) == model.get(key)
+        assert len(catalogs) == len(model)
+        assert list(catalogs.iter_live()) == sorted((k, r.digest) for k, r in model.items())
+        if start == 0:
+            db = sqlite3.connect(root / "merged.sqlite")
+            assert db.execute("SELECT count(*) FROM deleted_keys").fetchone() == (0,)
+            db.close()
+        catalogs.close()
+
+
+def test_merge_fills_columns_missing_from_older_files_with_null(tmp_path: Path):
+    old = WorkingCatalog(tmp_path / "w0", SCHEMA[:1])
+    old.put(Record("a", _digest("a"), 1, {"label": 1}))
+    _publish(tmp_path, "0.sqlite", old)
+    _catalog.merge(
+        [tmp_path / "0.sqlite"],
+        SCHEMA,
+        out=tmp_path / "m.sqlite",
+        work=tmp_path / "w",
+        tombstones=False,
+    )
+    catalogs = Catalogs(tmp_path, ["m.sqlite"], SCHEMA)
+    record = catalogs.lookup("a")
+    assert record is not None
+    assert record.meta == {"label": 1, "source": None}
+    catalogs.close()

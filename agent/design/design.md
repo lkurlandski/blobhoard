@@ -178,8 +178,9 @@ only if the physical order is random, so the writer randomizes placement:
   of about 512 GB of input. The reader's chunk shuffle (5.6) mixes chunks from the whole store,
   so this only matters if the input order is correlated at that scale (for example ingesting
   class by class).
-- **`reshuffle`** rewrites the selected batches, or the whole store, into one random layout,
-  for when batches differ systematically. It costs one full read and write.
+- **`reshuffle`** (`optimize(reshuffle=True)`) rewrites the whole store into one random layout,
+  for when batches differ systematically (a subset form waits for `Selection`, #40). It costs
+  one full read and write.
 - The cost of a random layout: a small metadata-selected subset is scattered, so streaming it
   takes about one read per object. Fast IID streaming of the bulk of the data is the main case.
 
@@ -206,9 +207,14 @@ own chunks.
 64 GB rewrite to add a 1 GB batch. Instead each commit adds a file, and readers search each
 file in turn. When files of similar size accumulate, the writer merges them (geometric policy,
 so there are about log N files and each object is rewritten a few times over its life). Merging
-touches only index files, never shards. **`optimize`** merges everything into one index file
-and one catalog file, compacts deletions, and merges undersized shards; it is recommended after
-any large ingest, and the CLI suggests it.
+touches only index files, never shards. The policy (#41): after a commit, the newest files are
+merged until each file is at least twice the size of the next newer one (rows for index files,
+bytes for catalog files); merges are part of the commit, so they never add snapshots. Merged
+index files leave out deleted objects, which also leave the deletion list; their bytes become
+dead space in the shards (#37). **`optimize`** merges everything into one index file and one
+catalog file (so no deletion list remains), rewrites shards with at least 10% dead bytes (#38)
+and combines shards whose live data would fill less than half of `shard_size`; it is
+recommended after any large ingest, and the CLI suggests it.
 
 ### 5.5 Catalog (#17, #27)
 
@@ -288,7 +294,8 @@ The idea is to **shuffle the read plan, not the data**, over a randomly laid-out
   re-running with `skip_existing_keys=True` skips what was committed. Re-ingesting identical
   content is a no-op.
 - **Deletes** add deleted keys to the commit's catalog file; objects left without records go to
-  the snapshot's deletion list until compaction rewrites shards with many dead bytes (25%).
+  the snapshot's deletion list until a merge of index files leaves them out (#37); their bytes
+  stay as dead space until `optimize` rewrites a shard with at least 10% dead bytes (#38).
 - **Garbage collection** removes snapshots beyond a retention policy (newest 2, or younger than
   24 hours) and every file no retained snapshot references. A reader whose snapshot was removed
   gets `SnapshotExpiredError` and reopens.
@@ -440,8 +447,9 @@ than zstd; lookups by hashes other than SHA-256 (store them as metadata).
 | `select.py` | `Selection`, splits, sampling, saved selection files |
 | `stream.py` | planning, shuffle, partitioning, prefetch, `Stream`, state |
 | `ingest.py` | `IngestSource` implementations |
-| `maintain.py` | `optimize`, `reshuffle`, compaction, GC |
-| `verify.py` | verification and index rebuild |
+| `_view.py` | one open snapshot; tolerates damaged index files so verify and repair work |
+| `_maintain.py` | merge policy, `optimize`, `reshuffle`, compaction, GC |
+| `_verify.py` | verification, `repair` (index rebuild) |
 | `cli.py` | `argparse` front end over the public API |
 | `torch.py` | PyTorch adapters (imported only when used) |
 

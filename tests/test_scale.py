@@ -1,0 +1,269 @@
+"""
+Scale tests of index and catalog files with synthetic locations (no object data).
+
+The quick tests check that merging and verifying index files use memory that does not grow with
+the number of rows. `test_index_at_scale` and `test_catalog_at_scale` measure merge time, lookup
+latency and memory at a size set by BLOBHOARD_SCALE_ROWS (default 10^6); they run with
+--run-slow, and write to BLOBHOARD_SCALE_DIR if set (an index of 10^9 rows takes 80 GB).
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import random
+import time
+import tracemalloc
+from collections.abc import Callable
+from collections.abc import Iterator
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from blobhoard import _catalog
+from blobhoard import _index
+from blobhoard._catalog import Record
+from blobhoard._catalog import WorkingCatalog
+from blobhoard._snapshot import Column
+
+OBJECT_SIZE = 100_000
+SHARD_ROWS = 20_000  # about 2 GB shards of 100 KB objects
+
+
+def _peak(fn: Callable[[], object]) -> int:
+    tracemalloc.start()
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def _synthetic_blocks(
+    rows: int, part: int, parts: int, block: int, seed: int
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """
+    (lookup, location) blocks of part `part` of `parts` interleaved synthetic indexes.
+
+    Digest prefixes are spread evenly over the 64-bit space with the parts interleaved, so a
+    merge has to interleave every range; the location column is in digest order (the lookup
+    column is then the identity), which keeps generation streaming.
+    """
+    total = rows * parts
+    step = (1 << 64) // max(total, 1)
+    for start in range(0, rows, block):
+        n = min(block, rows - start)
+        j = np.arange(start, start + n, dtype=np.uint64)
+        prefix = (j * np.uint64(parts) + np.uint64(part)) * np.uint64(step)
+        rest = np.random.default_rng([seed, part, start]).integers(0, 256, (n, 24), dtype=np.uint8)
+        raw = np.empty((n, 32), dtype=np.uint8)
+        raw[:, :8] = prefix.astype(">u8").view(np.uint8).reshape(n, 8)
+        raw[:, 8:] = rest
+        loc = np.zeros(n, dtype=_index.LOCATION_DTYPE)
+        loc["digest"] = raw.view("V32")[:, 0]
+        loc["shard"] = j // np.uint64(SHARD_ROWS)
+        loc["data_offset"] = (j % np.uint64(SHARD_ROWS)) * np.uint64(
+            OBJECT_SIZE + 4096
+        ) + np.uint64(4096)
+        loc["stored_size"] = OBJECT_SIZE
+        loc["size"] = OBJECT_SIZE
+        lookup = np.empty(n, dtype=_index.LOOKUP_DTYPE)
+        lookup["prefix"] = prefix
+        lookup["row"] = j
+        yield lookup, loc
+
+
+def _write_synthetic(path: Path, rows: int, part: int, parts: int, *, block: int = 1 << 20) -> None:
+    shards = []
+    for s in range(-(-rows // SHARD_ROWS)):
+        count = min(SHARD_ROWS, rows - s * SHARD_ROWS)
+        shards.append((f"shards/p{part}/{s:06d}.zip", count * (OBJECT_SIZE + 4096) + 4096, count))
+    bits = _index._fanout_bits(rows)
+    counts = np.zeros(1 << bits, dtype=np.int64)
+    for lookup, _ in _synthetic_blocks(rows, part, parts, block, seed=0):
+        _index._count_buckets(counts, lookup["prefix"], bits)
+    chunks = []
+    for s, (_, _, count) in enumerate(shards):
+        # Chunks of 640 rows (64 MiB of 100 KB objects).
+        first = np.arange(0, count, 640)
+        c = np.zeros(len(first), dtype=_index.CHUNK_DTYPE)
+        c["shard"] = s
+        c["rows"] = np.minimum(640, count - first)
+        c["first_row"] = first + s * SHARD_ROWS
+        c["offset"] = first * (OBJECT_SIZE + 4096) + 4096
+        c["length"] = (c["rows"].astype(np.int64) - 1) * (OBJECT_SIZE + 4096) + OBJECT_SIZE
+        chunks.append(c)
+    _index._write_sections(
+        path,
+        shards=shards,
+        n=rows,
+        bits=bits,
+        bucket_counts=counts,
+        lookup_blocks=(lk for lk, _ in _synthetic_blocks(rows, part, parts, block, seed=0)),
+        location_blocks=(lc for _, lc in _synthetic_blocks(rows, part, parts, block, seed=0)),
+        chunk_blocks=chunks,
+    )
+
+
+################################################################################
+# Bounded memory
+################################################################################
+
+
+def _merge_peak(tmp: Path, rows: int, monkeypatch: pytest.MonkeyPatch) -> int:
+    monkeypatch.setattr(_index, "MERGE_RANGE_ROWS", 1 << 13)
+    monkeypatch.setattr(_index, "VERIFY_BLOCK", 1 << 13)
+    tmp.mkdir()
+    inputs = []
+    for part in range(4):
+        _write_synthetic(tmp / f"{part}.idx", rows, part, 4, block=1 << 13)
+        index = _index.Index(tmp / f"{part}.idx")
+        index.verify()
+        inputs.append(_index.MergeInput(index, np.arange(0, rows, 1000)))
+    peak = _peak(lambda: _index.merge_indexes(tmp / "m.idx", inputs))
+    merged = _index.Index(tmp / "m.idx")
+    assert len(merged) == 4 * (rows - len(range(0, rows, 1000)))
+    verify_peak = _peak(merged.verify)
+    # Verification may hold one byte per row.
+    return max(peak, verify_peak - len(merged))
+
+
+def test_merge_and_verify_memory_does_not_grow_with_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    small = _merge_peak(tmp_path / "small", 20_000, monkeypatch)
+    large = _merge_peak(tmp_path / "large", 160_000, monkeypatch)
+    # Eight times the rows: only the fanout table and the dropped rows (8 bytes each) grow.
+    assert large < small + (1 << 20)
+
+
+################################################################################
+# Measurements at a chosen size
+################################################################################
+
+
+def _scale_rows() -> int:
+    return int(float(os.environ.get("BLOBHOARD_SCALE_ROWS", "1e6")))
+
+
+def _scale_dir(tmp_path: Path) -> Path:
+    base = os.environ.get("BLOBHOARD_SCALE_DIR")
+    path = Path(base) / f"scale-{os.getpid()}" if base is not None else tmp_path
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _report(name: str, values: dict[str, object]) -> None:
+    lines = [f"{name} ({platform.python_version()}, {platform.processor() or platform.machine()})"]
+    lines += [f"  {k}: {v}" for k, v in values.items()]
+    print("\n".join(lines))
+
+
+@pytest.mark.slow
+def test_index_at_scale(tmp_path: Path):
+    rows = _scale_rows()
+    parts = 8
+    root = _scale_dir(tmp_path)
+    started = time.perf_counter()
+    for part in range(parts):
+        _write_synthetic(root / f"{part}.idx", rows // parts, part, parts)
+    written = time.perf_counter() - started
+    inputs = [_index.Index(root / f"{part}.idx") for part in range(parts)]
+
+    tracemalloc.start()
+    started = time.perf_counter()
+    _index.merge_indexes(root / "merged.idx", inputs)
+    merge_seconds = time.perf_counter() - started
+    merge_peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    for part in range(parts):
+        (root / f"{part}.idx").unlink()
+
+    merged = _index.Index(root / "merged.idx")
+    assert len(merged) == rows // parts * parts
+    rng = random.Random(1)
+    probes = [bytes(merged.locations[rng.randrange(len(merged))]["digest"]) for _ in range(10_000)]
+    started = time.perf_counter()
+    for digest in probes:
+        assert merged.find(digest) is not None
+    find_us = (time.perf_counter() - started) / len(probes) * 1e6
+    batch = np.frombuffer(b"".join(probes), dtype="V32")
+    started = time.perf_counter()
+    assert (merged.find_many(batch) >= 0).all()
+    find_many_us = (time.perf_counter() - started) / len(probes) * 1e6
+
+    tracemalloc.start()
+    started = time.perf_counter()
+    merged.verify()
+    verify_seconds = time.perf_counter() - started
+    verify_peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    size = (root / "merged.idx").stat().st_size
+    (root / "merged.idx").unlink()
+    _report(
+        "index",
+        {
+            "rows": rows,
+            "file GB": round(size / 1e9, 2),
+            "write 8 inputs s": round(written, 1),
+            "merge 8 -> 1 s": round(merge_seconds, 1),
+            "merge peak MB": round(merge_peak / 1e6, 1),
+            "verify s": round(verify_seconds, 1),
+            "verify peak MB": round(verify_peak / 1e6, 1),
+            "find warm us": round(find_us, 1),
+            "find_many us per digest": round(find_many_us, 2),
+        },
+    )
+    assert merge_peak < 1 << 30
+
+
+SCHEMA = [Column("label", "INTEGER", indexed=True)]
+
+
+def _write_catalog(path: Path, work: Path, keys: range, salt: int) -> None:
+    working = WorkingCatalog(work, SCHEMA)
+    for i in keys:
+        digest = (i * 2654435761 + salt).to_bytes(32, "little")
+        working.put(Record(f"key/{i:012d}", digest, OBJECT_SIZE, {"label": i % 1000}))
+    working.publish(path)
+
+
+@pytest.mark.slow
+def test_catalog_at_scale(tmp_path: Path):
+    rows = _scale_rows()
+    root = _scale_dir(tmp_path)
+    started = time.perf_counter()
+    _write_catalog(root / "a.sqlite", root / "wa", range(0, rows, 2), 0)
+    _write_catalog(root / "b.sqlite", root / "wb", range(1, rows, 2), 1)
+    written = time.perf_counter() - started
+    started = time.perf_counter()
+    _catalog.merge(
+        [root / "a.sqlite", root / "b.sqlite"],
+        SCHEMA,
+        out=root / "m.sqlite",
+        work=root / "wm",
+        tombstones=False,
+    )
+    merge_seconds = time.perf_counter() - started
+    catalogs = _catalog.Catalogs(root, ["m.sqlite"], SCHEMA)
+    rng = random.Random(1)
+    keys = [f"key/{rng.randrange(rows):012d}" for _ in range(10_000)]
+    started = time.perf_counter()
+    for key in keys:
+        assert catalogs.lookup(key) is not None
+    lookup_us = (time.perf_counter() - started) / len(keys) * 1e6
+    size = (root / "m.sqlite").stat().st_size
+    catalogs.close()
+    for name in ("a.sqlite", "b.sqlite", "m.sqlite"):
+        (root / name).unlink()
+    _report(
+        "catalog",
+        {
+            "rows": rows,
+            "file GB": round(size / 1e9, 2),
+            "write 2 halves s": round(written, 1),
+            "merge 2 -> 1 s": round(merge_seconds, 1),
+            "lookup warm us": round(lookup_us, 1),
+        },
+    )

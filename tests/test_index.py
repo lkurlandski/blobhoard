@@ -63,7 +63,8 @@ def test_index_finds_every_object(shard_sizes: list[list[int]], chunk_size: int)
         index = _index.Index(path)
         index.verify()
         row = 0
-        for number, record in enumerate(records):
+        # Shards without objects are left out of the shard table.
+        for number, record in enumerate(r for r in records if len(r.locations)):
             for loc in record.locations:
                 assert index.find(bytes(loc["digest"])) == row
                 shard, found = index.location(row)
@@ -121,6 +122,110 @@ def test_merge_rejects_a_digest_in_two_indexes(tmp_path: Path):
     with pytest.raises(ValueError, match="more than once"):
         _index.merge_indexes(tmp_path / "merged.idx", [index, index])
     assert not (tmp_path / "merged.idx").exists()
+
+
+_merge_inputs = st.lists(
+    st.tuples(
+        st.lists(st.lists(st.integers(0, 3000), max_size=12), max_size=4),
+        st.sets(st.integers(0, 60)),  # dropped rows (out-of-range ones ignored)
+        st.sets(st.integers(0, 4)),  # dropped shards
+    ),
+    max_size=4,
+)
+
+
+@given(inputs=_merge_inputs, range_rows=st.sampled_from([1, 3, 1 << 22]))
+def test_merge_with_dropped_rows_keeps_exactly_the_rest(
+    inputs: list[tuple[list[list[int]], set[int], set[int]]], range_rows: int
+):
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_index, "MERGE_RANGE_ROWS", range_rows)
+        merge_inputs = []
+        kept: list[tuple[str, np.void]] = []
+        dropped: list[bytes] = []
+        first = 0
+        for i, (shard_sizes, drawn_rows, drawn_shards) in enumerate(inputs):
+            records = [
+                _shard_record(f"shards/{i}/{k:06d}.zip", sizes, first + 100 * k)
+                for k, sizes in enumerate(shard_sizes)
+                if sizes
+            ]
+            first += 1000
+            path = Path(tmp, f"{i}.idx")
+            _index.write_index(path, records, chunk_size=2000)
+            index = _index.Index(path)
+            rows = {r for r in drawn_rows if r < len(index)}
+            shard_numbers = {k for k in drawn_shards if k < len(index.shards)}
+            merge_inputs.append(
+                _index.MergeInput(
+                    index, np.array(sorted(rows), dtype=np.int64), frozenset(shard_numbers)
+                )
+            )
+            for row in range(len(index)):
+                loc = index.locations[row]
+                if row in rows or int(loc["shard"]) in shard_numbers:
+                    dropped.append(bytes(loc["digest"]))
+                else:
+                    kept.append((index.shards[int(loc["shard"])].path, loc))
+        _index.merge_indexes(Path(tmp, "m.idx"), merge_inputs)
+        merged = _index.Index(Path(tmp, "m.idx"))
+        merged.verify()
+        assert len(merged) == len(kept)
+        assert {s.path for s in merged.shards} == {path for path, _ in kept}
+        for row, (path, loc) in enumerate(kept):  # input order is kept
+            assert merged.find(bytes(loc["digest"])) == row
+            shard, found = merged.location(row)
+            assert shard.path == path
+            assert found.data_offset == int(loc["data_offset"])
+        for digest in dropped:
+            assert merged.find(digest) is None
+
+
+def test_merge_orders_digests_whose_prefixes_collide(tmp_path: Path):
+    prefix = b"\x42" * 8
+    records = []
+    for i in range(3):
+        record = _shard_record(f"shards/{i}.zip", [10, 10], first=10 * i)
+        for k in range(2):
+            raw = prefix + bytes([3 - i, k]) + bytes(22)
+            record.locations[k]["digest"] = np.frombuffer(raw, dtype="V32")[0]
+        records.append(record)
+        _index.write_index(tmp_path / f"{i}.idx", [record])
+    _index.merge_indexes(
+        tmp_path / "m.idx", [_index.Index(tmp_path / f"{i}.idx") for i in range(3)]
+    )
+    _index.write_index(tmp_path / "all.idx", records)
+    assert (tmp_path / "m.idx").read_bytes() == (tmp_path / "all.idx").read_bytes()
+
+
+@given(shard_sizes=_shard_sizes, salt=st.integers(0, 3))
+def test_find_many_agrees_with_find(shard_sizes: list[list[int]], salt: int):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, "a.idx")
+        _index.write_index(path, _records(shard_sizes))
+        index = _index.Index(path)
+        queries = [_digest(i, salt) for i in range(30)]
+        rows = index.find_many(np.frombuffer(b"".join(queries), dtype="V32"))
+        assert [
+            index.find(q) if index.find(q) is not None else -1 for q in queries
+        ] == rows.tolist()
+
+
+def test_rebuild_can_leave_out_entries(tmp_path: Path):
+    rel = "shards/b/000000.zip"
+    (tmp_path / rel).parent.mkdir(parents=True)
+    with _shard.ShardWriter(tmp_path / rel) as w:
+        digests = [w.add([b"object %d" % k], compress=False).digest for k in range(5)]
+        w.finish()
+    dead = {digests[1], digests[3]}
+
+    def keep(column: np.ndarray) -> np.ndarray:
+        return np.array([bytes(d) not in dead for d in column], dtype=bool)
+
+    _index.rebuild_index(tmp_path / "a.idx", tmp_path, [rel], keep=keep)
+    index = _index.Index(tmp_path / "a.idx")
+    index.verify()
+    assert [index.find(d) is not None for d in digests] == [True, False, True, False, True]
 
 
 def test_rebuilt_index_is_byte_identical(tmp_path: Path):

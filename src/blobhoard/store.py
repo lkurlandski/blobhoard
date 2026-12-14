@@ -24,6 +24,7 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 from types import TracebackType
 from typing import IO
@@ -36,8 +37,10 @@ import numpy as np
 
 from blobhoard import _catalog
 from blobhoard import _index
+from blobhoard import _maintain
 from blobhoard import _shard
 from blobhoard import _snapshot
+from blobhoard import _verify
 from blobhoard import _zip
 from blobhoard import _zstd
 from blobhoard._catalog import MetaValue
@@ -48,17 +51,21 @@ from blobhoard._errors import SnapshotExpiredError
 from blobhoard._snapshot import Column
 from blobhoard._snapshot import Manifest
 from blobhoard._snapshot import Stats
+from blobhoard._view import View
 
 __all__ = [
     "ColumnType",
     "Digest",
+    "GcReport",
     "MetaValue",
     "ObjectInfo",
     "ObjectReader",
+    "Problem",
     "Ref",
     "SnapshotInfo",
     "Source",
     "Store",
+    "VerifyReport",
     "Writer",
     "create",
     "open",
@@ -185,73 +192,47 @@ class SnapshotInfo:
     message: str
 
 
-################################################################################
-# One snapshot
-################################################################################
-
-
-class _View:
+@dataclass(frozen=True, slots=True)
+class Problem:
     """
-    The immutable state of one open snapshot: its manifest, index files, deletion list and
-    catalog files.
+    One problem found by `Store.verify`.
     """
 
-    def __init__(self, root: Path, manifest: Manifest) -> None:
-        self.root = root
-        self.manifest = manifest
-        self.indexes = [_index.Index(root / p) for p in manifest.indexes]
-        self.deleted = (
-            _index.read_deletions(root / manifest.deleted)
-            if manifest.deleted is not None
-            else np.zeros(0, dtype="V32")
-        )
-        self.catalogs = _catalog.Catalogs(root, manifest.catalogs, manifest.schema)
+    path: str
+    """The file concerned, relative to the store root."""
+    message: str
+    digest: Digest | None
+    """The object concerned, if the problem is about one."""
 
-    @classmethod
-    def load(cls, root: Path, store_id: str, number: int | None) -> _View:
-        """
-        Open snapshot `number`, or the newest.
 
-        Raises:
-            FileNotFoundError: There is no snapshot `number`.
-            FormatError: A file of the snapshot is invalid.
-        """
-        if number is None:
-            numbers = _snapshot.list_snapshots(root)
-            if not numbers:
-                raise FormatError(f"{root} has no snapshots.")
-            number = numbers[-1]
-        try:
-            manifest = _snapshot.read_manifest(root, number, store_id)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"{root} has no snapshot {number}.") from None
-        return cls(root, manifest)
+@dataclass(frozen=True, slots=True)
+class VerifyReport:
+    """
+    The result of `Store.verify`.
+    """
 
-    def find(self, digest: bytes) -> tuple[str, _shard.Location] | None:
-        """
-        The shard path (relative) and location of `digest` in any index file, deleted or not.
-        """
-        for index in self.indexes:
-            row = index.find(digest)
-            if row is not None:
-                shard, loc = index.location(row)
-                return shard.path, loc
-        return None
+    level: str
+    objects_checked: int
+    """Objects examined (hashed, at level "full")."""
+    bytes_checked: int
+    """Bytes of content read and hashed (level "full" only)."""
+    problems: list[Problem]
 
-    def is_deleted(self, digest: bytes) -> bool:
-        return _index.contains_digest(self.deleted, digest)
+    @property
+    def ok(self) -> bool:
+        return not self.problems
 
-    def locate(self, digest: bytes) -> tuple[str, _shard.Location] | None:
-        """
-        Where object `digest` of this snapshot is, or None if it is not an object.
-        """
-        found = self.find(digest)
-        if found is None or self.is_deleted(digest):
-            return None
-        return found
 
-    def objects(self) -> int:
-        return sum(len(index) for index in self.indexes) - len(self.deleted)
+@dataclass(frozen=True, slots=True)
+class GcReport:
+    """
+    The result of `Writer.gc`.
+    """
+
+    snapshots_removed: list[int]
+    files_removed: int
+    """Files deleted, manifests included."""
+    bytes_freed: int
 
 
 ################################################################################
@@ -360,7 +341,7 @@ class Store:
         self._root = Path(path)
         self._store_id = _snapshot.read_descriptor(self._root)
         self._verify_reads = verify_reads
-        self._view = _View.load(self._root, self._store_id, snapshot)
+        self._view = View.load(self._root, self._store_id, snapshot)
         self._lock = threading.Lock()
         self._tables: OrderedDict[tuple[str, int], _zstd.SeekTable] = OrderedDict()
 
@@ -399,7 +380,7 @@ class Store:
         """
         numbers = _snapshot.list_snapshots(self._root)
         if numbers and numbers[-1] != self.snapshot:
-            self._view = _View.load(self._root, self._store_id, numbers[-1])
+            self._view = View.load(self._root, self._store_id, numbers[-1])
             return True
         return False
 
@@ -425,6 +406,30 @@ class Store:
                 )
             )
         return infos
+
+    def verify(
+        self, level: Literal["quick", "structure", "full"] = "quick", *, jobs: int = 1
+    ) -> VerifyReport:
+        """
+        Check this snapshot and report every problem found (it raises only for invalid
+        arguments).
+
+        Args:
+            level: "quick": every file the snapshot uses exists with the expected size, index
+                files and the deletion list pass their checksums and structural checks, and
+                the manifest's object and byte counts are right; reads every index file.
+                "structure": also compares every shard's central directory with the index,
+                checks catalog files with SQLite, checks that every record references an
+                object and every object is referenced, and the record count; reads every
+                catalog file. "full": also reads and hashes every object.
+            jobs: Threads that hash objects at level "full", one shard at a time each.
+        """
+        found = _verify.verify(self._view, level, jobs=jobs)
+        problems = [
+            Problem(path, message, Digest(digest) if digest is not None else None)
+            for path, message, digest in found.problems
+        ]
+        return VerifyReport(level, found.objects_checked, found.bytes_checked, problems)
 
     def writer(
         self,
@@ -508,7 +513,7 @@ class Store:
     # Lookup
     ############################################################################
 
-    def _resolve(self, view: _View, ref: Ref) -> tuple[bytes, Record | None]:
+    def _resolve(self, view: View, ref: Ref) -> tuple[bytes, Record | None]:
         """
         The digest of `ref`, and its record if `ref` is a key.
 
@@ -517,7 +522,7 @@ class Store:
             TypeError: `ref` is neither a str nor a Digest.
         """
         if isinstance(ref, str):
-            record = view.catalogs.lookup(ref)
+            record = self._lookup(view, ref)
             if record is None:
                 raise KeyError(ref)
             return record.digest, record
@@ -525,7 +530,14 @@ class Store:
             return bytes(ref), None
         raise TypeError(f"A ref is a key (str) or a Digest, got {type(ref).__name__}.")
 
-    def _locate(self, ref: Ref) -> tuple[_View, bytes, Record | None, str, _shard.Location]:
+    def _lookup(self, view: View, key: str) -> Record | None:
+        try:
+            return view.catalogs.lookup(key)
+        except FileNotFoundError as e:
+            self._check_expired(view)
+            raise FormatError(f"{e} The store is inconsistent (run verify).") from None
+
+    def _locate(self, ref: Ref) -> tuple[View, bytes, Record | None, str, _shard.Location]:
         view = self._view
         digest, record = self._resolve(view, ref)
         found = view.locate(digest)
@@ -538,7 +550,7 @@ class Store:
             raise KeyError(ref)
         return view, digest, record, *found
 
-    def _open_shard(self, view: _View, path: str) -> _shard.OpenShard:
+    def _open_shard(self, view: View, path: str) -> _shard.OpenShard:
         try:
             return _SHARDS.open(str(view.root / path))
         except FileNotFoundError:
@@ -547,7 +559,7 @@ class Store:
                 f"Shard {path} of snapshot {view.manifest.number} is missing."
             ) from None
 
-    def _check_expired(self, view: _View) -> None:
+    def _check_expired(self, view: View) -> None:
         if not _snapshot.snapshot_path(view.root, view.manifest.number).exists():
             raise SnapshotExpiredError(
                 f"Snapshot {view.manifest.number} of {view.root} was garbage-collected; reopen "
@@ -577,7 +589,7 @@ class Store:
     def __contains__(self, ref: object, /) -> bool:
         view = self._view
         if isinstance(ref, str):
-            return view.catalogs.lookup(ref) is not None
+            return self._lookup(view, ref) is not None
         if isinstance(ref, Digest):
             return view.locate(bytes(ref)) is not None
         return False
@@ -606,7 +618,7 @@ class Store:
         Raises:
             KeyError: The snapshot has no such key.
         """
-        record = self._view.catalogs.lookup(key)
+        record = self._lookup(self._view, key)
         if record is None:
             raise KeyError(key)
         return dict(record.meta)
@@ -975,7 +987,7 @@ class Writer:
         self._lock = _snapshot.acquire_lock(self._root, break_stale=break_stale_lock)
         self._closed = False
         try:
-            self._base = _View.load(self._root, self._store_id, None)
+            self._base = View.load(self._root, self._store_id, None)
             self._start_batch()
         except BaseException:
             _snapshot.release_lock(self._root, self._lock)
@@ -1020,9 +1032,11 @@ class Writer:
         finally:
             self.close()
 
-    def _require_open(self) -> None:
+    def _require_open(self, *, repairing: bool = False) -> None:
         if self._closed:
             raise ValueError("The writer is closed; start a new one with Store.writer().")
+        if not repairing:
+            self._base.check()
 
     ############################################################################
     # Records
@@ -1287,6 +1301,9 @@ class Writer:
         """
         Publish everything written so far as a new snapshot.
 
+        Commits also merge index and catalog files when several of similar size have
+        accumulated, so their number stays logarithmic in the size of the store.
+
         Returns:
             The new snapshot's number, or the current one if there was nothing to commit.
 
@@ -1295,7 +1312,9 @@ class Writer:
                 was broken). Nothing is lost from the store, but this writer's changes are not
                 published and the writer is closed.
         """
-        self._require_open()
+        # NOTE: a writer on a damaged snapshot can make no changes, so it must still be able to
+        # "commit" nothing when it leaves a with block.
+        self._require_open(repairing=True)
         root = self._root
         base = self._base.manifest
         _snapshot.fault("commit-start")
@@ -1304,68 +1323,116 @@ class Writer:
                 self._finish_slot(number)
         if not (self._finished or self._working.changed or self._schema_changed):
             return base.number
+        self._base.check()
         if self._finished:
             _snapshot.fsync_dir(root / "shards" / self._batch)
             _snapshot.fsync_dir(root / "shards")
         _snapshot.fault("shards-written")
 
-        indexes = list(base.indexes)
-        if self._finished:
-            relpath = f"index/{self._batch}.idx"
-            _index.write_index(root / relpath, self._finished, chunk_size=self._chunk_size)
-            indexes.append(relpath)
-        _snapshot.fault("index-written")
-
-        deleted, stored_delta = self._deletions()
-        deleted_path = base.deleted
-        if deleted != {bytes(d) for d in self._base.deleted.tolist()}:
-            deleted_path = None
-            if deleted:
-                deleted_path = f"index/{self._batch}.del"
-                _index.write_deletions(root / deleted_path, sorted(deleted))
-        _snapshot.fsync_dir(root / "index")
-        _snapshot.fault("deletions-written")
-
-        catalogs = list(base.catalogs)
-        _, deleted_keys = self._working.counts()
-        if self._working.changed or self._schema_changed:
-            relpath = f"catalog/{self._batch}.sqlite"
-            self._working.publish(root / relpath)
-            _snapshot.fsync_dir(root / "catalog")
-            catalogs.append(relpath)
-        else:
-            self._working.discard()
-        _snapshot.fault("catalog-written")
-
-        objects = sum(len(i) for i in self._base.indexes) + sum(
-            len(r.locations) for r in self._finished
-        )
+        created: list[str] = []  # files written for this commit; some may be merged away
+        indexes, deleted, deleted_path, stored_delta = self._commit_indexes(created)
+        catalogs, deleted_keys = self._commit_catalogs(created)
         manifest = Manifest(
             store_id=self._store_id,
             number=base.number + 1,
             parent=base.number,
             created=_snapshot.utc_now(),
-            indexes=tuple(indexes),
+            indexes=tuple(path for path, _ in indexes),
             deleted=deleted_path,
             catalogs=tuple(catalogs),
             schema=tuple(self._schema),
             stats=Stats(
-                objects=objects - len(deleted),
+                objects=sum(len(index) for _, index in indexes) - len(deleted),
                 records=base.stats.records + self._new_keys - deleted_keys,
                 stored_bytes=base.stats.stored_bytes + stored_delta,
             ),
             message=self._message if message is None else message,
         )
-        try:
-            _snapshot.publish(root, manifest)
-        except BaseException:
-            self._closed = True
-            _snapshot.release_lock(root, self._lock)
-            raise
-        _snapshot.fault("committed")
-        self._base = _View(root, manifest)
+        self._publish(manifest)
+        # Files merged away before publication were never part of a snapshot.
+        used = {*manifest.indexes, *manifest.catalogs}
+        _snapshot.remove_quietly([root / path for path in created if path not in used])
         self._start_batch()
         return manifest.number
+
+    def _commit_indexes(
+        self, created: list[str]
+    ) -> tuple[list[tuple[str, _index.Index]], np.ndarray, str | None, int]:
+        """
+        Write the commit's index file and deletion list, merging index files as the policy
+        says.
+
+        Returns:
+            The index files, the deletion list's digests and path, and the change in stored
+            bytes of live objects.
+        """
+        root = self._root
+        base = self._base.manifest
+        indexes = list(zip(base.indexes, self._base.indexes, strict=True))
+        if self._finished:
+            relpath = f"index/{self._batch}.idx"
+            _index.write_index(root / relpath, self._finished, chunk_size=self._chunk_size)
+            created.append(relpath)
+            indexes.append((relpath, _index.Index(root / relpath)))
+        _snapshot.fault("index-written")
+
+        deleted_set, stored_delta = self._deletions()
+        deleted = np.frombuffer(b"".join(sorted(deleted_set)), dtype="V32")
+        indexes, deleted = _maintain.merge_indexes_if_due(root, indexes, deleted)
+        created += [path for path, _ in indexes if path not in base.indexes]
+        _snapshot.fault("indexes-merged")
+        deleted_path = base.deleted
+        if deleted.tobytes() != self._base.deleted.tobytes():
+            deleted_path = None
+            if len(deleted):
+                deleted_path = f"index/{self._batch}.del"
+                _index.write_deletions(root / deleted_path, deleted.tolist())
+        _snapshot.fsync_dir(root / "index")
+        _snapshot.fault("deletions-written")
+        return indexes, deleted, deleted_path, stored_delta
+
+    def _commit_catalogs(self, created: list[str]) -> tuple[list[str], int]:
+        """
+        Publish the working catalog and merge catalog files as the policy says.
+
+        Returns:
+            The catalog files and the number of keys this commit deleted.
+        """
+        root = self._root
+        base = self._base.manifest
+        catalogs = list(base.catalogs)
+        _, deleted_keys = self._working.counts()
+        if self._working.changed or self._schema_changed:
+            relpath = f"catalog/{self._batch}.sqlite"
+            self._working.publish(root / relpath)
+            created.append(relpath)
+            catalogs = _maintain.merge_catalogs_if_due(root, [*catalogs, relpath], self._schema)
+            created += [path for path in catalogs if path not in base.catalogs]
+            _snapshot.fsync_dir(root / "catalog")
+        else:
+            self._working.discard()
+        _snapshot.fault("catalog-written")
+        return catalogs, deleted_keys
+
+    def _publish(self, manifest: Manifest) -> None:
+        """
+        Publish `manifest` and make it the base of further changes.
+        """
+        try:
+            _snapshot.publish(self._root, manifest)
+        except BaseException:
+            self._closed = True
+            _snapshot.release_lock(self._root, self._lock)
+            raise
+        _snapshot.fault("committed")
+        self._base = View(self._root, manifest)
+
+    def _restart(self) -> None:
+        """
+        Start a new batch after publishing a snapshot that was not built from this batch.
+        """
+        self._discard()
+        self._start_batch()
 
     def _deletions(self) -> tuple[set[bytes], int]:
         """
@@ -1393,6 +1460,131 @@ class Writer:
         found = self._base.find(digest)
         assert found is not None
         return found[1].stored_size
+
+    ############################################################################
+    # Maintenance
+    ############################################################################
+
+    def optimize(self, *, reshuffle: bool = False, min_dead_fraction: float = 0.10) -> int:
+        """
+        Commit, then publish the fastest layout for reading: one index file without deleted
+        objects and one catalog file. Recommended after any large ingest.
+
+        Shards are rewritten only where it pays: those with at least `min_dead_fraction` of
+        their bytes dead (deleted objects), and shards whose live data would fill less than
+        half of `shard_size`, which are combined. Objects are copied as stored, without
+        decompressing them. Dead space in other shards stays until a later `optimize` rewrites
+        them; deleted objects are never visible.
+
+        Args:
+            reshuffle: Rewrite every shard so that all objects are in one random order across
+                batches (a full read and write of the data). Use it when batches differ
+                systematically, for example data ingested class by class.
+            min_dead_fraction: The share of dead bytes, in (0, 1], from which a shard is
+                rewritten. Higher values rewrite less and leave more dead space.
+
+        Returns:
+            The new snapshot's number, or the current one if the store was already optimized.
+        """
+        self._require_open()
+        if not 0 < min_dead_fraction <= 1:
+            raise ValueError(f"min_dead_fraction must be in (0, 1], got {min_dead_fraction}.")
+        self.commit()
+        base = self._base
+        result = _maintain.optimize(
+            self._root,
+            base,
+            shard_size=self._shard_size,
+            chunk_size=self._chunk_size,
+            alignment=self._alignment,
+            min_dead_fraction=min_dead_fraction,
+            reshuffle=reshuffle,
+            rng=self._rng,
+        )
+        if result is None:
+            return base.manifest.number
+        indexes, catalogs = result
+        manifest = replace(
+            base.manifest,
+            number=base.manifest.number + 1,
+            parent=base.manifest.number,
+            created=_snapshot.utc_now(),
+            indexes=tuple(indexes),
+            deleted=None,
+            catalogs=tuple(catalogs),
+            message="reshuffle" if reshuffle else "optimize",
+        )
+        self._publish(manifest)
+        self._restart()
+        return manifest.number
+
+    def gc(self, *, keep_snapshots: int = 2, keep_for_seconds: float = 86400.0) -> GcReport:
+        """
+        Delete snapshots beyond the retention policy, then every file no remaining snapshot
+        uses (shards replaced by `optimize`, files of crashed writers, merged-away index and
+        catalog files).
+
+        A snapshot is kept if it is among the newest `keep_snapshots` *or* younger than
+        `keep_for_seconds`, so readers that opened it recently keep working. A reader whose
+        snapshot was removed gets `SnapshotExpiredError` and can reopen the store. Do not run
+        `gc` while a job that must see one fixed snapshot for longer than that is reading.
+
+        Raises:
+            FormatError: A retained snapshot cannot be read; nothing was deleted.
+        """
+        self._require_open()
+        if keep_snapshots < 1 or keep_for_seconds < 0:
+            raise ValueError("keep_snapshots must be at least 1 and keep_for_seconds non-negative.")
+        result = _maintain.gc(
+            self._root,
+            self._store_id,
+            keep_snapshots=keep_snapshots,
+            keep_for_seconds=keep_for_seconds,
+            protect=[self._root / "shards" / self._batch, self._working.path],
+        )
+        return GcReport(result.snapshots_removed, result.files_removed, result.bytes_freed)
+
+    def repair(self) -> int:
+        """
+        Rebuild what can be derived again and publish it: damaged index files (from the central
+        directories of their shards), the deletion list (from the catalogs) and the counts in
+        the manifest. Uncommitted changes are committed first.
+
+        Run `Store.verify` afterwards: problems repair cannot fix remain, such as lost shards or
+        damaged catalog files (keys exist only in catalog files).
+
+        Returns:
+            The new snapshot's number, or the current one if nothing needed repair.
+
+        Raises:
+            FormatError: A catalog file is damaged, so live objects cannot be told from dead
+                ones.
+        """
+        self._require_open(repairing=True)
+        if not self._base.damaged:
+            self.commit()
+        base = self._base
+        plan = _verify.plan_repair(base, chunk_size=self._chunk_size)
+        if plan is None:
+            return base.manifest.number
+        deleted_path = None
+        if len(plan.deleted):
+            deleted_path = f"index/{_snapshot.new_batch_id()}.del"
+            _index.write_deletions(self._root / deleted_path, plan.deleted.tolist())
+        _snapshot.fsync_dir(self._root / "index")
+        manifest = replace(
+            base.manifest,
+            number=base.manifest.number + 1,
+            parent=base.manifest.number,
+            created=_snapshot.utc_now(),
+            indexes=tuple(plan.indexes),
+            deleted=deleted_path,
+            stats=plan.stats,
+            message="repair",
+        )
+        self._publish(manifest)
+        self._restart()
+        return manifest.number
 
     def abort(self) -> None:
         """

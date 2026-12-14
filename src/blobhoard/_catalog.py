@@ -41,11 +41,14 @@ __all__ = [
     "check_column_name",
     "check_key",
     "check_value",
+    "merge",
+    "open_file",
 ]
 
 type MetaValue = int | float | str | bytes | None
 
 PAGE_SIZE = 65536
+CACHE_KIB = 256 << 10
 MAX_KEY_BYTES = 4096
 RESERVED_COLUMNS = ("key", "digest", "size")
 _COLUMN_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
@@ -149,7 +152,7 @@ class WorkingCatalog:
         schema: The user columns.
     """
 
-    def __init__(self, path: Path, schema: Sequence[Column]) -> None:
+    def __init__(self, path: Path, schema: Sequence[Column], *, indexes: bool = True) -> None:
         self.path = path
         self.schema = list(schema)
         self._db = _connect_uri(path, {"vfs": "unix-none", "mode": "rwc"})
@@ -157,6 +160,9 @@ class WorkingCatalog:
         db.execute(f"PRAGMA page_size = {PAGE_SIZE}")
         db.execute("PRAGMA journal_mode = OFF")
         db.execute("PRAGMA synchronous = OFF")
+        # NOTE: SQLite's default cache (2 MB) makes inserts with random keys or digests read
+        # pages back from disk once the file outgrows it; measured 9x slower at 10^6 records.
+        db.execute(f"PRAGMA cache_size = -{CACHE_KIB}")
         db.execute(
             "CREATE TABLE blobhoard_info (name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) "
             "WITHOUT ROWID"
@@ -167,12 +173,29 @@ class WorkingCatalog:
             "digest BLOB NOT NULL CHECK (length(digest) = 32), "
             f"size INTEGER NOT NULL CHECK (size >= 0){user}) WITHOUT ROWID"
         )
-        db.execute("CREATE INDEX records_digest ON records (digest)")
         db.execute("CREATE TABLE deleted_keys (key TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID")
+        self._indexed = False
+        if indexes:
+            self.create_indexes()
+        db.execute("BEGIN")
+
+    def create_indexes(self) -> None:
+        """
+        Create the digest index and the indexes of indexed user columns. A working catalog
+        made with `indexes=False` must call this before publishing: building an index once from
+        sorted data is much faster than maintaining it row by row (18x at 10^6 records).
+        """
+        db = self._db
+        transaction = db.in_transaction
+        if transaction:
+            db.execute("COMMIT")
+        db.execute("CREATE INDEX records_digest ON records (digest)")
         for column in self.schema:
             if column.indexed:
                 self._create_index(column.name)
-        db.execute("BEGIN")
+        self._indexed = True
+        if transaction:
+            db.execute("BEGIN")
 
     def _create_index(self, name: str) -> None:
         self._db.execute(f"CREATE INDEX {_quote('records_' + name)} ON records ({_quote(name)})")
@@ -190,7 +213,7 @@ class WorkingCatalog:
 
     def add_column(self, column: Column) -> None:
         self._db.execute(f"ALTER TABLE records ADD COLUMN {_quote(column.name)} {column.type}")
-        if column.indexed:
+        if column.indexed and self._indexed:
             self._create_index(column.name)
         self.schema.append(column)
 
@@ -254,11 +277,62 @@ class WorkingCatalog:
         (deleted,) = self._db.execute("SELECT count(*) FROM deleted_keys").fetchone()
         return int(records), int(deleted)
 
+    def absorb(self, path: Path, *, tombstones: bool) -> None:
+        """
+        Apply a published catalog file on top of the working catalog, as if its changes had
+        been made here: its records replace these, and its deleted keys remove records.
+
+        Args:
+            path: The catalog file.
+            tombstones: Keep its deleted keys in `deleted_keys` (needed while older catalog
+                files are still part of the snapshot, so the deletions keep hiding their
+                records).
+
+        Raises:
+            FormatError: The file is not a valid catalog file.
+        """
+        db = self._db
+        db.execute("COMMIT")
+        uri = f"file:{urllib.parse.quote(str(path))}?mode=ro&immutable=1"
+        db.execute("ATTACH DATABASE ? AS src", (uri,))
+        try:
+            try:
+                present = {row[1] for row in db.execute("PRAGMA src.table_info(records)")}
+                db.execute("SELECT 1 FROM src.deleted_keys LIMIT 1")
+            except sqlite3.DatabaseError as e:
+                raise FormatError(f"{path} is not a valid catalog file: {e}") from None
+            if not {"key", "digest", "size"} <= present:
+                raise FormatError(f"{path} is not a valid catalog file: records lacks columns.")
+            names = "".join(f", {_quote(c.name)}" for c in self.schema)
+            values = "".join(
+                f", {_quote(c.name) if c.name in present else 'NULL'}" for c in self.schema
+            )
+            db.execute("BEGIN")
+            # Column names are validated identifiers; nothing here comes from values.
+            db.execute(
+                f"INSERT OR REPLACE INTO main.records (key, digest, size{names}) "  # noqa: S608
+                f"SELECT key, digest, size{values} FROM src.records"
+            )
+            db.execute("DELETE FROM main.records WHERE key IN (SELECT key FROM src.deleted_keys)")
+            if tombstones:
+                db.execute(
+                    "INSERT OR IGNORE INTO main.deleted_keys SELECT key FROM src.deleted_keys"
+                )
+            db.execute("DELETE FROM main.deleted_keys WHERE key IN (SELECT key FROM src.records)")
+            db.execute("COMMIT")
+        finally:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            db.execute("DETACH DATABASE src")
+            db.execute("BEGIN")
+
     def publish(self, path: Path) -> None:
         """
         Write the changes to a new catalog file at `path`, fsync it, and delete the working
         file. The working catalog is unusable afterwards.
         """
+        if not self._indexed:
+            self.create_indexes()
         db = self._db
         info = [
             ("format_version", json.dumps(list(FORMAT_VERSION))),
@@ -289,6 +363,35 @@ class WorkingCatalog:
         """
         self._db.close()
         self.path.unlink(missing_ok=True)
+
+
+def merge(
+    files: Sequence[Path],
+    schema: Sequence[Column],
+    *,
+    out: Path,
+    work: Path,
+    tombstones: bool,
+) -> None:
+    """
+    Combine catalog files, oldest first, into one new file with the same newest-wins meaning.
+
+    Args:
+        files: The catalog files, oldest first.
+        schema: The snapshot's user columns.
+        out: The catalog file to create (fsynced).
+        work: A working file to create and remove (under the store's `tmp/`).
+        tombstones: Keep deleted keys: needed unless `files` include the snapshot's oldest
+            catalog file, since otherwise the deletions must keep hiding older records.
+    """
+    working = WorkingCatalog(work, schema, indexes=False)
+    try:
+        for path in files:
+            working.absorb(path, tombstones=tombstones)
+        working.publish(out)
+    except BaseException:
+        working.discard()
+        raise
 
 
 ################################################################################
@@ -323,6 +426,9 @@ class _File:
 
     def __init__(self, path: Path, schema: Sequence[Column]) -> None:
         self.path = path
+        if not path.is_file():
+            # SQLite reports only "unable to open"; callers need to tell a missing file apart.
+            raise FileNotFoundError(f"Catalog file {path} is missing.")
         self.db = _connect_uri(path, {"mode": "ro", "immutable": "1"})
         try:
             present = {row[1] for row in self.db.execute("PRAGMA table_info(records)")}
@@ -363,6 +469,34 @@ def _tagged(
 ) -> Iterator[tuple[str, int, bool]]:
     for (key,) in rows:
         yield str(key), -rank, alive
+
+
+def open_file(path: Path, schema: Sequence[Column]) -> _File:
+    """
+    Open one published catalog file read-only (the caller closes `.db`).
+
+    Raises:
+        FormatError: The file is not a valid catalog file.
+    """
+    return _File(path, schema)
+
+
+def _with_digest(
+    rows: Iterable[tuple[object, ...]], rank: int
+) -> Iterator[tuple[str, int, int, bytes]]:
+    """
+    (key, -rank, alive, digest) for rows of (key, digest) from records or (key,) from
+    deleted_keys; newer files sort first for the same key.
+    """
+    # NOTE: a function, not a generator expression in the caller's loop, so that `rank` is
+    # bound per file rather than read when the generator runs.
+    for row in rows:
+        if len(row) == 2:
+            digest = row[1]
+            assert isinstance(digest, bytes)
+            yield str(row[0]), -rank, 1, digest
+        else:
+            yield str(row[0]), -rank, 0, b""
 
 
 class Catalogs:
@@ -424,6 +558,35 @@ class Catalogs:
             if record is not None and record.digest == digest:
                 keys.append(key)
         return keys
+
+    def iter_live(self) -> Iterator[tuple[str, bytes]]:
+        """
+        (key, digest) of every record of the snapshot (newest wins), in key order.
+
+        Streams over separate connections, so memory does not depend on the number of records
+        and other users of this object are not blocked.
+
+        Raises:
+            FormatError: A catalog file is not valid.
+        """
+        files = [_File(self.root / p, self.schema) for p in self.paths]
+        try:
+            streams = []
+            for rank, f in enumerate(files):
+                records = f.db.execute("SELECT key, digest FROM records ORDER BY key")
+                deleted = f.db.execute("SELECT key FROM deleted_keys ORDER BY key")
+                streams.append(
+                    heapq.merge(_with_digest(records, rank), _with_digest(deleted, rank))
+                )
+            last = None
+            for key, _, alive, digest in heapq.merge(*streams):
+                if key != last:
+                    last = key
+                    if alive:
+                        yield key, digest
+        finally:
+            for f in files:
+                f.db.close()
 
     def __len__(self) -> int:
         """

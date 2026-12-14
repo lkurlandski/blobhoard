@@ -21,13 +21,17 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import mmap
 import os
 import struct
+from collections.abc import Callable
 from collections.abc import Generator
 from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 from typing import BinaryIO
 
@@ -40,8 +44,10 @@ from blobhoard._errors import FormatError
 __all__ = [
     "DEFAULT_CHUNK_SIZE",
     "Index",
+    "MergeInput",
     "ShardRecord",
     "check_path",
+    "check_unique",
     "contains_digest",
     "merge_indexes",
     "read_deletions",
@@ -99,6 +105,8 @@ CHUNK_DTYPE = np.dtype(
 assert (LOCATION_DTYPE.itemsize, LOOKUP_DTYPE.itemsize, CHUNK_DTYPE.itemsize) == (64, 16, 32)
 
 _MAX_CHUNK_ROWS = 0xFFFFFFFF
+# Rows processed at once when verifying or merging (64 MiB of locations).
+VERIFY_BLOCK = 1 << 20
 
 
 def _align(offset: int) -> int:
@@ -175,8 +183,8 @@ class ShardRecord:
         """
         entries = directory.entries
         locations = np.zeros(len(entries), dtype=LOCATION_DTYPE)
-        for field in ("digest", "method", "stored_size", "size"):
-            locations[field] = entries[field]
+        for name in ("digest", "method", "stored_size", "size"):
+            locations[name] = entries[name]
         locations["data_offset"] = directory.data_offsets
         return cls(path, file_size, locations)
 
@@ -190,9 +198,13 @@ def write_index(
     """
     Write a new index file for `shards`, numbered in the given order.
 
+    Holds every location in memory (64 bytes per object); `merge_indexes` combines index files
+    in bounded memory.
+
     Args:
         path: The file to create; it must not exist. It is fsynced before returning.
-        shards: The shards, each with its objects in physical order.
+        shards: The shards, each with its objects in physical order. Shards without objects
+            are left out.
         chunk_size: Target bytes per chunk. A chunk is closed before it would exceed this; an
             object larger than the target gets a chunk of its own.
 
@@ -202,6 +214,7 @@ def write_index(
     """
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
+    shards = [s for s in shards if len(s.locations)]
     parts = []
     chunks = []
     row = 0
@@ -221,7 +234,29 @@ def write_index(
         row += len(loc)
     locations = np.concatenate(parts) if parts else np.zeros(0, dtype=LOCATION_DTYPE)
     chunk_table = np.concatenate(chunks) if chunks else np.zeros(0, dtype=CHUNK_DTYPE)
-    _write(path, [(s.path, s.file_size) for s in shards], locations, chunk_table)
+
+    n = len(locations)
+    order = _sort_by_digest(locations["digest"])
+    sorted_cols = _digest_columns(locations["digest"][order])
+    if n > 1 and (sorted_cols[1:] == sorted_cols[:-1]).all(axis=1).any():
+        raise ValueError("A digest appears more than once in the index.")
+    lookup = np.empty(n, dtype=LOOKUP_DTYPE)
+    lookup["prefix"] = sorted_cols[:, 0] if n else 0
+    lookup["row"] = order
+    bits = _fanout_bits(n)
+    fanout = np.zeros(1 << bits, dtype=np.int64)
+    _count_buckets(fanout, lookup["prefix"], bits)
+    table = [(s.path, s.file_size, len(s.locations)) for s in shards]
+    _write_sections(
+        path,
+        shards=table,
+        n=n,
+        bits=bits,
+        bucket_counts=fanout,
+        lookup_blocks=[lookup],
+        location_blocks=[locations],
+        chunk_blocks=[chunk_table],
+    )
 
 
 def _chunk(loc: np.ndarray, shard: int, first_row: int, chunk_size: int) -> np.ndarray:
@@ -243,64 +278,114 @@ def _chunk(loc: np.ndarray, shard: int, first_row: int, chunk_size: int) -> np.n
     return np.array(out, dtype=CHUNK_DTYPE)
 
 
-def _write(
-    path: str | os.PathLike[str],
-    shards: Sequence[tuple[str, int]],
-    locations: np.ndarray,
-    chunks: np.ndarray,
-) -> None:
-    n = len(locations)
-    order = _sort_by_digest(locations["digest"])
-    sorted_cols = _digest_columns(locations["digest"][order])
-    if n > 1 and (sorted_cols[1:] == sorted_cols[:-1]).all(axis=1).any():
-        raise ValueError("A digest appears more than once in the index.")
-    lookup = np.empty(n, dtype=LOOKUP_DTYPE)
-    lookup["prefix"] = sorted_cols[:, 0] if n else 0
-    lookup["row"] = order
-
+def _fanout_bits(n: int) -> int:
     # NOTE: about 64-127 lookup records per fanout bucket, so a lookup reads one page of them.
-    bits = min(max((n // 64).bit_length() - 1, 0), MAX_FANOUT_BITS)
-    top = lookup["prefix"] >> np.uint64(64 - bits) if bits else np.zeros(n, dtype=np.uint64)
-    fanout = np.cumsum(np.bincount(top.astype(np.int64), minlength=1 << bits), dtype="<u8")
+    return min(max((n // 64).bit_length() - 1, 0), MAX_FANOUT_BITS)
 
+
+def _count_buckets(counts: np.ndarray, prefixes: np.ndarray, bits: int) -> None:
+    """
+    Add the number of prefixes in each top-`bits` bucket to `counts`.
+    """
+    if bits:
+        top = (prefixes.astype(np.uint64) >> np.uint64(64 - bits)).astype(np.int64)
+        counts += np.bincount(top, minlength=len(counts))
+    else:
+        counts[0] += len(prefixes)
+
+
+class _HashingWriter:
+    """
+    Writes a file sequentially, hashing every byte, with zero padding up to section offsets.
+    """
+
+    def __init__(self, f: BinaryIO) -> None:
+        self.f = f
+        self.sha = hashlib.sha256()
+        self.pos = 0
+
+    def write(self, data: bytes | memoryview) -> None:
+        self.sha.update(data)
+        self.f.write(data)
+        self.pos += len(data)
+
+    def pad_to(self, offset: int) -> None:
+        assert offset >= self.pos
+        self.write(bytes(offset - self.pos))
+
+
+def _write_sections(
+    path: str | os.PathLike[str],
+    *,
+    shards: Sequence[tuple[str, int, int]],
+    n: int,
+    bits: int,
+    bucket_counts: np.ndarray,
+    lookup_blocks: Iterable[np.ndarray],
+    location_blocks: Iterable[np.ndarray],
+    chunk_blocks: Iterable[np.ndarray],
+) -> None:
+    """
+    Write an index file sequentially from blocks of its sections, so that an index of any
+    size is written in bounded memory.
+
+    Args:
+        path: The file to create.
+        shards: (path, file size, rows) of each shard, in shard-number order.
+        n: The number of objects; the blocks must hold exactly this many rows.
+        bits: Fanout bits.
+        bucket_counts: Number of lookup records in each fanout bucket.
+        lookup_blocks, location_blocks, chunk_blocks: The sections, in order.
+    """
     shard_table = bytearray()
     row = 0
-    counts = np.bincount(locations["shard"].astype(np.int64), minlength=len(shards))
-    for (shard_path, file_size), count in zip(shards, counts.tolist(), strict=True):
+    for shard_path, file_size, rows in shards:
         encoded = shard_path.encode()
-        shard_table += _SHARD_RECORD.pack(file_size, row, count, len(encoded)) + encoded
-        row += count
-
-    sections = [fanout.tobytes(), lookup.tobytes(), locations.tobytes(), chunks.tobytes()]
-    sections.append(bytes(shard_table))
+        shard_table += _SHARD_RECORD.pack(file_size, row, rows, len(encoded)) + encoded
+        row += rows
+    assert row == n, (row, n)
+    chunk_list = list(chunk_blocks)
+    c = sum(len(b) for b in chunk_list)
+    fanout = np.cumsum(bucket_counts, dtype="<u8")
+    assert int(fanout[-1]) == n
+    sizes = [len(fanout) * 8, 16 * n, 64 * n, 32 * c, len(shard_table)]
     offsets = []
     pos = _align(_HEADER.size)
-    for data in sections:
+    for size in sizes:
         offsets.append(pos)
-        pos = _align(pos + len(data))
+        pos = _align(pos + size)
     header = _HEADER.pack(
         INDEX_MAGIC,
         *INDEX_FORMAT_VERSION,
         bits,
         b"\0" * 3,
         n,
-        len(chunks),
+        c,
         len(shards),
         b"\0" * 4,
         *offsets,
         b"\0" * 16,
     )
-    sha = hashlib.sha256()
     with _new_file(path) as f:
-        pos = 0
-        for start, data in zip([0, *offsets], [header, *sections], strict=True):
-            for piece in (bytes(start - pos), data):
-                sha.update(piece)
-                f.write(piece)
-            pos = start + len(data)
-        padding = bytes(_align(pos) - pos)
-        sha.update(padding)
-        f.write(padding + sha.digest())
+        out = _HashingWriter(f)
+        out.write(header)
+        sections: list[Iterable[np.ndarray]] = [
+            [fanout],
+            lookup_blocks,
+            location_blocks,
+            chunk_list,
+            [np.frombuffer(bytes(shard_table), dtype=np.uint8)],
+        ]
+        for start, size, blocks in zip(offsets, sizes, sections, strict=True):
+            out.pad_to(start)
+            for block in blocks:
+                out.write(memoryview(np.ascontiguousarray(block)).cast("B"))
+            if out.pos != start + size:
+                raise AssertionError(
+                    f"Index section at {start} has {out.pos - start} bytes, not {size}."
+                )
+        out.pad_to(_align(out.pos))
+        f.write(out.sha.digest())
 
 
 @contextlib.contextmanager
@@ -432,6 +517,75 @@ class Index:
                 return int(row)
         return None
 
+    def find_many(self, digests: np.ndarray) -> np.ndarray:
+        """
+        The rows of many digests at once (-1 where this index does not locate one).
+
+        Args:
+            digests: A V32 array, in any order.
+        """
+        out = np.full(len(digests), -1, dtype=np.int64)
+        for start in range(0, len(digests), VERIFY_BLOCK):
+            part = digests[start : start + VERIFY_BLOCK]
+            out[start : start + len(part)] = self._find_block(part)
+        return out
+
+    def _find_block(self, digests: np.ndarray) -> np.ndarray:
+        n = len(self)
+        rows = np.full(len(digests), -1, dtype=np.int64)
+        if not n or not len(digests):
+            return rows
+        wanted = _digest_columns(digests)
+        prefixes = wanted[:, 0]
+        bits = self.fanout_bits
+        if bits:
+            bucket = (prefixes >> np.uint64(64 - bits)).astype(np.int64)
+        else:
+            bucket = np.zeros(len(prefixes), dtype=np.int64)
+        fanout = self.fanout.astype(np.int64)
+        lo = np.where(bucket > 0, fanout[np.maximum(bucket - 1, 0)], 0)
+        hi = fanout[bucket]
+        column = self.lookup["prefix"]
+        # A binary search per digest within its fanout bucket, all digests at once.
+        while (active := lo < hi).any():
+            mid = (lo + hi) // 2
+            right = np.zeros(len(lo), dtype=bool)
+            right[active] = column[mid[active]] < prefixes[active]
+            lo = np.where(active & right, mid + 1, lo)
+            hi = np.where(active & ~right, mid, hi)
+        # lo is the first record with an equal or greater prefix; equal prefixes are adjacent.
+        pos = lo
+        pending = np.arange(len(digests))
+        while len(pending):
+            p = pos[pending]
+            inside = p < n
+            pending, p = pending[inside], p[inside]
+            same = column[p] == prefixes[pending]
+            pending, p = pending[same], p[same]
+            candidate = self.lookup["row"][p].astype(np.int64)
+            match = (_digest_columns(self.locations["digest"][candidate]) == wanted[pending]).all(
+                axis=1
+            )
+            rows[pending[match]] = candidate[match]
+            pending = pending[~match]
+            pos[pending] += 1
+        return rows
+
+    def lower_bound(self, prefix: int) -> int:
+        """
+        The position of the first lookup record whose digest prefix is at least `prefix`
+        (0 <= prefix <= 2**64).
+        """
+        n = len(self)
+        if prefix >= 1 << 64:
+            return n
+        bits = self.fanout_bits
+        bucket = prefix >> (64 - bits) if bits else 0
+        lo = int(self.fanout[bucket - 1]) if bucket else 0
+        hi = int(self.fanout[bucket])
+        window = self.lookup["prefix"][lo:hi].astype(np.uint64)
+        return lo + int(np.searchsorted(window, np.uint64(prefix), side="left"))
+
     def location(self, row: int) -> tuple[IndexShard, _shard.Location]:
         """
         The shard and location of the object at `row`.
@@ -458,7 +612,8 @@ class Index:
 
     def verify(self) -> None:
         """
-        Check the trailer and every structural invariant (reads the whole file).
+        Check the trailer and every structural invariant. Reads the whole file in blocks;
+        besides the blocks, memory is one byte per object.
 
         Raises:
             FormatError: The first problem found.
@@ -471,20 +626,28 @@ class Index:
         loc = self.locations
         if self.fanout[-1] != n or (np.diff(self.fanout.astype(np.int64)) < 0).any():
             raise FormatError(f"{self.path}: the fanout table is inconsistent.")
-        rows = self.lookup["row"]
-        if n and (rows.max() >= n or len(np.unique(rows)) != n):
+        seen = np.zeros(n, dtype=bool)
+        counts = np.zeros(len(self.fanout), dtype=np.int64)
+        previous = None
+        for start in range(0, n, VERIFY_BLOCK):
+            block = self.lookup[start : start + VERIFY_BLOCK]
+            rows = block["row"].astype(np.int64)
+            if rows.max() >= n:
+                raise FormatError(f"{self.path}: lookup rows are not a permutation.")
+            seen[rows] = True
+            cols = _digest_columns(loc["digest"][rows])
+            if (block["prefix"] != cols[:, 0]).any():
+                raise FormatError(f"{self.path}: lookup prefixes do not match the digests.")
+            if previous is not None:
+                cols = np.concatenate([previous, cols])
+            if len(cols) > 1 and not _strictly_increasing(cols):
+                raise FormatError(f"{self.path}: the lookup column is not sorted by digest.")
+            previous = cols[-1:]
+            _count_buckets(counts, block["prefix"], self.fanout_bits)
+        if not seen.all():
             raise FormatError(f"{self.path}: lookup rows are not a permutation.")
-        cols = _digest_columns(loc["digest"][rows])
-        if (self.lookup["prefix"] != cols[:, 0]).any():
-            raise FormatError(f"{self.path}: lookup prefixes do not match the digests.")
-        if n > 1 and not _strictly_increasing(cols):
-            raise FormatError(f"{self.path}: the lookup column is not sorted by digest.")
-        bits = self.fanout_bits
-        if bits:
-            top = (self.lookup["prefix"] >> np.uint64(64 - bits)).astype(np.int64)
-            expected = np.cumsum(np.bincount(top, minlength=1 << bits))
-            if (expected != self.fanout).any():
-                raise FormatError(f"{self.path}: the fanout table does not match the lookups.")
+        if (np.cumsum(counts) != self.fanout).any():
+            raise FormatError(f"{self.path}: the fanout table does not match the lookups.")
         for number, shard in enumerate(self.shards):
             part = loc[shard.first_row : shard.first_row + shard.rows]
             ends = part["data_offset"] + part["stored_size"]
@@ -536,37 +699,265 @@ def _strictly_increasing(cols: np.ndarray) -> bool:
 ################################################################################
 
 
-def merge_indexes(path: str | os.PathLike[str], indexes: Sequence[Index]) -> None:
+@dataclass(frozen=True)
+class MergeInput:
     """
-    Write one index holding the shards of `indexes`, in order, without touching the shards.
+    One input of `merge_indexes` and what to leave out of it.
 
-    Rows keep their order (index after index), and chunks are carried over, so the merged
-    index plans the same reads as the inputs.
+    Args:
+        index: The index file.
+        dropped_rows: Rows to leave out (any order, numpy integer array).
+        dropped_shards: Shard numbers whose rows are all left out.
+    """
+
+    index: Index
+    dropped_rows: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    dropped_shards: frozenset[int] = frozenset()
+
+
+class _Renumbering:
+    """
+    How the rows and shards of one merge input map to the output.
+    """
+
+    def __init__(self, inp: MergeInput, shard_base: int, row_base: int) -> None:
+        index = inp.index
+        self.index = index
+        self.row_base = row_base
+        shards = index.shards
+        self.first = np.array([s.first_row for s in shards], dtype=np.int64)
+        counts = np.array([s.rows for s in shards], dtype=np.int64)
+        gone = np.zeros(len(shards), dtype=bool)
+        for number in inp.dropped_shards:
+            gone[number] = True
+        rows = np.unique(np.asarray(inp.dropped_rows, dtype=np.int64))
+        if len(rows) and (rows[0] < 0 or rows[-1] >= len(index)):
+            raise ValueError("A dropped row is out of range.")
+        rows = rows[~gone[self._shard_of(rows)]] if len(rows) else rows
+        self.rows = rows
+        kept = counts - np.bincount(self._shard_of(rows), minlength=len(shards))
+        kept[gone] = 0
+        self.kept = kept
+        self.out_shard = np.full(len(shards), -1, dtype=np.int64)
+        alive = np.flatnonzero(kept > 0)
+        self.out_shard[alive] = shard_base + np.arange(len(alive))
+        removed = counts - kept
+        self.removed_before = (
+            np.concatenate([[0], np.cumsum(removed)[:-1]]) if len(shards) else removed
+        )
+        self.rows_before_shard = np.searchsorted(rows, self.first) if len(shards) else self.first
+
+    def _shard_of(self, rows: np.ndarray) -> np.ndarray:
+        return np.searchsorted(self.first, rows, side="right") - 1
+
+    @property
+    def rows_kept(self) -> int:
+        return int(self.kept.sum())
+
+    def map(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """
+        (keep mask, output rows) for input rows (int64).
+        """
+        if not len(rows):
+            return np.zeros(0, dtype=bool), rows
+        shard = self._shard_of(rows)
+        before = np.searchsorted(self.rows, rows)
+        dropped = before < len(self.rows)
+        dropped[dropped] = self.rows[before[dropped]] == rows[dropped]
+        keep = (self.out_shard[shard] >= 0) & ~dropped
+        new = (
+            rows
+            - self.removed_before[shard]
+            - (before - self.rows_before_shard[shard])
+            + self.row_base
+        )
+        return keep, new
+
+    def locations(self) -> Iterator[np.ndarray]:
+        for number in np.flatnonzero(self.out_shard >= 0).tolist():
+            start = int(self.first[number])
+            stop = start + self.index.shards[number].rows
+            for a in range(start, stop, VERIFY_BLOCK):
+                b = min(a + VERIFY_BLOCK, stop)
+                block = self.index.locations[a:b].copy()
+                lo, hi = np.searchsorted(self.rows, [a, b])
+                if hi > lo:
+                    keep = np.ones(b - a, dtype=bool)
+                    keep[self.rows[lo:hi] - a] = False
+                    block = block[keep]
+                block["shard"] = self.out_shard[number]
+                yield block
+
+    def chunks(self) -> np.ndarray:
+        chunks = self.index.chunks
+        if not len(chunks):
+            return np.zeros(0, dtype=CHUNK_DTYPE)
+        out_shard = self.out_shard[chunks["shard"].astype(np.int64)]
+        first = chunks["first_row"].astype(np.int64)
+        stop = first + chunks["rows"].astype(np.int64)
+        lo = np.searchsorted(self.rows, first)
+        hi = np.searchsorted(self.rows, stop)
+        clean = (out_shard >= 0) & (lo == hi)
+        out = chunks.copy()
+        _, new_first = self.map(first)
+        out["first_row"] = new_first
+        out["shard"] = np.maximum(out_shard, 0)
+        keep = clean.copy()
+        # Chunks that lose some rows shrink to the rows they keep (few: deletions are sparse).
+        loc = self.index.locations
+        for i in np.flatnonzero((out_shard >= 0) & (lo < hi)).tolist():
+            rows = np.setdiff1d(np.arange(first[i], stop[i]), self.rows[lo[i] : hi[i]])
+            if not len(rows):
+                continue
+            a, z = int(rows[0]), int(rows[-1])
+            begin = int(loc[a]["data_offset"])
+            end = int(loc[z]["data_offset"] + loc[z]["stored_size"])
+            _, (row,) = self.map(np.array([a]))
+            out[i] = (out_shard[i], len(rows), row, begin, end - begin)
+            keep[i] = True
+        return out[keep]
+
+
+# Lookup records handled at once when merging (64 MiB with their bookkeeping).
+MERGE_RANGE_ROWS = 1 << 22
+
+
+def _merged_lookup(
+    plans: Sequence[_Renumbering], total: int, *, ordered: bool
+) -> Iterator[np.ndarray]:
+    """
+    The kept lookup records of all inputs with output rows, range by range of digest prefix.
+
+    Args:
+        plans: The inputs.
+        total: Rows of all inputs, to size the ranges.
+        ordered: Sort each range by full digest (needed for the file; counting buckets is not).
+
+    Raises:
+        ValueError: A digest is in more than one input.
+    """
+    range_bits = min(max(math.ceil(math.log2(max(total, 1) / MERGE_RANGE_ROWS)), 0), 32)
+    step = 1 << (64 - range_bits)
+    for i in range(1 << range_bits):
+        prefixes, rows, sources, old_rows = [], [], [], []
+        for source, plan in enumerate(plans):
+            index = plan.index
+            a = index.lower_bound(i * step)
+            b = index.lower_bound((i + 1) * step)
+            if a == b:
+                continue
+            block = index.lookup[a:b]
+            old = block["row"].astype(np.int64)
+            keep, new = plan.map(old)
+            prefixes.append(block["prefix"][keep].astype(np.uint64))
+            rows.append(new[keep])
+            sources.append(np.full(int(keep.sum()), source, dtype=np.int64))
+            old_rows.append(old[keep])
+        if not prefixes:
+            continue
+        out = np.empty(sum(len(p) for p in prefixes), dtype=LOOKUP_DTYPE)
+        prefix = np.concatenate(prefixes)
+        if not ordered or len(prefixes) == 1:
+            out["prefix"] = prefix
+            out["row"] = np.concatenate(rows)
+            yield out
+            continue
+        order = np.argsort(prefix, kind="stable")
+        prefix = prefix[order]
+        row = np.concatenate(rows)[order]
+        _order_ties(
+            prefix, row, np.concatenate(sources)[order], np.concatenate(old_rows)[order], plans
+        )
+        out["prefix"] = prefix
+        out["row"] = row
+        yield out
+
+
+def _order_ties(
+    prefix: np.ndarray,
+    row: np.ndarray,
+    source: np.ndarray,
+    old_row: np.ndarray,
+    plans: Sequence[_Renumbering],
+) -> None:
+    """
+    Order runs of equal prefixes by full digest, in place (rare: 8-byte prefixes seldom collide).
+    """
+    tied = np.flatnonzero(prefix[1:] == prefix[:-1])
+    if not len(tied):
+        return
+    starts = tied[np.concatenate([[True], tied[1:] != tied[:-1] + 1])]
+    for start in starts.tolist():
+        stop = start + 1
+        while stop < len(prefix) and prefix[stop] == prefix[start]:
+            stop += 1
+        digests = [
+            bytes(plans[s].index.locations[r]["digest"])
+            for s, r in zip(source[start:stop].tolist(), old_row[start:stop].tolist(), strict=True)
+        ]
+        if len(set(digests)) != len(digests):
+            raise ValueError("A digest appears more than once in the index.")
+        order = sorted(range(len(digests)), key=digests.__getitem__)
+        row[start:stop] = row[start:stop][order]
+
+
+def merge_indexes(path: str | os.PathLike[str], inputs: Sequence[Index | MergeInput]) -> None:
+    """
+    Write one index holding the shards of `inputs`, in order, without touching the shards.
+
+    Rows keep their order (input after input) and chunks are carried over, so the merged index
+    plans the same reads as the inputs. Left-out rows are removed from their chunks, and shards
+    left without rows are left out of the shard table. Memory is bounded (a few hundred MB)
+    whatever the size of the inputs, plus 8 bytes per left-out row.
 
     Raises:
         ValueError: A digest appears in more than one input.
     """
-    shards = []
-    locations = []
-    chunks = []
+    plans = []
+    shards: list[tuple[str, int, int]] = []
+    row_base = 0
+    total = 0
+    for item in inputs:
+        inp = item if isinstance(item, MergeInput) else MergeInput(item)
+        plan = _Renumbering(inp, len(shards), row_base)
+        for number in np.flatnonzero(plan.out_shard >= 0).tolist():
+            s = inp.index.shards[number]
+            shards.append((s.path, s.file_size, int(plan.kept[number])))
+        plans.append(plan)
+        row_base += plan.rows_kept
+        total += len(inp.index)
+    n = row_base
+    bits = _fanout_bits(n)
+    counts = np.zeros(1 << bits, dtype=np.int64)
+    for block in _merged_lookup(plans, total, ordered=False):
+        _count_buckets(counts, block["prefix"], bits)
+    _write_sections(
+        path,
+        shards=shards,
+        n=n,
+        bits=bits,
+        bucket_counts=counts,
+        lookup_blocks=_merged_lookup(plans, total, ordered=True),
+        location_blocks=(block for plan in plans for block in plan.locations()),
+        chunk_blocks=[plan.chunks() for plan in plans],
+    )
+
+
+def check_unique(indexes: Sequence[Index]) -> None:
+    """
+    Check that no digest is in more than one of `indexes` (one pass over their lookup columns,
+    bounded memory).
+
+    Raises:
+        ValueError: A digest is in more than one.
+    """
+    plans = []
     row_base = 0
     for index in indexes:
-        shard_base = len(shards)
-        shards.extend((s.path, s.file_size) for s in index.shards)
-        loc = index.locations.copy()
-        loc["shard"] += np.uint32(shard_base)
-        locations.append(loc)
-        ch = index.chunks.copy()
-        ch["shard"] += np.uint32(shard_base)
-        ch["first_row"] += np.uint64(row_base)
-        chunks.append(ch)
+        plans.append(_Renumbering(MergeInput(index), 0, row_base))
         row_base += len(index)
-    _write(
-        path,
-        shards,
-        np.concatenate(locations) if locations else np.zeros(0, dtype=LOCATION_DTYPE),
-        np.concatenate(chunks) if chunks else np.zeros(0, dtype=CHUNK_DTYPE),
-    )
+    for _ in _merged_lookup(plans, row_base, ordered=True):
+        pass
 
 
 def rebuild_index(
@@ -575,24 +966,32 @@ def rebuild_index(
     shard_paths: Sequence[str],
     *,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    keep: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> None:
     """
     Rebuild an index from the central directories of its shards alone.
 
-    With the same shards, order and `chunk_size`, the result is byte-identical to the index the
-    writer produced.
+    With the same shards, order and `chunk_size`, and no entries left out, the result is
+    byte-identical to the index the writer produced.
 
     Args:
         path: The index file to create.
         root: The store root.
         shard_paths: The shards, relative to `root`, in shard-number order.
         chunk_size: As for `write_index`.
+        keep: Given a shard's digests (V32 array), which entries to index. An index may leave
+            out entries of its shards (dead space); shards left without entries are left out.
     """
     records = []
     for shard_path in shard_paths:
         full = Path(root, shard_path)
         directory = _shard.read_directory(full)
-        records.append(ShardRecord.from_directory(shard_path, full.stat().st_size, directory))
+        record = ShardRecord.from_directory(shard_path, full.stat().st_size, directory)
+        if keep is not None:
+            record = ShardRecord(
+                record.path, record.file_size, record.locations[keep(record.locations["digest"])]
+            )
+        records.append(record)
     write_index(path, records, chunk_size=chunk_size)
 
 

@@ -315,8 +315,13 @@ so `zstd -d` and zstd-capable ZIP readers decode the entry without knowing about
 
 ## 7. Index files: `index/<batch>.idx`
 
-An index file describes every object in a set of shards. All sections are fixed-width so that
+An index file locates the objects of a set of shards. All sections are fixed-width so that
 they can be memory-mapped and used without parsing.
+
+An index file need not locate every entry of its shards. An entry that no index file of a
+snapshot locates is **dead space**: it is not part of the snapshot, readers never see it, and only
+rewriting the shard reclaims its bytes. Writers produce dead space when they merge index files
+and leave out deleted objects (section 7.8).
 
 ### 7.1 Layout and row numbers
 
@@ -411,7 +416,8 @@ larger object is allowed.
 ### 7.6 Shard table
 
 `S` records, in shard-number order. Shard numbers MUST be assigned so that this order matches the
-physical order of the location column.
+physical order of the location column. Writers SHOULD NOT list shards for which the index has no
+rows.
 
 | Size | Field |
 |---:|---|
@@ -430,11 +436,16 @@ The SHA-256 digest of every preceding byte of the file.
 An index can be rebuilt from its shards alone: the central directory gives each entry's name,
 method, sizes and local header offset, and the data offset is the local header offset plus 30
 plus the name length plus the local header's extra field length. Chunks are recomputed with the
-same target.
+same target. A rebuilt index locates every entry, dead space included; entries whose digest no
+record of the snapshot references are dead and MUST be left out (or listed in the deletion list)
+before the index is used in a snapshot, and a digest already located by another index file of the
+snapshot MUST be left out.
 
 Several index files can be merged into one without touching shards: concatenate their shard
-tables, renumber, and rebuild the lookup column. Merging changes rows, so it produces a new
-snapshot.
+tables, renumber, and rebuild the lookup column. A merge MAY leave out rows, typically those of
+deleted objects; such digests then leave the deletion list too, and their entries become dead
+space. Chunks that lose rows shrink to the rows they keep, and shards left without rows are left
+out of the shard table. Merging changes rows, so it produces a new snapshot.
 
 ## 8. Deletion lists: `index/<batch>.del`
 
@@ -449,8 +460,9 @@ snapshot.
 | 32 | SHA-256 of every preceding byte |
 
 A snapshot's deletion list contains every digest that is located by one of its index files but
-is not an object of the snapshot. Compaction rewrites shards and indexes so that the list becomes
-empty (`deleted: null`).
+is not an object of the snapshot, and no other digest. Merging index files leaves the rows of
+deleted objects out (section 7.8), so a snapshot whose index files were all merged into one has
+an empty list (`deleted: null`).
 
 ## 9. Writer lock: `LOCK`
 
@@ -513,7 +525,11 @@ has `k`, the key does not exist in the snapshot. A catalog file MUST NOT have th
 both tables.
 
 Writers SHOULD merge catalog files so that their number stays small (for example by merging
-files of similar size), and SHOULD offer a full merge into a single file.
+files of similar size), and SHOULD offer a full merge into a single file. Only a run of
+consecutive files may be merged, and the result takes their place in `catalogs`; it has the
+newest record of each key the run mentions. Keys the run deletes MUST stay in the result's
+`deleted_keys` unless the run starts with the snapshot's oldest file, since otherwise they hide
+records of older files.
 
 Readers MUST ignore tables, indexes and `blobhoard_info` rows they do not know.
 
@@ -535,7 +551,8 @@ A selection is valid only for the snapshot it names; readers MUST check `store_i
 ## 12. Garbage
 
 A file under `shards/`, `index/` or `catalog/` that no manifest in `snapshots/` references
-(directly, or through an index file's shard table) is garbage and MAY be deleted, but only when
+(directly, or through an index file's shard table) is garbage (dead space inside a referenced
+shard is not: only rewriting the shard reclaims it) and MAY be deleted, but only when
 no writer holds the lock. Files under `tmp/` are garbage when no writer holds the lock. Deleting a
 manifest makes its snapshot unavailable; writers SHOULD keep manifests for a retention period so
 that readers that opened them keep working.

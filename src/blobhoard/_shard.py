@@ -233,6 +233,56 @@ class ShardWriter:
         self._end = pos
         return entry
 
+    def copy(self, fd: int, loc: Location, *, digest: bytes, crc: int) -> Entry:
+        """
+        Append an entry copied byte for byte from another shard, without decoding or hashing
+        it (compaction moves entries, it does not re-encode them).
+
+        Args:
+            fd: The source shard.
+            loc: The entry's location in the source.
+            digest: Its digest (the entry name).
+            crc: Its CRC-32, from the source's central directory.
+
+        Raises:
+            DuplicateError: The content is already in this shard.
+        """
+        out = self._require_open()
+        if digest in self._digests:
+            raise DuplicateError(digest)
+        header_offset = self._end
+        data_offset = _zip.data_offset(header_offset, self.alignment)
+        try:
+            for start in range(0, loc.stored_size, BLOCK_SIZE):
+                n = min(BLOCK_SIZE, loc.stored_size - start)
+                write_all(out, pread_exact(fd, loc.data_offset + start, n), data_offset + start)
+        except BaseException:
+            os.ftruncate(out, header_offset)
+            raise
+        entry = Entry(
+            digest=digest,
+            method=loc.method,
+            crc=crc,
+            size=loc.size,
+            stored_size=loc.stored_size,
+            header_offset=header_offset,
+            data_offset=data_offset,
+        )
+        header = _zip.local_header(
+            digest.hex().encode(),
+            method=loc.method,
+            crc=crc,
+            size=loc.size,
+            stored_size=loc.stored_size,
+            header_offset=header_offset,
+            alignment=self.alignment,
+        )
+        write_all(out, header, header_offset)
+        self.entries.append(entry)
+        self._digests.add(digest)
+        self._end = data_offset + loc.stored_size
+        return entry
+
     def rollback(self) -> Entry:
         """
         Remove the most recently added entry (for example a duplicate) and return it.
