@@ -34,10 +34,19 @@ Quick tour::
 """
 
 import os
-from collections.abc import Buffer, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Buffer
+from collections.abc import Iterable
+from collections.abc import Iterator
+from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import IO, BinaryIO, Literal, Self, TypedDict, override
+from typing import IO
+from typing import BinaryIO
+from typing import Literal
+from typing import Self
+from typing import TypedDict
+from typing import override
 
 __version__: str
 
@@ -259,7 +268,9 @@ class Store:
         self,
         *,
         on_conflict: Literal["error", "replace", "skip"] = "error",
+        compress: bool = False,
         compression_level: int = 3,
+        frame_size: int = 2 << 20,
         shard_size: int = 2 << 30,
         chunk_size: int = 64 << 20,
         alignment: int = 4096,
@@ -275,6 +286,12 @@ class Store:
 
         ``on_conflict`` decides what ``put`` does when a key exists with *different* content
         (same content is always a no-op).
+
+        Compression: ``compress`` is the default for ``put``: ``True`` compresses every object
+        with zstd, ``False`` stores objects raw (and needs no zstd support). Raw objects allow
+        zero-copy ``view`` and are extracted by every ZIP tool. Compressed objects are cut into
+        independent frames of ``frame_size`` original bytes, so a byte range costs only the
+        frames that overlap it; larger frames compress slightly better.
 
         Placement: objects are spread at random over ``ceil(expected_bytes / shard_size)`` open
         shards (16 if ``expected_bytes`` is not given; at most ``max_open_shards``), so every
@@ -336,7 +353,7 @@ class Writer:
 
         ``source`` is read once, in chunks, so objects larger than memory are fine. ``key``
         defaults to the hex digest. Content already in the store is not written again.
-        ``compress=None`` compresses with zstd unless the first frame saves less than 5%.
+        ``compress`` overrides the writer's setting for this object (``None`` keeps it).
         """
     def put_many(
         self,

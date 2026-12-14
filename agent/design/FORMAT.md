@@ -46,7 +46,7 @@ create new files and never modify existing ones.
 - Readers MUST locate files only through manifests and index files, never by listing
   directories, except to find the newest snapshot (section 4.2).
 - Paths stored in manifests and index files are relative to the store root, use `/` as the
-  separator, and MUST NOT contain `..` components or begin with `/`.
+  separator, and MUST NOT begin with `/` or contain `\`, empty, `.` or `..` components.
 
 ## 3. Store descriptor: `blobhoard-store.json`
 
@@ -325,7 +325,8 @@ they can be memory-mapped and used without parsing.
 [trailer: 32 bytes]
 ```
 
-Every section starts at a multiple of 64 bytes; gaps are zero-filled.
+Every section, the trailer included, starts at a multiple of 64 bytes; gaps are zero-filled
+(so the file size is a multiple of 64 plus 32).
 
 The location column is in **physical order**: sorted by (shard number, data offset). The
 position of an object in it is its **row**. Within a snapshot, the **global row** of an object

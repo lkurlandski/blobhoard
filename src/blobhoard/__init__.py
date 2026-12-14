@@ -1,6 +1,7 @@
 """blobhoard: a sharded, content-addressed store for large binary objects."""
 
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version
 
 try:
     __version__: str = version("blobhoard")

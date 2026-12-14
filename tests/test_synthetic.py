@@ -9,17 +9,15 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from synthetic import (
-    BLOCK_SIZE,
-    KINDS,
-    SIZE_PRESETS,
-    DatasetSpec,
-    Kind,
-    MiB,
-    SyntheticObject,
-    generate,
-    write_files,
-)
+from synthetic import BLOCK_SIZE
+from synthetic import KINDS
+from synthetic import SIZE_PRESETS
+from synthetic import DatasetSpec
+from synthetic import Kind
+from synthetic import MiB
+from synthetic import SyntheticObject
+from synthetic import generate
+from synthetic import write_files
 
 kinds = st.sampled_from(KINDS)
 sizes = st.integers(min_value=0, max_value=3 * BLOCK_SIZE + 17)

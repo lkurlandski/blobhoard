@@ -23,12 +23,17 @@ Streaming a shuffled subset on 4 nodes x 8 GPUs, 8 loader workers each, with che
                 ckpt = {"model": ..., "data": ds.state_dict(consumed_batches * 32)}
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from collections.abc import Iterator
 from typing import Literal
 
-from torch.utils.data import Dataset, IterableDataset
+from torch.utils.data import Dataset
+from torch.utils.data import IterableDataset
 
-from blobhoard import Item, Selection, Store, StreamState
+from blobhoard import Item
+from blobhoard import Selection
+from blobhoard import Store
+from blobhoard import StreamState
 
 class StreamDataset[T](IterableDataset[T]):
     """``IterableDataset`` over ``Store.stream``.

@@ -4,7 +4,9 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from guard import CONFIG, Config, Scanner
+from guard import CONFIG
+from guard import Config
+from guard import Scanner
 
 # Examples that must always be caught, by path or by content.
 MUST_CATCH_CONTENT = [

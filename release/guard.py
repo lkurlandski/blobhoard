@@ -33,12 +33,16 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
+from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+from pathlib import PurePosixPath
 from typing import override
 
-from export import REPO, Allowlist, export
+from export import REPO
+from export import Allowlist
+from export import export
 
 CONFIG = REPO / "release" / "guard.toml"
 

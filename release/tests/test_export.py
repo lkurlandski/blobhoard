@@ -2,7 +2,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from export import Allowlist, export, split_files
+from export import Allowlist
+from export import export
+from export import split_files
 
 
 def make_repo(root: Path, files: dict[str, str], allowlist: str) -> Path:

@@ -33,7 +33,8 @@ import tomllib
 from pathlib import Path
 
 import guard
-from export import REPO, export
+from export import REPO
+from export import export
 
 
 def git(repo: Path, *args: str, check: bool = True) -> str:

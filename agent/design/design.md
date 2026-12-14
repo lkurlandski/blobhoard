@@ -143,8 +143,9 @@ compatibly if benchmarks show ZIP overhead above ~2% of ingest time.
 
 ### 5.2 Object encoding (#12, #13)
 
-Objects are compressed one by one with zstd (default level 3) unless the first 2 MiB compress
-by less than 5%, in which case they are stored raw (method 0). Per-object compression keeps
+Compression is the user's choice, per writer and per object (#31): objects are either compressed
+one by one with zstd (default level 3) or stored raw (method 0). There is no automatic mode:
+whether compression pays depends on the data, which the user knows. Per-object compression keeps
 random access, unlike per-shard compression.
 
 Compressed objects use ZIP method 93 (zstd), written in the Zstandard seekable format:
@@ -319,14 +320,15 @@ names and `Digest` objects are always content digests.
 import blobhoard
 from blobhoard import IngestSource
 
-store = blobhoard.create("/lustre/proj/hoard", schema={"label": int, "source": str},
-                         indexed=["label", "source"])
+store = blobhoard.create(
+    "/lustre/proj/hoard", schema={"label": int, "source": str}, indexed=["label", "source"]
+)
 with store.writer(expected_bytes=80 << 40, commit_every=500 << 30) as w:
-    w.ingest(IngestSource.directory("/scratch/raw"))   # names = relative paths
+    w.ingest(IngestSource.directory("/scratch/raw"))  # names = relative paths
     w.put(Path("model.pt"), key="ckpt/model.pt", meta={"source": "train"})
 # Commits on exit. Re-running after a crash skips names already committed.
 with store.writer() as w:
-    w.optimize()                                       # one index, one catalog: fastest reads
+    w.optimize()  # one index, one catalog: fastest reads
 ```
 
 **Get by name; stream a large object; read a range**
@@ -334,8 +336,8 @@ with store.writer() as w:
 ```python
 store = blobhoard.open("/lustre/proj/hoard")
 data = store.get("samples/000123.bin")
-store.copy_to("ckpt/model.pt", "/tmp/model.pt")       # bounded memory
-header = store.read("video/0001.mkv", 0, 64 << 10)    # only the first frame is decompressed
+store.copy_to("ckpt/model.pt", "/tmp/model.pt")  # bounded memory
+header = store.read("video/0001.mkv", 0, 64 << 10)  # only the first frame is decompressed
 with store.open("video/0001.mkv") as f:
     f.seek(3 << 30)
     clip = f.read(8 << 20)
@@ -347,7 +349,7 @@ arr = np.frombuffer(store.view("tensors/emb.f32"), dtype=np.float32)  # zero-cop
 ```python
 sel = store.select("source = ? AND size BETWEEN ? AND ?", ("web", 1 << 20, 1 << 30))
 parts = sel.split({"train": 0.98, "val": 0.01, "test": 0.01}, seed=0)  # duplicates stay together
-parts["train"].save("/lustre/proj/train.sel", columns=["label"])     # rows + labels
+parts["train"].save("/lustre/proj/train.sel", columns=["label"])  # rows + labels
 ```
 
 **Stream a shuffled subset across 4 nodes x 8 workers, and resume**
@@ -356,7 +358,7 @@ parts["train"].save("/lustre/proj/train.sel", columns=["label"])     # rows + la
 from blobhoard.torch import StreamDataset
 
 train = blobhoard.Selection.load(store, "/lustre/proj/train.sel")
-ds = StreamDataset(store, train, decode=decode, seed=1234)   # item.meta["label"] is free
+ds = StreamDataset(store, train, decode=decode, seed=1234)  # item.meta["label"] is free
 loader = DataLoader(ds, batch_size=32, num_workers=8, persistent_workers=True)
 if ckpt:
     ds.load_state_dict(ckpt["data"])
@@ -379,8 +381,8 @@ report = store.verify("full", jobs=16)
 assert report.ok, report.problems
 with store.writer() as w:
     w.delete("samples/000123.bin")
-    w.optimize(reshuffle=False)     # merge indexes and catalogs, compact deletions
-    w.gc()                          # drop old snapshots and unreferenced files
+    w.optimize(reshuffle=False)  # merge indexes and catalogs, compact deletions
+    w.gc()  # drop old snapshots and unreferenced files
 ```
 
 ### 6.2 The same tasks with WebDataset and LMDB
@@ -429,7 +431,7 @@ than zstd; lookups by hashes other than SHA-256 (store them as metadata).
 |---|---|
 | `blobhoard/__init__.py` | public names only |
 | `_zip.py` | encode/decode the ZIP subset (pure `struct`) |
-| `_zstd.py` | seekable zstd writer and frame-level reader; compressibility probe; imports `compression.zstd` or `backports.zstd` |
+| `_zstd.py` | seekable zstd writer and frame-level reader; imports `compression.zstd` or `backports.zstd` |
 | `_index.py` | index and deletion-list files: write, `memmap`, lookup, chunking, merge |
 | `_shard.py` | `ShardWriter` (append, roll back last entry, patch headers, finalize) and shard reading (`pread`, `mmap`, fd cache) |
 | `_catalog.py` | SQLite schema, writer's working file, publish, newest-wins lookups and queries, merge |
