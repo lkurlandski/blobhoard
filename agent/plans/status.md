@@ -96,8 +96,8 @@
     deletion list as a Python set in memory; full reshuffle keeps 16 bytes per object; repair
     keeps the referenced digests (32 bytes per object); catalog merges insert later files' keys
     into a b-tree (random inserts for interleaved keys).
-- **Milestone 4 (selection and streaming): implemented and approved 2026-12-14** (not
-  committed yet). Scope and questions: `agent/notes/m4-scope-and-questions.md` (section 4: what
+- **Milestone 4 (selection and streaming): done and approved, committed on `dev`
+  2026-12-14 (9fafa80, not pushed). Scope and questions: `agent/notes/m4-scope-and-questions.md` (section 4: what
   changed while building, one open question on window memory). Decisions #47-#55 accepted
   (#55: default `window=4`).
   - New modules: `_random.py` (SplitMix64, keyed Feistel permutation; pinned outputs),
@@ -118,6 +118,8 @@
     all 0.02 s / 19 MB; a 10^7-object selection 0.2 s / 28 MB; exact shuffle 0.15 us/position.
   - Deferred: DataLoader wiring and batch-granularity worker interleaving (Milestone 5); a
     bulk-load path for catalog writes; subset reshuffle (#51).
+- **Next: Milestone 5 (adapters and ingest).** Carry over: batch-granularity worker interleaving
+  for `DataLoader` resume; parallel `put_many`/`threads`.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
   size is user-tunable, so the 64 MiB default is not a design risk; measure it later in the
   benchmark milestone. Not part of Milestone 1.
