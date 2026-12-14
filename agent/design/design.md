@@ -301,8 +301,14 @@ Milestone 4 working tree): all objects 0.02 s / 19 MB peak; a 10^7-object select
   create). Readers never look at it.
 - **Write path.** `put` streams the source in chunks through SHA-256, CRC-32 and zstd into the
   chosen shard, so memory stays bounded. If the digest already exists, the shard is truncated
-  back and only the record is added. A thread pool processes several objects at once (hashing,
-  zstd and I/O release the GIL).
+  back and only the record is added. `put_many(threads=n)` and `ingest(threads=n)` process
+  several objects at once (hashing, zstd and I/O release the GIL), one per open shard, with
+  records still set in input order on the calling thread (#60, #66).
+- **Ingest sources** (#61, #67). `IngestSource.directory`, `files`, `tar` and `store` produce
+  (key, content, metadata) lazily: a directory walk lists one directory at a time (no `stat`
+  per file); a tar file is read once from start to end on the calling thread, members up to
+  8 MiB handed to the threads in memory and larger ones streamed into their shard; another
+  store's entries are copied byte for byte, and content already stored is never read.
 - **Commit.** Write and fsync shards, index, deletion list and catalog file under new names;
   write the manifest to a temporary file and **hard-link** it to `snapshots/<n+1>.json`. `link`
   fails if the name exists, so exactly one writer can publish a number and no manifest is ever

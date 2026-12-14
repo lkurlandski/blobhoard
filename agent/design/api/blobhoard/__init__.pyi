@@ -35,6 +35,7 @@ Quick tour::
 
 import os
 from collections.abc import Buffer
+from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
@@ -312,7 +313,7 @@ class Store:
 
         ``commit_every`` (bytes) publishes intermediate
         snapshots during a long ingest, so an interruption loses at most that much work.
-        (A ``threads`` option for parallel hashing and compression is planned with ingest.)
+        Parallel hashing and compression: ``put_many(threads=...)`` (#60).
 
         Raises ``LockedError`` if another writer holds the lock.
         """
@@ -371,14 +372,24 @@ class Writer:
         items: Iterable[tuple[str | None, Source, Mapping[str, MetaValue] | None]],
         *,
         skip_existing_keys: bool = False,
+        threads: int = 1,
     ) -> int:
-        """``put`` each ``(key, source, meta)``, hashing and compressing in parallel.
+        """``put`` each ``(key, source, meta)``.
 
         With ``skip_existing_keys=True`` keys already present are skipped without reading their
         source, which makes re-running an interrupted ingest cheap. Returns the number stored.
+        ``threads > 1`` hashes, compresses and writes that many objects at once (at most one per
+        open shard); records are still set in input order (#60).
         """
-    def ingest(self, source: IngestSource, *, skip_existing_keys: bool = True) -> int:
-        """Ingest from a directory, file list, tar/WebDataset shards or another store."""
+    def ingest(
+        self, source: IngestSource, *, skip_existing_keys: bool = True, threads: int = 1
+    ) -> int:
+        """Store every object of an ingest source with its keys and metadata (#61).
+
+        Existing keys are skipped without reading them by default, so an interrupted ingest
+        (with ``commit_every``) resumes by running it again. ``threads`` as in ``put_many``; a
+        tar file is read on the calling thread, its members are hashed, compressed and written
+        by the threads (#67). Returns the number of records put."""
     def update_meta(self, key: str, meta: Mapping[str, MetaValue]) -> None: ...
     def add_column(self, name: str, type_: ColumnType, *, indexed: bool = False) -> None: ...
     def delete(self, key: str) -> None:
@@ -428,8 +439,14 @@ class Writer:
         self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None
     ) -> None: ...
 
+type MetaFn = Callable[[str], Mapping[str, MetaValue] | None]
+
 class IngestSource:
-    """Where ``Writer.ingest`` reads from. Build one with the constructors below."""
+    """Where ``Writer.ingest`` reads from. Build one with the constructors below.
+
+    Lazy: nothing is listed or opened until ingested. ``meta_fn`` maps each key to its
+    metadata (#61). A source built from an iterator of paths can be ingested once.
+    """
 
     @classmethod
     def directory(
@@ -438,17 +455,34 @@ class IngestSource:
         *,
         pattern: str = "**/*",
         key: Literal["relative", "digest"] = "relative",
+        meta_fn: MetaFn | None = None,
     ) -> Self:
-        """Every regular file under ``root``; keys are POSIX paths relative to ``root``."""
+        """Every regular file under ``root`` matching ``pattern`` (a glob over the POSIX
+        relative path; ``**`` is any number of directories). Depth-first, each directory sorted;
+        file links followed, directory links not; no ``stat`` per file. Keys are relative
+        paths (or hex digests with ``key="digest"``)."""
     @classmethod
-    def files(cls, paths: Iterable[str | os.PathLike[str]], *, root: str | None = None) -> Self: ...
+    def files(
+        cls,
+        paths: Iterable[str | os.PathLike[str]],
+        *,
+        root: str | os.PathLike[str] | None = None,
+        meta_fn: MetaFn | None = None,
+    ) -> Self:
+        """The given files. Keys are POSIX paths relative to ``root`` (a path outside it raises
+        ``ValueError``), or the paths as given."""
     @classmethod
-    def tar(cls, paths: Iterable[str | os.PathLike[str]], *, webdataset: bool = False) -> Self:
-        """Members of tar files. With ``webdataset=True`` keys keep the WebDataset
-        ``<sample>.<ext>`` names so samples can be regrouped by key prefix."""
+    def tar(cls, paths: Iterable[str | os.PathLike[str]], *, meta_fn: MetaFn | None = None) -> Self:
+        """Regular members of tar files (plain, gz, bz2, xz, zstd; detected from content), keyed
+        by member name (``./a`` becomes ``a``; WebDataset names need nothing special). Bounded
+        memory; skipped keys are seeked past in plain tars."""
     @classmethod
-    def store(cls, store: Store, selection: Selection | None = None) -> Self:
-        """Records (with metadata) from another store, without recompressing."""
+    def store(
+        cls, store: Store, selection: Selection | None = None, *, meta_fn: MetaFn | None = None
+    ) -> Self:
+        """Records of another store (of the selection's objects, any snapshot), copied byte for
+        byte without recompressing; content the target holds is not read. Source columns must
+        exist in the target unless ``meta_fn`` drops them (returns None for them)."""
 
 # ----------------------------------------------------------------------------------------------
 # Selection

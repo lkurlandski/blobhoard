@@ -9,6 +9,7 @@ from blobhoard._errors import FormatError
 from blobhoard._errors import IntegrityError
 from blobhoard._errors import LockedError
 from blobhoard._errors import SnapshotExpiredError
+from blobhoard.ingest import IngestSource
 from blobhoard.select import Selection
 from blobhoard.select import SelectionSpec
 from blobhoard.store import ColumnType
@@ -42,6 +43,7 @@ __all__ = [
     "Digest",
     "FormatError",
     "GcReport",
+    "IngestSource",
     "IntegrityError",
     "Item",
     "LockedError",

@@ -319,6 +319,34 @@ class Item:
         return f"Item({self.digest.hex()[:16]}..., size={self.size})"
 
 
+def _item_at(store: Store, selection: Selection, position: int) -> Item:
+    """
+    The selection's object at `position` (in the selection's own order), read when used: one
+    random read, with no catalog access.
+    """
+    view = selection._view
+    row = int(selection._rows_at(np.array([position], dtype=np.int64))[0])
+    i = int(np.searchsorted(view.row_bases, row, side="right")) - 1
+    index = view.indexes[i]
+    rec = index.locations[row - int(view.row_bases[i])]
+    loc = _shard.Location(
+        method=int(rec["method"]),
+        data_offset=int(rec["data_offset"]),
+        stored_size=int(rec["stored_size"]),
+        size=int(rec["size"]),
+    )
+    columns = {name: c.get(position) for name, c in selection._columns.items()}
+    return Item(
+        store,
+        view,
+        path=index.shards[int(rec["shard"])].path,
+        loc=loc,
+        digest=Digest(bytes(rec["digest"])),
+        data=None,
+        columns=columns,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _Request:
     """
@@ -405,6 +433,11 @@ class Stream(Iterable[Item]):
         self._prefetch_bytes = prefetch_bytes
         self._consumed = 0
         """Rank-level items consumed before the next iteration starts."""
+        self._start: int | None = None
+        """
+        For a worker's stream: where its next iteration starts in its own sequence, set by a
+        consumer that maps its position to workers itself (overrides `_consumed`).
+        """
         self._units: _Units | None = None
         self._plan: tuple[int, _Plan] | None = None
 
@@ -462,6 +495,12 @@ class Stream(Iterable[Item]):
                     )
                 return _padded_lengths(mine, target)
 
+    def _worker_lengths(self) -> np.ndarray:
+        """
+        Items each worker of this rank yields in the current epoch.
+        """
+        return self._effective(self._get_plan())
+
     def __len__(self) -> int:
         """
         Items this stream yields in one epoch (its worker's, or the whole rank's).
@@ -479,6 +518,7 @@ class Stream(Iterable[Item]):
         """
         self._epoch = int(epoch)
         self._consumed = 0
+        self._start = None
 
     def state_dict(self) -> StreamState:
         """
@@ -535,6 +575,7 @@ class Stream(Iterable[Item]):
         if not 0 <= consumed <= int(self._effective(self._get_plan()).sum()):
             raise ValueError(f"The saved position {consumed} is beyond the end of the epoch.")
         self._consumed = consumed
+        self._start = None
 
     ############################################################################
     # Iteration
@@ -548,8 +589,9 @@ class Stream(Iterable[Item]):
             self._consumed = 0  # a finished epoch starts again
         skips = _round_robin_quota(effective, self._consumed)
         if self._worker is not None:
-            start = int(skips[self._worker])
+            start = int(skips[self._worker]) if self._start is None else self._start
             self._consumed = 0
+            self._start = None
             yield from self._iter_worker(plan, self._worker, int(effective[self._worker]), start)
             return
         budget = self._prefetch_bytes // self._num_workers

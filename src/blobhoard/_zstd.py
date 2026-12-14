@@ -14,6 +14,8 @@ import sys
 from collections.abc import Callable
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import BinaryIO
+from typing import cast
 
 import numpy as np
 
@@ -41,6 +43,7 @@ __all__ = [
     "iter_frames",
     "read_range",
     "read_seek_table",
+    "reader",
 ]
 
 type Data = bytes | bytearray | memoryview
@@ -69,6 +72,17 @@ def _require() -> None:
             "install backports.zstd; on Python 3.14+ use a Python built with zstd. To write "
             "without it, pass compress=False."
         ) from _IMPORT_ERROR
+
+
+def reader(fileobj: BinaryIO) -> BinaryIO:
+    """
+    A decompressing file object over a zstd stream (any zstd data, not only seekable).
+
+    Raises:
+        RuntimeError: zstd support is not available.
+    """
+    _require()
+    return cast("BinaryIO", zstd.ZstdFile(fileobj))
 
 
 def check_frame_size(frame_size: int) -> None:

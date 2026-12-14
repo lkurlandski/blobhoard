@@ -13,11 +13,14 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import tracemalloc
 import zipfile
 from collections.abc import Buffer
 from collections.abc import Callable
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 from typing import override
 
 import numpy as np
@@ -407,6 +410,209 @@ def test_put_many_skips_existing_keys_without_reading_them(store: Store):
         assert w.put_many(items, skip_existing_keys=True) == 1
     store.refresh()
     assert store.meta("b")["label"] == 3
+
+
+################################################################################
+# Parallel put_many
+################################################################################
+
+type _Item = tuple[str | None, blobhoard.Source, dict[str, blobhoard.MetaValue] | None]
+
+
+def _contents(store: Store) -> dict[str, tuple[Digest, dict[str, blobhoard.MetaValue]]]:
+    """
+    Every record of the open snapshot: key -> (digest, metadata).
+    """
+    out = {}
+    for digest in store.all():
+        for key in store.keys(digest):
+            out[key] = (digest, dict(store.meta(key)))
+    return out
+
+
+def _workload(n: int, seed: int) -> list[_Item]:
+    """
+    Puts with repeated content, repeated keys, anonymous keys and objects of mixed sizes.
+    """
+    rng = np.random.default_rng(seed)
+    items: list[_Item] = []
+    for i in range(n):
+        value = int(rng.integers(0, n // 3))
+        content = b"content %d|" % value * int(1 + value * 97 % 5000)
+        key = None if i % 11 == 0 else f"k{int(rng.integers(0, n // 2))}"
+        items.append((key, content, {"label": i}))
+    return items
+
+
+def _shard_sets(store: Store) -> set[frozenset[str]]:
+    sets = set()
+    for shard in _files(store, "shards"):
+        with zipfile.ZipFile(shard) as z:
+            sets.add(frozenset(z.namelist()))
+    return sets
+
+
+@pytest.mark.parametrize("on_conflict", ["replace", "skip"])
+def test_parallel_put_many_gives_the_records_of_sequential_puts(
+    tmp_path: Path, on_conflict: Literal["replace", "skip"]
+):
+    items = _workload(300, seed=1)
+    stores = []
+    for threads in (1, 4):
+        s = blobhoard.create(tmp_path / f"t{threads}", schema={"label": int})
+        with s.writer(on_conflict=on_conflict, seed=3) as w:
+            assert w.put_many(items, threads=threads) == len(items)
+        s.refresh()
+        assert s.verify("structure").ok
+        stores.append(s)
+    sequential, parallel = stores
+    assert _contents(parallel) == _contents(sequential)
+    stats = [s.snapshots()[-1] for s in stores]
+    assert stats[0].objects == stats[1].objects
+    assert stats[0].stored_bytes == stats[1].stored_bytes
+
+
+def test_parallel_put_many_places_distinct_objects_like_sequential_puts(tmp_path: Path):
+    items: list[_Item] = [(f"k{i}", b"object %d|" % i * (1 + i % 300), None) for i in range(300)]
+    layouts = []
+    for threads in (1, 4):
+        s = blobhoard.create(tmp_path / f"t{threads}")
+        with s.writer(seed=3) as w:
+            w.put_many(items, threads=threads)
+        layouts.append(_shard_sets(s))
+    # Each object goes to the same open shard; only the order inside a shard may differ.
+    assert layouts[0] == layouts[1]
+    assert len(layouts[0]) == 16
+
+
+def test_parallel_put_many_stops_at_a_conflict_like_sequential_puts(tmp_path: Path):
+    items = [(f"k{i}", b"object %d" % i * 500, None) for i in range(40)]
+    items.insert(25, ("k3", b"different content", None))
+    for threads in (1, 4):
+        s = blobhoard.create(tmp_path / f"t{threads}")
+        with s.writer() as w, pytest.raises(ValueError, match="different content"):
+            w.put_many(items, threads=threads)
+        s.refresh()
+        assert set(_contents(s)) == {f"k{i}" for i in range(25)}
+        assert s.get("k3") == b"object 3" * 500
+        # Objects written behind the conflict have no record and are not visible.
+        assert s.snapshots()[-1].objects == 25
+        assert s.verify("structure").ok
+
+
+@pytest.mark.parametrize("bad", ["key", "source", "iterator"])
+def test_parallel_put_many_keeps_the_items_before_an_error(tmp_path: Path, bad: str):
+    def items() -> Iterator[_Item]:
+        for i in range(30):
+            if i == 17:
+                match bad:
+                    case "key":
+                        yield ("", b"x", None)
+                    case "source":
+                        yield ("k17", 17, None)  # ty: ignore[invalid-yield] - invalid on purpose
+                    case _:
+                        raise RuntimeError("the iterator failed")
+            yield (f"k{i}", b"object %d" % i * 300, None)
+
+    s = blobhoard.create(tmp_path / "s")
+    with s.writer() as w, pytest.raises((ValueError, TypeError, RuntimeError)):
+        w.put_many(items(), threads=4)
+    s.refresh()
+    assert set(_contents(s)) == {f"k{i}" for i in range(17)}
+    assert s.verify("structure").ok
+
+
+def test_parallel_put_many_skips_keys_put_earlier_in_the_same_call(store: Store):
+    items: list[_Item] = [("a", b"first", None), ("a", b"second", None), ("b", b"b", None)]
+    with store.writer() as w:
+        assert w.put_many(items, skip_existing_keys=True, threads=3) == 2
+    store.refresh()
+    assert store.get("a") == b"first"
+
+
+def test_parallel_put_many_commits_every_n_bytes(tmp_path: Path):
+    s = blobhoard.create(tmp_path / "s")
+    items: list[_Item] = [(f"k{i}", bytes([i]) * 10_000, None) for i in range(50)]
+    with s.writer(commit_every=100_000) as w:
+        w.put_many(items, threads=4)
+    s.refresh()
+    assert len(s.snapshots()) >= 6
+    assert {k: s.get(k) for k in _contents(s)} == {k: bytes(c) for k, c, _ in items}  # ty: ignore[invalid-argument-type] - the sources are bytes
+    assert s.verify("structure").ok
+
+
+def test_parallel_put_many_uses_threads_up_to_the_open_shards(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    names: set[str] = set()
+    store_object = blobhoard.store.Writer._store_object
+
+    def spy(self, *args):
+        names.add(threading.current_thread().name)
+        return store_object(self, *args)
+
+    monkeypatch.setattr(blobhoard.store.Writer, "_store_object", spy)
+    items: list[_Item] = [(f"k{i}", b"%d" % i * 1000, None) for i in range(64)]
+    with store.writer() as w:  # 16 open shards
+        w.put_many(items, threads=4)
+    assert all(name.startswith("blobhoard-put") for name in names)
+    names.clear()
+    with store.writer(expected_bytes=1) as w:  # one open shard: sequential
+        w.put_many([(f"x{i}", b"x%d" % i, None) for i in range(8)], threads=4)
+    assert names == {threading.current_thread().name}
+
+
+def test_parallel_put_many_refuses_zero_threads(store: Store):
+    with store.writer() as w, pytest.raises(ValueError, match="threads"):
+        w.put_many([], threads=0)
+
+
+_INGEST_SCRIPT = textwrap.dedent(
+    """
+    import os, sys
+    import blobhoard
+    from blobhoard import _snapshot
+
+    root, crash_at = sys.argv[1], int(sys.argv[2])
+    seen = 0
+
+    def hook(name):
+        global seen
+        if name == "object-written":
+            seen += 1
+            if seen == crash_at:
+                os._exit(17)
+
+    _snapshot.fault_hook = hook if crash_at else None
+    store = blobhoard.open(root)
+    items = (
+        (f"k{i:03d}", bytes([i % 251]) * (20_000 + 37 * i), {"label": i}) for i in range(120)
+    )
+    with store.writer(commit_every=400_000, break_stale_lock=True) as w:
+        w.put_many(items, skip_existing_keys=True, threads=4)
+    os._exit(0)
+    """
+)
+
+
+def test_an_interrupted_parallel_ingest_resumes_to_the_same_store(tmp_path: Path):
+    def ingest(root: Path, crash_at: int) -> int:
+        script = [sys.executable, "-c", _INGEST_SCRIPT, str(root), str(crash_at)]
+        return subprocess.run(script, check=False, capture_output=True, text=True).returncode
+
+    clean = blobhoard.create(tmp_path / "clean", schema={"label": int})
+    assert ingest(tmp_path / "clean", 0) == 0
+    crashed = blobhoard.create(tmp_path / "crashed", schema={"label": int})
+    assert ingest(tmp_path / "crashed", 70) == 17
+    crashed.refresh()
+    assert 0 < len(crashed) < 120  # some commits landed before the crash
+    lock = tmp_path / "crashed" / "LOCK"
+    lock.write_text(lock.read_text().replace('"pid": ', '"pid": 1000000000 + '))
+    assert ingest(tmp_path / "crashed", 0) == 0
+    clean.refresh()
+    crashed.refresh()
+    assert _contents(crashed) == _contents(clean)
+    assert crashed.verify("full").ok
 
 
 ################################################################################

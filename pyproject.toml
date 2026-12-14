@@ -23,6 +23,9 @@ dependencies = [
     "numpy>=2.0",
 ]
 
+[project.optional-dependencies]
+torch = ["torch>=2.4"]
+
 [dependency-groups]
 dev = [
     "hypothesis>=6.100",
@@ -31,6 +34,9 @@ dev = [
     "ruff>=0.12",
     "ty>=1.4",
 ]
+# The PyTorch adapters' tests; on Linux from PyTorch's CPU-only index (see [tool.uv.sources]),
+# which avoids several GB of GPU libraries.
+torch = ["torch>=2.4"]
 
 [build-system]
 requires = ["uv_build>=0.13.15,<0.14"]
@@ -39,6 +45,16 @@ build-backend = "uv_build"
 [tool.uv]
 # Keep local and CI builds on the same uv (setup-uv reads this too).
 required-version = ">=0.13.15,<0.14"
+default-groups = ["dev", "torch"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+# PyPI's Linux wheels are CUDA builds; other platforms' PyPI wheels are CPU-only already.
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [tool.uv.build-backend]
 module-name = "blobhoard"

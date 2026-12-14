@@ -118,8 +118,65 @@
     all 0.02 s / 19 MB; a 10^7-object selection 0.2 s / 28 MB; exact shuffle 0.15 us/position.
   - Deferred: DataLoader wiring and batch-granularity worker interleaving (Milestone 5); a
     bulk-load path for catalog writes; subset reshuffle (#51).
-- **Next: Milestone 5 (adapters and ingest).** Carry over: batch-granularity worker interleaving
-  for `DataLoader` resume; parallel `put_many`/`threads`.
+- **Milestone 5 (adapters and ingest): done and approved, committed on `dev` 2026-12-14
+  (not pushed).** Questions resolved, #56-#67 accepted. Scope, questions and resolutions:
+  `agent/notes/m5-scope-and-questions.md`. Work done (sessions of 2026-12-14):
+  - Step 1 done: `pyproject.toml` has the `torch` extra (`torch>=2.4`), a `torch` dependency
+    group in `default-groups`, and the `pytorch-cpu` index for Linux (#62); `uv.lock` has torch
+    2.15.0+cpu; CI needs no change. `DataLoader` behaviour pinned by tests in
+    `tests/test_torch.py` (whole batches from workers in turn, skipping finished ones; persistent
+    workers keep their dataset copy, shared-memory tensors reach them under fork, spawn and
+    forkserver). Probe datasets live in `tests/loader_probes.py` because pytest's importlib mode
+    makes test-module classes unimportable in spawned workers.
+  - Steps 2-3 done (session of 2026-12-14, second half):
+    - `stream.py`: private `Stream._start` (a worker's start in its own sequence, one
+      iteration) and `_worker_lengths()`; `_item_at` (one object by selection position, for
+      `MapDataset`). No public `Stream` API change.
+    - `select.py`: `Selection.__reduce__`; a selection loaded unchanged from a file pickles by
+      path (workers map the file; refused if the file changed since), others pickle rows and
+      columns; the selection's snapshot is kept.
+    - `torch.py`: `StreamDataset(batch_size=, num_workers=)` (#56, #64), shared-memory state
+      (#58), state counts items and `load_state_dict` maps them back to loader steps (detects
+      most `batch_size` mismatches). Found while testing: the loader always asks worker 0
+      first, so a resumed pass rotates the work (loader worker k plays the k-th worker whose
+      turn comes next). `MapDataset` per #63.
+    - Tests: 33 in `test_torch.py` (incl. resume at every kind of cut under fork and spawn,
+      persistent workers, a two-rank gloo job via `torch.multiprocessing.spawn`), 3 pickling
+      tests in `test_select.py`, 1 start-position test in `test_stream.py`. Full suite 375
+      passed; ruff, ty (both configs) and the guard are clean.
+    - Stub `torch.pyi` updated (batch_size, num_workers, window=4, uneven "allow", step
+      semantics, MapDataset order).
+  - `StreamDataset.steps_per_epoch()` added (#65, user): `len(loader)` undercounts by up to
+    `num_workers - 1` batches; quirks documented (per-epoch variation, `drop_last=False`).
+  - Step 4 done: parallel `put_many(threads=1)` (#60; details #66 accepted). `put` split
+    into key checks, `_store_object` (thread-safe: per-slot locks + a state lock) and `_record`
+    (calling thread, input order); `_after_put(may_commit=False)` in the parallel path, commits
+    wait until all in-flight objects are recorded; `threads` capped at open shards. Tests (12,
+    stable over 10 runs): equal records/counts vs sequential for replace and skip, equal shard
+    placement for distinct content, conflict and errors part-way, in-call duplicate keys,
+    `commit_every`, thread use, and a subprocess crash at object 70 + resumed ingest equal to a
+    clean one (`verify("full")`). Throughput numbers in #66; the script is
+    `agent/scratch/put_many_threads.py` (dev-only).
+  - Full suite 388 passed; ruff, ty (both configs), release tests and the guard are clean.
+  - Possible later optimization: `_record` repeats the key lookup done at submit (two SQLite
+    queries per item); it limits small-object throughput.
+  - Step 5 done (session of 2026-12-14, third part): `ingest.py` with
+    `IngestSource.directory/files/tar/store(meta_fn=)`, `Writer.ingest(source,
+    skip_existing_keys=True, threads=1)`. Internally `put_many`/`ingest` share `_put_items`,
+    which also takes copied entries (`_Copy`: digest known, skipped without reading, CRC read
+    lazily) and sequential sources (`_Sequential`: tar members, read before the iterator
+    advances). `Catalogs.records_for`, `_zstd.reader`. Details and one deviation from #61 (tar
+    read on the calling thread, not one thread per file) in #67 (accepted by the user: low cost).
+    - Tests: `tests/test_ingest.py`, 54 (walk order, links, glob table, files/root, tar in five
+      compressions x threads 1/4, WebDataset-style shards, damaged tar, skipped plain-tar
+      members not read (`/proc/self/io` rchar), store copy byte for byte incl. compressed
+      entries, selections of older snapshots, stored content not read (source shards zeroed),
+      column checks, flat memory 16 vs 48 MiB for directory and tar at 1 and 4 threads,
+      crash at object 70 + resume equal to a clean ingest for directory and tar). Stable over
+      6 runs; 3.12/3.13/3.14 pass.
+  - Step 6 (docs) done: stub (`IngestSource`, `Writer.ingest(threads=)`), design.md 5.7.
+    FORMAT.md needs nothing. Full suite 442 passed.
+  - **Milestone 5 complete and approved (2026-12-14); committed on `dev` (not pushed).**
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
   size is user-tunable, so the 64 MiB default is not a design risk; measure it later in the
   benchmark milestone. Not part of Milestone 1.

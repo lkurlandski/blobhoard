@@ -270,6 +270,31 @@ def test_resume_continues_exactly(store: Store, shuffle: Shuffle, uneven: Uneven
             assert rest == collections.Counter(full[cut:])
 
 
+@pytest.mark.parametrize("shuffle", MODES)
+def test_a_worker_can_start_at_a_position_of_its_own_sequence(store: Store, shuffle: Shuffle):
+    # Adapters that map their own position to workers (batches, not items) set the start.
+    def make(worker: int) -> Stream:
+        return store.stream(
+            shuffle=shuffle,
+            seed=2,
+            rank=0,
+            world_size=2,
+            worker=worker,
+            num_workers=3,
+            uneven="repeat",
+        )
+
+    lengths = make(0)._worker_lengths()
+    for w in range(3):
+        full = _digests(make(w))
+        assert len(full) == lengths[w]
+        for start in (0, 1, len(full) // 2, len(full)):
+            s = make(w)
+            s._start = start
+            assert _digests(s) == full[start:]
+            assert _digests(s) == full  # the start applies to one iteration only
+
+
 def test_state_of_another_stream_is_refused(store: Store):
     state = store.stream(seed=1).state_dict()
     for other in (

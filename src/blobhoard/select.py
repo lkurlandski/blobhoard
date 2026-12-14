@@ -33,6 +33,7 @@ from typing import Literal
 from typing import Self
 from typing import TypedDict
 from typing import cast
+from typing import override
 
 import numpy as np
 import numpy.lib.format as npy
@@ -229,6 +230,23 @@ class Selection:
         self._spec = spec
         self._keys = keys
         self._columns: dict[str, _ColumnData] = dict(columns or {})
+        self._source: tuple[str, int, int] | None = None
+        """The saved file this selection was loaded from unchanged: (path, size, mtime_ns)."""
+
+    @override
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
+        """
+        Pickle for worker processes. A selection loaded from a saved file pickles by its path,
+        so every worker maps the same file instead of receiving a copy of its rows; any other
+        selection pickles its rows (8 bytes per object) and columns.
+        """
+        if self._source is not None:
+            return (_unpickle_saved, (self._store, self.snapshot, *self._source))
+        rows = None if self._all else np.asarray(self._member_rows())
+        return (
+            _unpickle,
+            (self._store, self.snapshot, rows, self._spec, self._keys, self._columns),
+        )
 
     @property
     def snapshot(self) -> int:
@@ -574,7 +592,10 @@ class Selection:
                 raise FormatError(f"{path}: rows are not strictly increasing rows of the snapshot.")
             if np.isin(rows, view.deleted_global_rows).any():
                 raise FormatError(f"{path}: rows name deleted objects.")
-            return cls(store, view, rows, spec, columns=columns)
+            selection = cls(store, view, rows, spec, columns=columns)
+            stat = path.stat()
+            selection._source = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+            return selection
         if not remap:
             raise ValueError(
                 f"{path} was saved from snapshot {saved}, but the store is at snapshot "
@@ -604,6 +625,34 @@ class Selection:
         spec["snapshot"] = view.manifest.number
         columns = {name: c.take(order) for name, c in columns.items()}
         return cls(store, view, rows, spec, columns=columns)
+
+
+def _at_snapshot(store: Store, snapshot: int) -> Store:
+    if store.snapshot == snapshot:
+        return store
+    return type(store)(store.path, snapshot=snapshot, verify_reads=store._verify_reads)
+
+
+def _unpickle(  # noqa: PLR0917 - pickle passes arguments positionally
+    store: Store,
+    snapshot: int,
+    rows: np.ndarray | None,
+    spec: SelectionSpec,
+    keys: Sequence[str] | None,
+    columns: Mapping[str, _ColumnData],
+) -> Selection:
+    store = _at_snapshot(store, snapshot)
+    return Selection(store, store._view, rows, spec, keys=keys, columns=columns)
+
+
+def _unpickle_saved(store: Store, snapshot: int, path: str, size: int, mtime_ns: int) -> Selection:
+    stat = Path(path).stat()
+    if (stat.st_size, stat.st_mtime_ns) != (size, mtime_ns):
+        raise ValueError(
+            f"{path} changed after the selection was loaded from it, so this process cannot "
+            f"load the same selection. Save a changed selection to a new file."
+        )
+    return Selection.load(_at_snapshot(store, snapshot), path)
 
 
 ################################################################################

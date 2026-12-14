@@ -17,12 +17,17 @@ import os
 import random
 import secrets
 import threading
+from collections import Counter
 from collections import OrderedDict
+from collections import deque
 from collections.abc import Buffer
+from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
+from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import replace
 from pathlib import Path
@@ -55,6 +60,7 @@ from blobhoard._snapshot import Stats
 from blobhoard._view import View
 
 if TYPE_CHECKING:
+    from blobhoard.ingest import IngestSource
     from blobhoard.select import Selection
     from blobhoard.stream import Stream
 
@@ -1030,6 +1036,49 @@ class _Slot:
         self.relpath = relpath
 
 
+@dataclass(frozen=True, slots=True)
+class _Copy:
+    """
+    An entry of another store's shard, copied byte for byte (its digest is known, so content
+    already stored is skipped without reading it).
+    """
+
+    shard: _shard.OpenShard
+    loc: _shard.Location
+    digest: bytes
+    crc: Callable[[], int]
+    """The entry's CRC-32 (read from the source's central directory only when copying)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Sequential:
+    """
+    A file that can be read only until the item after it is requested (a member of a tar
+    stream). A parallel `put_many` reads it before moving on: into memory if it is at most
+    SOURCE_BLOCK bytes, otherwise into its shard on the calling thread.
+    """
+
+    file: BinaryIO
+    size: int
+
+
+# What the writer can store: a public source, or an item of an ingest source.
+type _Content = Source | _Copy | _Sequential
+type _Item = tuple[str | None, _Content, Mapping[str, MetaValue] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Stored:
+    """
+    The outcome of writing one object's content.
+    """
+
+    digest: bytes
+    size: int
+    slot: int | None
+    """The slot it was written to; None if the content was already stored."""
+
+
 class Writer:
     """
     Adds, replaces and deletes records; publishes them as one new snapshot. Not thread-safe.
@@ -1088,6 +1137,11 @@ class Writer:
         self._open_shards = max(1, min(shards, max_open_shards))
         # NOTE: placement needs reproducibility, not unpredictability.
         self._rng = random.Random(seed if seed is not None else secrets.randbits(64))  # noqa: S311
+
+        # Parallel `put_many`: one lock per slot number, held while an object is written into
+        # that slot's shard, and one for the batch state the writing threads share.
+        self._slot_locks = [threading.Lock() for _ in range(self._open_shards)]
+        self._state_lock = threading.Lock()
 
         self._lock = _snapshot.acquire_lock(self._root, break_stale=break_stale_lock)
         self._closed = False
@@ -1207,63 +1261,108 @@ class Writer:
                 the key or metadata is invalid.
         """
         self._require_open()
-        existing = None
+        return self._put_one(source, key, meta, compress)
+
+    def _put_one(
+        self,
+        source: _Content,
+        key: str | None,
+        meta: Mapping[str, MetaValue] | None,
+        compress: bool | None = None,
+    ) -> Digest:
         if key is not None:
             _catalog.check_key(key)
             existing = self._current(key)
             if existing is not None and self._on_conflict == "skip":
                 return Digest(existing.digest)
         values = self._meta(meta)
-        digest, size, slot = self._store_object(
-            source, self._compress if compress is None else compress
+        stored = self._store_object(
+            self._rng.randrange(self._open_shards),
+            source,
+            self._compress if compress is None else compress,
         )
+        digest = self._record(stored, key, meta, values)
+        self._after_put(stored.slot)
+        return digest
+
+    def _record(
+        self,
+        stored: _Stored,
+        key: str | None,
+        meta: Mapping[str, MetaValue] | None,
+        values: dict[str, MetaValue],
+    ) -> Digest:
+        """
+        Set the record of an object just stored, as `put` describes (on the calling thread).
+        """
+        digest, size = stored.digest, stored.size
         if key is None:
             key = digest.hex()
-            existing = self._current(key)
+        existing = self._current(key)
         if existing is not None and existing.digest == digest:
             if meta is not None and values != {k: existing.meta[k] for k in values}:
                 self._working.put(Record(key, digest, size, {**existing.meta, **values}))
-            self._after_put(slot)
             return Digest(digest)
         if existing is not None:
+            # NOTE: in a parallel `put_many` an earlier item can take the key while this one
+            # is being written, so "skip" is checked again here.
+            if self._on_conflict == "skip":
+                self._undo_store(stored)
+                return Digest(existing.digest)
             if self._on_conflict == "error":
-                self._undo_store(digest, slot)
+                self._undo_store(stored)
                 raise ValueError(
                     f"Key {key!r} exists with different content. Pass on_conflict='replace' to "
                     f"Store.writer to replace it, or delete it first."
                 )
             self._touched.add(existing.digest)
         self._set_record(Record(key, digest, size, values))
-        self._after_put(slot)
         return Digest(digest)
 
-    def _store_object(self, source: Source, compress: bool) -> tuple[bytes, int, int | None]:
+    def _store_object(self, number: int, source: _Content, compress: bool) -> _Stored:
         """
-        Write an object into a random open shard unless its content is already stored.
-
-        Returns:
-            The digest, the size, and the slot it was written to (None if it was a duplicate).
+        Write an object into open shard `number` unless its content is already stored. Safe to
+        run in several threads at once.
         """
-        slot_number = self._rng.randrange(self._open_shards)
-        slot = self._slots[slot_number]
-        if slot is None:
-            slot = self._new_slot(slot_number)
-        try:
-            entry = slot.writer.add(_chunks(source), compress=compress)
-        except _shard.DuplicateError as e:
-            size, _ = self._new[e.digest]
-            return e.digest, size, None
-        digest = entry.digest
-        if digest in self._new:
-            slot.writer.rollback()
-            return digest, entry.size, None
-        if self._base.find(digest) is not None:
-            slot.writer.rollback()
-            self._touched.add(digest)  # possibly a deleted object, referenced again
-            return digest, entry.size, None
-        self._new[digest] = (entry.size, entry.stored_size)
-        self._unsaved_bytes += entry.size
-        return digest, entry.size, slot_number
+        if isinstance(source, _Copy):
+            # The digest is known: skip stored content without reading it.
+            with self._state_lock:
+                if source.digest in self._new:
+                    return _Stored(source.digest, source.loc.size, None)
+                if self._base.find(source.digest) is not None:
+                    self._touched.add(source.digest)
+                    return _Stored(source.digest, source.loc.size, None)
+        with self._slot_locks[number]:
+            with self._state_lock:
+                slot = self._slots[number]
+                if slot is None:
+                    slot = self._new_slot(number)
+            try:
+                if isinstance(source, _Copy):
+                    entry = slot.writer.copy(
+                        source.shard.fd, source.loc, digest=source.digest, crc=source.crc()
+                    )
+                else:
+                    file = source.file if isinstance(source, _Sequential) else source
+                    entry = slot.writer.add(_chunks(file), compress=compress)
+            except _shard.DuplicateError as e:
+                with self._state_lock:
+                    size, _ = self._new[e.digest]
+                return _Stored(e.digest, size, None)
+            digest = entry.digest
+            # The entry is still the last of its shard while the slot's lock is held, so a
+            # duplicate can be rolled back; the first thread to claim a digest keeps it.
+            with self._state_lock:
+                if digest in self._new:
+                    slot.writer.rollback()
+                    return _Stored(digest, entry.size, None)
+                if self._base.find(digest) is not None:
+                    slot.writer.rollback()
+                    self._touched.add(digest)  # possibly a deleted object, referenced again
+                    return _Stored(digest, entry.size, None)
+                self._new[digest] = (entry.size, entry.stored_size)
+                self._unsaved_bytes += entry.size
+            return _Stored(digest, entry.size, number)
 
     def _new_slot(self, number: int) -> _Slot:
         directory = self._root / "shards" / self._batch
@@ -1280,33 +1379,44 @@ class Writer:
         self._slots[number] = slot
         return slot
 
-    def _undo_store(self, digest: bytes, slot: int | None) -> None:
-        if slot is None:
+    def _undo_store(self, stored: _Stored) -> None:
+        """
+        Remove an object stored for a put that did not happen, if it is still the last entry of
+        its open shard. Otherwise (parallel `put_many`: another object followed it) it stays
+        without a record, and commit lists it as deleted.
+        """
+        if stored.slot is None:
             return
-        open_slot = self._slots[slot]
-        assert open_slot is not None
-        assert open_slot.writer.entries[-1].digest == digest
-        open_slot.writer.rollback()
-        size, _ = self._new.pop(digest)
-        self._unsaved_bytes -= size
+        with self._slot_locks[stored.slot]:
+            open_slot = self._slots[stored.slot]
+            if open_slot is None or open_slot.writer.entries[-1].digest != stored.digest:
+                return
+            open_slot.writer.rollback()
+            with self._state_lock:
+                size, _ = self._new.pop(stored.digest)
+                self._unsaved_bytes -= size
 
-    def _after_put(self, slot: int | None) -> None:
+    def _after_put(self, slot: int | None, *, may_commit: bool = True) -> None:
         """
         Close the shard if it is full, and commit if `commit_every` bytes are waiting.
         """
         _snapshot.fault("object-written")
         if slot is not None:
-            open_slot = self._slots[slot]
-            assert open_slot is not None
-            if open_slot.writer.size >= self._shard_size:
-                self._finish_slot(slot)
-        if self._commit_every is not None and self._unsaved_bytes >= self._commit_every:
+            with self._slot_locks[slot]:
+                open_slot = self._slots[slot]
+                if open_slot is not None and open_slot.writer.size >= self._shard_size:
+                    self._finish_slot(slot)
+        if may_commit and self._commit_due():
             self.commit()
+
+    def _commit_due(self) -> bool:
+        return self._commit_every is not None and self._unsaved_bytes >= self._commit_every
 
     def _finish_slot(self, number: int) -> None:
         slot = self._slots[number]
         assert slot is not None
-        self._slots[number] = None
+        with self._state_lock:
+            self._slots[number] = None
         if not slot.writer.entries:
             slot.writer.abort()
             return
@@ -1320,25 +1430,169 @@ class Writer:
         items: Iterable[tuple[str | None, Source, Mapping[str, MetaValue] | None]],
         *,
         skip_existing_keys: bool = False,
+        threads: int = 1,
     ) -> int:
         """
         `put` each (key, source, meta).
+
+        With `threads` above 1, that many threads hash, compress and write objects at once
+        (hashing, CRC-32, zstd and file I/O release the GIL), at most `2 * threads` objects at
+        a time. Each open shard takes one object at a time, so at most as many threads as the
+        writer has open shards are used (`expected_bytes / shard_size`, 16 by default); give
+        `expected_bytes` a large enough estimate, or leave it out, to use more. Threads pay
+        off for large objects (measured on a local SSD: 16 MiB objects 2.2x faster with 16
+        threads, including the final commit); for objects around 100 KB the catalog work on
+        the calling thread limits the gain to about 1.3x.
+
+        Records are still set in input order on the calling thread, so key conflicts
+        resolve exactly as with sequential puts. Which open shard receives an object still
+        depends only on the writer's seed and the input order, except for content repeated
+        within a few items (two copies in flight at once: either may be kept). The order of
+        objects inside a shard, and so where a shard fills up, can vary between runs. An
+        object written for a put that then did not happen (a key conflict, or an error that
+        stops the call) may stay in its shard without a record: it is never visible and
+        `optimize` reclaims its space.
 
         Args:
             items: The objects.
             skip_existing_keys: Skip keys that already exist without reading their source,
                 which makes re-running an interrupted ingest cheap.
+            threads: Threads that write objects; 1 writes them one after another on the
+                calling thread.
 
         Returns:
             The number of items put (not skipped).
+
+        Raises:
+            ValueError: As `put`; or `threads` is less than 1.
         """
+        return self._put_items(items, skip_existing_keys=skip_existing_keys, threads=threads)
+
+    def ingest(
+        self, source: IngestSource, *, skip_existing_keys: bool = True, threads: int = 1
+    ) -> int:
+        """
+        Store every object of an ingest source (a directory, a list of files, tar files or
+        another store), with the keys and metadata the source gives.
+
+        Keys that already exist are skipped by default without reading their content, so an
+        interrupted ingest (with `commit_every` set) is resumed by running it again.
+
+        Args:
+            source: Built with one of `IngestSource`'s constructors.
+            skip_existing_keys: As in `put_many`; on by default here.
+            threads: As in `put_many`. A tar file is read on the calling thread (one member
+                after another); hashing, compressing and writing its members use the threads.
+
+        Returns:
+            The number of records put (not skipped).
+
+        Raises:
+            ValueError: As `put`, or the source does not fit the store (see `IngestSource`).
+        """
+        self._require_open()
+        return self._put_items(
+            source._items(self._schema), skip_existing_keys=skip_existing_keys, threads=threads
+        )
+
+    def _put_items(self, items: Iterable[_Item], *, skip_existing_keys: bool, threads: int) -> int:
+        if threads < 1:
+            raise ValueError(f"threads must be at least 1, got {threads}.")
+        # NOTE: an object is written while its shard's lock is held, so more threads than open
+        # shards cannot run at once (measured: with one open shard, threads only add overhead).
+        threads = min(threads, self._open_shards)
+        if threads == 1:
+            self._require_open()
+            count = 0
+            for key, source, meta in items:
+                if skip_existing_keys and key is not None and self._current(key) is not None:
+                    continue
+                self._put_one(source, key, meta)
+                count += 1
+            return count
+        return self._put_parallel(items, skip_existing_keys=skip_existing_keys, threads=threads)
+
+    def _put_parallel(
+        self, items: Iterable[_Item], *, skip_existing_keys: bool, threads: int
+    ) -> int:
+        self._require_open()
+        type Pending = tuple[
+            Future[_Stored], str | None, Mapping[str, MetaValue] | None, dict[str, MetaValue]
+        ]
+        pending: deque[Pending] = deque()
+        in_flight: Counter[str] = Counter()  # keys submitted but not yet recorded
         count = 0
-        for key, source, meta in items:
-            if skip_existing_keys and key is not None and self._current(key) is not None:
-                continue
-            self.put(source, key=key, meta=meta)
-            count += 1
+        recording = False
+
+        def record_next() -> None:
+            nonlocal recording
+            future, key, meta, values = pending.popleft()
+            if key is not None:
+                in_flight[key] -= 1
+            recording = True
+            stored = future.result()
+            self._record(stored, key, meta, values)
+            # NOTE: never commit with objects in flight: their shards would be finished under
+            # them. Commits wait until everything submitted is recorded.
+            self._after_put(stored.slot, may_commit=False)
+            recording = False
+
+        with ThreadPoolExecutor(threads, thread_name_prefix="blobhoard-put") as pool:
+            try:
+                for key, source, meta in items:
+                    if key is not None:
+                        _catalog.check_key(key)
+                        existing = self._current(key)
+                        if skip_existing_keys and (existing is not None or in_flight[key] > 0):
+                            continue
+                        count += 1
+                        # An earlier item of this call with the same key always ends with a
+                        # record, so "skip" applies to it as if it had been recorded already.
+                        if self._on_conflict == "skip" and (
+                            existing is not None or in_flight[key] > 0
+                        ):
+                            continue
+                        in_flight[key] += 1
+                    else:
+                        count += 1
+                    values = self._meta(meta)
+                    number = self._rng.randrange(self._open_shards)
+                    future = self._submit(pool, number, source)
+                    pending.append((future, key, meta, values))
+                    if len(pending) >= 2 * threads:
+                        record_next()
+                    if self._commit_due():
+                        while pending:
+                            record_next()
+                        self.commit()
+                while pending:
+                    record_next()
+            except BaseException:
+                # An item that could not be submitted (a bad key, metadata or iterator) stops
+                # the call where a sequential one would stop: the items before it keep their
+                # records. After a failed put, the items behind it get none.
+                if not recording:
+                    while pending:
+                        record_next()
+                raise
         return count
+
+    def _submit(self, pool: ThreadPoolExecutor, number: int, source: _Content) -> Future[_Stored]:
+        """
+        Start storing an object on the pool. A sequential source is read before returning (the
+        next item invalidates it): into memory if it is small, else into its shard on the
+        calling thread, giving a completed future.
+        """
+        if not isinstance(source, _Sequential):
+            return pool.submit(self._store_object, number, source, self._compress)
+        if source.size <= SOURCE_BLOCK:
+            return pool.submit(self._store_object, number, source.file.read(), self._compress)
+        future: Future[_Stored] = Future()
+        try:
+            future.set_result(self._store_object(number, source, self._compress))
+        except Exception as e:  # noqa: BLE001 - raised in input order, by record_next
+            future.set_exception(e)
+        return future
 
     def update_meta(self, key: str, meta: Mapping[str, MetaValue]) -> None:
         """

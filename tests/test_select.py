@@ -6,6 +6,7 @@ splits, samples, and saved selection files (round trips, remapping, damage).
 from __future__ import annotations
 
 import io
+import pickle
 import struct
 import zipfile
 from pathlib import Path
@@ -368,3 +369,52 @@ def test_damaged_saved_files_are_refused(store: Store, tmp_path: Path, damage: s
                     zf.writestr(name, data)
     with pytest.raises(FormatError):
         Selection.load(store, path)
+
+
+################################################################################
+# Pickling
+################################################################################
+
+
+def test_selections_pickle_with_members_spec_and_columns(store: Store, tmp_path: Path):
+    path = tmp_path / "sel.zip"
+    store.select("label = 2").save(path, columns=["name"])
+    selections = [
+        store.all(),
+        store.select("label = 1"),
+        store.select(keys=["k000", "k007"]),
+        store.select("label != 0").split({"a": 0.3, "b": 0.7}, seed=1)["b"],
+        Selection.load(store, path),
+    ]
+    for sel in selections:
+        copy = pickle.loads(pickle.dumps(sel))
+        assert list(copy) == list(sel)
+        assert copy.spec() == sel.spec()
+        assert copy.snapshot == sel.snapshot
+        for name, column in sel._columns.items():
+            assert [copy._columns[name].get(i) for i in range(len(sel))] == [
+                column.get(i) for i in range(len(sel))
+            ]
+
+
+def test_a_loaded_selection_pickles_by_path(store: Store, tmp_path: Path):
+    path = tmp_path / "sel.zip"
+    sel = store.all()
+    sel.save(path, columns=["name"])
+    loaded = Selection.load(store, path)
+    assert len(pickle.dumps(loaded)) < 1024 < len(pickle.dumps(sel.sample(150, seed=0)))
+    # A file replaced after loading would give workers different members: refused.
+    data = pickle.dumps(loaded)
+    store.select("label = 0").save(path)
+    with pytest.raises(ValueError, match="changed after"):
+        pickle.loads(data)
+
+
+def test_a_selection_keeps_its_snapshot_when_pickled(store: Store):
+    sel = store.select("label = 3")
+    with store.writer() as w:
+        w.put(b"new object", key="k-new", meta={"label": 3})
+    store.refresh()
+    copy = pickle.loads(pickle.dumps(sel))
+    assert copy.snapshot == sel.snapshot < store.snapshot
+    assert list(copy) == list(sel)

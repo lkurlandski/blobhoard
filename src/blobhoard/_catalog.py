@@ -575,15 +575,21 @@ class Catalogs:
         """
         Every key whose record (newest wins) has `digest`, sorted.
         """
+        return [record.key for record in self.records_for(digest)]
+
+    def records_for(self, digest: bytes) -> list[Record]:
+        """
+        Every record (newest wins) with `digest`, sorted by key.
+        """
         files = self._open()
-        keys = []
+        records = []
         with self._lock:
             candidates = {k for f in files for k in f.keys_for(digest)}
         for key in sorted(candidates):
             record = self.lookup(key)
             if record is not None and record.digest == digest:
-                keys.append(key)
-        return keys
+                records.append(record)
+        return records
 
     def iter_live(self) -> Iterator[tuple[str, bytes]]:
         """
