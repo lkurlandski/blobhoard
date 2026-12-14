@@ -1,0 +1,203 @@
+"""
+Tests for catalog files: the writer's working catalog, publishing, and newest-wins lookups over
+several files.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import tempfile
+from pathlib import Path
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from blobhoard import _catalog
+from blobhoard._catalog import Catalogs
+from blobhoard._catalog import Record
+from blobhoard._catalog import WorkingCatalog
+from blobhoard._snapshot import Column
+
+SCHEMA = [Column("label", "INTEGER", indexed=True), Column("source", "TEXT")]
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.sha256(text.encode()).digest()
+
+
+def _record(key: str, content: str = "x", **meta: object) -> Record:
+    values = {c.name: meta.get(c.name) for c in SCHEMA}
+    return Record(key, _digest(content), len(content), values)  # ty: ignore[invalid-argument-type] - test values are valid
+
+
+def _publish(root: Path, name: str, working: WorkingCatalog) -> str:
+    working.publish(root / name)
+    return name
+
+
+################################################################################
+# Validation
+################################################################################
+
+
+@pytest.mark.parametrize("key", ["", "a\0b", "x" * 4097, "\udcff"])
+def test_invalid_keys_are_refused(key: str):
+    with pytest.raises(ValueError, match="key"):
+        _catalog.check_key(key)
+
+
+def test_key_of_4096_utf8_bytes_is_accepted():
+    _catalog.check_key("é" * 2048)
+
+
+@pytest.mark.parametrize("name", ["Label", "1a", "key", "size", "digest", "a-b", "a" * 64, ""])
+def test_invalid_column_names_are_refused(name: str):
+    with pytest.raises(ValueError, match="Column name"):
+        _catalog.check_column_name(name)
+
+
+@pytest.mark.parametrize(
+    ("type_", "value", "stored"),
+    [
+        ("INTEGER", 3, 3),
+        ("INTEGER", True, 1),
+        ("REAL", 2, 2.0),
+        ("TEXT", "a", "a"),
+        ("BLOB", bytearray(b"ab"), b"ab"),
+        ("TEXT", None, None),
+    ],
+)
+def test_values_are_converted_to_their_column_type(type_: str, value: object, stored: object):
+    assert _catalog.check_value(Column("c", type_), value) == stored
+
+
+@pytest.mark.parametrize(("type_", "value"), [("INTEGER", 1.5), ("TEXT", b"a"), ("BLOB", "a")])
+def test_values_of_the_wrong_type_are_refused(type_: str, value: object):
+    with pytest.raises(TypeError, match="has type"):
+        _catalog.check_value(Column("c", type_), value)
+
+
+################################################################################
+# Working catalog and published files
+################################################################################
+
+
+def test_published_file_has_large_pages_and_records_its_schema(tmp_path: Path):
+    working = WorkingCatalog(tmp_path / "w.sqlite", SCHEMA)
+    working.put(_record("a", label=1))
+    working.publish(tmp_path / "c.sqlite")
+    assert not (tmp_path / "w.sqlite").exists()
+    db = sqlite3.connect(f"file:{tmp_path / 'c.sqlite'}?mode=ro&immutable=1", uri=True)
+    assert db.execute("PRAGMA page_size").fetchone() == (_catalog.PAGE_SIZE,)
+    info = dict(db.execute("SELECT name, value FROM blobhoard_info"))
+    assert info["format_version"] == "[1, 0]"
+    assert '"label"' in info["schema"]
+    indexes = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert {"records_digest", "records_label"} <= indexes
+    db.close()
+
+
+def test_working_catalog_tracks_pending_state(tmp_path: Path):
+    working = WorkingCatalog(tmp_path / "w.sqlite", SCHEMA)
+    assert not working.changed
+    working.put(_record("a", "one", label=1))
+    working.put(_record("b", "one"))
+    assert working.lookup("a") == _record("a", "one", label=1)
+    assert sorted(working.keys_for(_digest("one"))) == ["a", "b"]
+    working.delete("a", in_base=True)
+    assert working.lookup("a") is False
+    working.delete("b", in_base=False)
+    assert working.lookup("b") is None
+    assert working.counts() == (0, 1)
+    assert working.changed
+    working.discard()
+
+
+def test_newest_file_wins(tmp_path: Path):
+    w1 = WorkingCatalog(tmp_path / "w1", SCHEMA)
+    w1.put(_record("a", "old", label=1))
+    w1.put(_record("b", "b"))
+    w1.put(_record("c", "c"))
+    p1 = _publish(tmp_path, "1.sqlite", w1)
+    w2 = WorkingCatalog(tmp_path / "w2", SCHEMA)
+    w2.put(_record("a", "new", label=2))
+    w2.delete("b", in_base=True)
+    p2 = _publish(tmp_path, "2.sqlite", w2)
+
+    catalogs = Catalogs(tmp_path, [p1, p2], SCHEMA)
+    assert catalogs.lookup("a") == _record("a", "new", label=2)
+    assert catalogs.lookup("b") is None
+    assert catalogs.lookup("c") == _record("c", "c")
+    assert catalogs.lookup("zzz") is None
+    assert catalogs.keys_for(_digest("old")) == []
+    assert catalogs.keys_for(_digest("new")) == ["a"]
+    assert len(catalogs) == 2
+
+
+def test_column_added_later_is_null_in_older_files(tmp_path: Path):
+    w1 = WorkingCatalog(tmp_path / "w1", SCHEMA)
+    w1.put(_record("a"))
+    p1 = _publish(tmp_path, "1.sqlite", w1)
+    schema = [*SCHEMA, Column("extra", "REAL", indexed=True)]
+    w2 = WorkingCatalog(tmp_path / "w2", SCHEMA)
+    w2.add_column(schema[-1])
+    w2.put(Record("b", _digest("b"), 1, {"label": None, "source": None, "extra": 1.5}))
+    p2 = _publish(tmp_path, "2.sqlite", w2)
+
+    catalogs = Catalogs(tmp_path, [p1, p2], schema)
+    record = catalogs.lookup("a")
+    assert record is not None
+    assert record.meta == {"label": None, "source": None, "extra": None}
+    record = catalogs.lookup("b")
+    assert record is not None
+    assert record.meta["extra"] == 1.5
+
+
+def test_catalogs_reopen_after_close(tmp_path: Path):
+    w = WorkingCatalog(tmp_path / "w", SCHEMA)
+    w.put(_record("a"))
+    catalogs = Catalogs(tmp_path, [_publish(tmp_path, "1.sqlite", w)], SCHEMA)
+    assert catalogs.lookup("a") is not None
+    catalogs.close()
+    assert catalogs.lookup("a") is not None
+
+
+_ops = st.lists(
+    st.lists(
+        st.tuples(st.sampled_from(["put", "delete"]), st.sampled_from("abcdef"), st.integers(0, 3)),
+        max_size=8,
+    ),
+    min_size=1,
+    max_size=4,
+)
+
+
+@given(commits=_ops)
+def test_combined_files_match_a_dict_model(commits: list[list[tuple[str, str, int]]]):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        model: dict[str, Record] = {}
+        paths = []
+        for number, ops in enumerate(commits):
+            base = Catalogs(root, paths, SCHEMA)
+            working = WorkingCatalog(root / f"w{number}", SCHEMA)
+            for op, key, value in ops:
+                if op == "put":
+                    record = _record(key, str(value), label=value)
+                    working.put(record)
+                    model[key] = record
+                elif key in model:
+                    working.delete(key, in_base=base.lookup(key) is not None)
+                    del model[key]
+            base.close()
+            paths.append(_publish(root, f"{number}.sqlite", working))
+        catalogs = Catalogs(root, paths, SCHEMA)
+        for key in "abcdef":
+            assert catalogs.lookup(key) == model.get(key)
+        assert len(catalogs) == len(model)
+        for value in range(4):
+            expected = sorted(k for k, r in model.items() if r.digest == _digest(str(value)))
+            assert catalogs.keys_for(_digest(str(value))) == expected
+        catalogs.close()

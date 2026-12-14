@@ -114,7 +114,12 @@ field is a major version. Binary files (index, deletion list) carry their own
   they combine.
 - `schema`: the user metadata columns, in order (section 10.2). Authoritative over the schema
   recorded in individual catalog files.
-- `stats`, `message`: informational. Readers MUST NOT rely on `stats` for correctness.
+- `stats`: exact counts for this snapshot. `objects` is the number of objects (defined below),
+  `records` the number of keys, and `stored_bytes` the sum of the stored sizes (section 7.3) of
+  the objects. Writers MUST record exact values; readers MAY use them instead of counting (for
+  example for the number of records, which otherwise needs a pass over every catalog file), and
+  verification MUST check them.
+- `message`: informational.
 
 The **objects** of a snapshot are the digests in its index files minus those in its deletion
 list. Every object MUST be referenced by at least one record, and every record MUST reference an

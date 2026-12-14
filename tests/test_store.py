@@ -1,0 +1,822 @@
+"""
+Tests for stores: creating, writing, reading, snapshots, deduplication, deletion, the writer lock
+and crash safety.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import pickle
+import subprocess
+import sys
+import tempfile
+import textwrap
+import tracemalloc
+import zipfile
+from collections.abc import Buffer
+from collections.abc import Callable
+from pathlib import Path
+from typing import override
+
+import numpy as np
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+import blobhoard
+from blobhoard import ConcurrentCommitError
+from blobhoard import Digest
+from blobhoard import FormatError
+from blobhoard import IntegrityError
+from blobhoard import LockedError
+from blobhoard import SnapshotExpiredError
+from blobhoard import Store
+from synthetic import MiB
+from synthetic import SyntheticObject
+
+FRAME = 4096
+TEXT = b"".join(b"line %07d of some text payload\n" % i for i in range(9000))  # ~290 KB
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Store:
+    return blobhoard.create(tmp_path / "s", schema={"label": int, "source": str}, indexed=["label"])
+
+
+def _files(store: Store, sub: str) -> list[Path]:
+    return sorted(p for p in Path(store.path, sub).rglob("*") if p.is_file())
+
+
+################################################################################
+# Creating and opening
+################################################################################
+
+
+def test_new_store_is_empty_at_snapshot_1(store: Store):
+    assert store.snapshot == 1
+    assert len(store) == 0
+    assert dict(store.schema) == {"label": int, "source": str}
+    assert "anything" not in store
+
+
+def test_create_refuses_an_existing_path(tmp_path: Path):
+    with pytest.raises(FileExistsError):
+        blobhoard.create(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("schema", "indexed"),
+    [({"Bad": int}, ()), ({"ok": list}, ()), ({"ok": int}, ("other",)), ({"size": int}, ())],
+)
+def test_create_refuses_an_invalid_schema(
+    tmp_path: Path, schema: dict[str, type], indexed: tuple[str, ...]
+):
+    with pytest.raises(ValueError, match=r"[Cc]olumn|indexed"):
+        blobhoard.create(tmp_path / "s", schema=schema, indexed=indexed)  # ty: ignore[invalid-argument-type] - invalid on purpose
+
+
+def test_open_refuses_a_directory_that_is_not_a_store(tmp_path: Path):
+    with pytest.raises(FormatError, match="not a blobhoard store"):
+        blobhoard.open(tmp_path)
+
+
+def test_open_refuses_a_missing_snapshot(store: Store):
+    with pytest.raises(FileNotFoundError, match="no snapshot 5"):
+        blobhoard.open(store.path, snapshot=5)
+
+
+def test_store_pickles_by_path_and_snapshot(store: Store):
+    with store.writer() as w:
+        w.put(b"one", key="k")
+    with store.writer() as w:
+        w.delete("k")
+    old = blobhoard.open(store.path, snapshot=2)
+    copy = pickle.loads(pickle.dumps(old))
+    assert copy.snapshot == 2
+    assert copy.get("k") == b"one"
+
+
+################################################################################
+# Reading
+################################################################################
+
+_objects = st.lists(
+    st.binary(max_size=3 * FRAME) | st.text(max_size=3 * FRAME).map(str.encode),
+    min_size=1,
+    max_size=5,
+)
+
+
+@given(
+    objects=_objects,
+    compress=st.booleans(),
+    start=st.integers(0, 4 * FRAME),
+    size=st.integers(0, 4 * FRAME),
+)
+def test_every_read_method_returns_the_content(
+    objects: list[bytes], compress: bool, start: int, size: int
+):
+    with tempfile.TemporaryDirectory() as tmp:
+        store = blobhoard.create(Path(tmp, "s"))
+        with store.writer(compress=compress, frame_size=FRAME, seed=0) as w:
+            for i, data in enumerate(objects):
+                w.put(data, key=f"k{i}")
+        store.refresh()
+        for i, data in enumerate(objects):
+            key = f"k{i}"
+            assert store.get(key) == data
+            assert store.get(Digest.of(data)) == data
+            assert store.read(key, start, size) == data[start : start + size]
+            buf = bytearray(size)
+            n = store.readinto(key, buf, offset=start)
+            assert bytes(buf[:n]) == data[start : start + size]
+            with store.open(key) as f:
+                f.seek(start)
+                assert f.read(size) == data[start : start + size]
+                f.seek(0)
+                assert f.read() == data
+            out = io.BytesIO()
+            assert store.copy_to(key, out) == len(data)
+            assert out.getvalue() == data
+        store.close()
+
+
+def test_stat_describes_the_object_and_record(store: Store):
+    with store.writer(frame_size=FRAME) as w:
+        w.put(TEXT, key="t", meta={"label": 7}, compress=True)
+    store.refresh()
+    info = store.stat("t")
+    assert info.digest == Digest.of(TEXT)
+    assert info.size == len(TEXT)
+    assert info.compressed
+    assert info.stored_size < len(TEXT)
+    assert info.key == "t"
+    assert info.meta == {"label": 7, "source": None}
+    by_digest = store.stat(Digest.of(TEXT))
+    assert by_digest.key is None
+    assert by_digest.meta is None
+
+
+def test_missing_refs_raise_key_error(store: Store):
+    with pytest.raises(KeyError):
+        store.get("nope")
+    with pytest.raises(KeyError):
+        store.get(Digest.of(b"nope"))
+    with pytest.raises(KeyError):
+        store.meta("nope")
+    with pytest.raises(TypeError, match="ref is a key"):
+        store.get(b"bytes are not a ref")  # ty: ignore[invalid-argument-type] - wrong on purpose
+
+
+def test_view_is_zero_copy_and_page_aligned(store: Store):
+    data = np.arange(10_000, dtype=np.float64).tobytes()
+    with store.writer() as w:
+        w.put(data, key="arr")
+    store.refresh()
+    view = store.view("arr")
+    assert view.readonly
+    assert bytes(view) == data
+    array = np.frombuffer(view, dtype=np.float64)
+    assert array[-1] == 9999.0
+    assert array.ctypes.data % 4096 == 0
+
+
+def test_view_of_a_compressed_object_is_refused(store: Store):
+    with store.writer(compress=True) as w:
+        w.put(TEXT, key="t")
+    store.refresh()
+    with pytest.raises(ValueError, match="compressed"):
+        store.view("t")
+
+
+def test_copy_to_a_path(store: Store, tmp_path: Path):
+    with store.writer(compress=True, frame_size=FRAME) as w:
+        w.put(TEXT, key="t")
+    store.refresh()
+    assert store.copy_to("t", tmp_path / "out.bin") == len(TEXT)
+    assert (tmp_path / "out.bin").read_bytes() == TEXT
+
+
+def test_put_accepts_paths_and_file_objects(store: Store, tmp_path: Path):
+    (tmp_path / "f.bin").write_bytes(TEXT)
+    with store.writer() as w:
+        w.put(tmp_path / "f.bin", key="path")
+        w.put(io.BytesIO(TEXT[:100]), key="file")
+        with pytest.raises(TypeError, match=r"pathlib\.Path"):
+            w.put(str(tmp_path / "f.bin"), key="str")  # ty: ignore[invalid-argument-type] - wrong on purpose
+    store.refresh()
+    assert store.get("path") == TEXT
+    assert store.get("file") == TEXT[:100]
+
+
+def test_verify_reads_detects_corruption(store: Store):
+    with store.writer() as w:
+        w.put(TEXT, key="t")
+    (shard,) = _files(store, "shards")
+    raw = bytearray(shard.read_bytes())
+    at = raw.index(TEXT[:64])
+    raw[at] ^= 1
+    shard.write_bytes(raw)
+    trusting = blobhoard.open(store.path)
+    assert trusting.get("t") != TEXT
+    checking = blobhoard.open(store.path, verify_reads=True)
+    with pytest.raises(IntegrityError):
+        checking.get("t")
+    with pytest.raises(IntegrityError):
+        checking.copy_to("t", io.BytesIO())
+
+
+def test_shards_are_ordinary_zip_files(store: Store):
+    with store.writer(expected_bytes=1) as w:
+        w.put(TEXT, key="a")
+        w.put(b"small", key="b")
+    (shard,) = _files(store, "shards")
+    with zipfile.ZipFile(shard) as z:
+        assert sorted(z.namelist()) == sorted(Digest.of(d).hex() for d in (TEXT, b"small"))
+        assert z.read(Digest.of(TEXT).hex()) == TEXT
+
+
+################################################################################
+# Snapshots
+################################################################################
+
+
+def test_readers_keep_their_snapshot_until_refresh(store: Store):
+    with store.writer() as w:
+        w.put(b"one", key="k")
+    reader = blobhoard.open(store.path)
+    with store.writer(on_conflict="replace") as w:
+        w.put(b"two", key="k")
+    assert reader.get("k") == b"one"
+    assert reader.refresh()
+    assert reader.get("k") == b"two"
+    assert not reader.refresh()
+
+
+def test_snapshots_record_their_history(store: Store):
+    with store.writer(message="first") as w:
+        w.put(b"a", key="a")
+        w.put(b"b", key="b")
+    with store.writer() as w:
+        w.delete("a")
+        w.commit("second")
+    infos = store.snapshots()
+    assert [(i.number, i.parent, i.message) for i in infos] == [
+        (1, None, "create"),
+        (2, 1, "first"),
+        (3, 2, "second"),
+    ]
+    assert [(i.objects, i.records, i.stored_bytes) for i in infos] == [
+        (0, 0, 0),
+        (2, 2, 2),
+        (1, 1, 1),
+    ]
+
+
+def test_commit_without_changes_publishes_nothing(store: Store):
+    with store.writer() as w:
+        assert w.commit() == 1
+    assert [i.number for i in store.snapshots()] == [1]
+
+
+def test_commit_every_publishes_intermediate_snapshots(store: Store):
+    with store.writer(commit_every=2 * len(TEXT)) as w:
+        for i in range(5):
+            w.put(TEXT + bytes([i]), key=str(i))
+    store.refresh()
+    assert store.snapshot == 4  # after objects 2 and 4, then the rest on exit
+    assert len(store) == 5
+
+
+def test_expired_snapshot_is_reported(store: Store):
+    with store.writer() as w:
+        w.put(TEXT, key="t")
+    reader = blobhoard.open(store.path)
+    for path in [*_files(store, "shards"), Path(store.path, "snapshots", "0000000002.json")]:
+        path.unlink()
+    with pytest.raises(SnapshotExpiredError):
+        reader.get("t")
+
+
+################################################################################
+# Writing: keys, conflicts, metadata
+################################################################################
+
+
+def test_key_defaults_to_the_hex_digest(store: Store):
+    with store.writer() as w:
+        digest = w.put(b"anonymous")
+    store.refresh()
+    assert store.get(digest.hex()) == b"anonymous"
+    assert store.keys(digest) == [digest.hex()]
+
+
+def test_conflicting_put_raises_by_default_and_writes_nothing(store: Store):
+    with store.writer() as w:
+        w.put(b"one", key="k")
+    with store.writer(expected_bytes=1) as w:
+        with pytest.raises(ValueError, match="different content"):
+            w.put(TEXT, key="k")
+        w.put(b"other", key="o")
+    store.refresh()
+    assert store.get("k") == b"one"
+    assert Digest.of(TEXT) not in store
+    names = set()
+    for shard in _files(store, "shards"):
+        with zipfile.ZipFile(shard) as z:
+            names.update(z.namelist())
+    assert names == {Digest.of(b"one").hex(), Digest.of(b"other").hex()}
+
+
+def test_replace_and_skip_resolve_conflicts(store: Store):
+    with store.writer() as w:
+        w.put(b"one", key="r")
+        w.put(b"one", key="s")
+    with store.writer(on_conflict="replace") as w:
+        w.put(b"two", key="r")
+    with store.writer(on_conflict="skip") as w:
+        assert w.put(b"two", key="s") == Digest.of(b"one")
+    store.refresh()
+    assert store.get("r") == b"two"
+    assert store.get("s") == b"one"
+
+
+def test_same_content_updates_only_the_given_metadata(store: Store):
+    with store.writer() as w:
+        w.put(b"x", key="k", meta={"label": 1, "source": "a"})
+    with store.writer() as w:
+        w.put(b"x", key="k", meta={"label": 2})
+    store.refresh()
+    assert store.meta("k") == {"label": 2, "source": "a"}
+
+
+def test_update_meta_and_add_column(store: Store):
+    with store.writer() as w:
+        w.put(b"x", key="k", meta={"label": 1})
+    with store.writer() as w:
+        w.add_column("score", float, indexed=True)
+        w.update_meta("k", {"score": 0.5})
+        w.put(b"y", key="m", meta={"score": 2})
+        with pytest.raises(KeyError):
+            w.update_meta("missing", {"label": 1})
+        with pytest.raises(ValueError, match="already exists"):
+            w.add_column("label", int)
+    store.refresh()
+    assert store.schema["score"] is float
+    assert store.meta("k") == {"label": 1, "source": None, "score": 0.5}
+    assert store.meta("m") == {"label": None, "source": None, "score": 2.0}
+
+
+def test_add_column_alone_publishes_a_snapshot(store: Store):
+    with store.writer() as w:
+        w.add_column("extra", bytes)
+    store.refresh()
+    assert store.snapshot == 2
+    assert "extra" in store.schema
+
+
+def test_invalid_metadata_is_refused_before_writing(store: Store):
+    with store.writer() as w:
+        with pytest.raises(ValueError, match="Unknown metadata column"):
+            w.put(TEXT, key="k", meta={"nope": 1})
+        with pytest.raises(TypeError, match="has type INTEGER"):
+            w.put(TEXT, key="k", meta={"label": "one"})
+    store.refresh()
+    assert store.snapshot == 1
+    assert _files(store, "shards") == []
+
+
+def test_put_many_skips_existing_keys_without_reading_them(store: Store):
+    with store.writer() as w:
+        w.put(b"a", key="a")
+
+    class Unreadable(io.RawIOBase):
+        @override
+        def readable(self) -> bool:
+            return True
+
+        @override
+        def readinto(self, buffer: Buffer, /) -> int:
+            raise AssertionError("an existing key's source was read")
+
+    with store.writer() as w:
+        items: list[tuple[str | None, blobhoard.Source, dict[str, blobhoard.MetaValue] | None]]
+        items = [("a", io.BufferedReader(Unreadable()), None), ("b", b"b", {"label": 3})]
+        assert w.put_many(items, skip_existing_keys=True) == 1
+    store.refresh()
+    assert store.meta("b")["label"] == 3
+
+
+################################################################################
+# Deduplication and deletion
+################################################################################
+
+
+def test_duplicate_content_is_stored_once(store: Store):
+    with store.writer(expected_bytes=1) as w:
+        w.put(TEXT, key="a")
+        w.put(TEXT, key="b")
+    with store.writer(expected_bytes=1) as w:
+        w.put(TEXT, key="c")
+    store.refresh()
+    assert store.keys(Digest.of(TEXT)) == ["a", "b", "c"]
+    (shard,) = _files(store, "shards")  # the second commit wrote no shard
+    with zipfile.ZipFile(shard) as z:
+        assert len(z.namelist()) == 1
+    assert store.snapshots()[-1].objects == 1
+
+
+def test_duplicates_across_open_shards_are_rolled_back(store: Store):
+    with store.writer(seed=3) as w:  # 16 open shards
+        for i in range(40):
+            w.put(TEXT, key=str(i))
+    store.refresh()
+    total = 0
+    for shard in _files(store, "shards"):
+        with zipfile.ZipFile(shard) as z:
+            total += len(z.namelist())
+    assert total == 1
+
+
+def test_content_goes_when_its_last_key_is_deleted(store: Store):
+    with store.writer() as w:
+        w.put(TEXT, key="a")
+        w.put(TEXT, key="b")
+    with store.writer() as w:
+        w.delete("a")
+    store.refresh()
+    assert Digest.of(TEXT) in store
+    with store.writer() as w:
+        w.delete("b")
+    store.refresh()
+    assert Digest.of(TEXT) not in store
+    assert len(store) == 0
+    assert store.snapshots()[-1].objects == 0
+    with pytest.raises(KeyError):
+        store.get(Digest.of(TEXT))
+
+
+def test_deleted_content_put_again_is_revived_without_rewriting(store: Store):
+    with store.writer() as w:
+        w.put(TEXT, key="a")
+    with store.writer() as w:
+        w.delete("a")
+    with store.writer() as w:
+        w.put(TEXT, key="again")
+    store.refresh()
+    assert store.get("again") == TEXT
+    assert len(_files(store, "shards")) == 1
+    manifest = Path(store.path, "snapshots", f"{store.snapshot:010d}.json").read_text()
+    assert '"deleted": null' in manifest
+
+
+def test_put_then_delete_in_one_commit_leaves_no_object(store: Store):
+    with store.writer() as w:
+        w.put(TEXT, key="a")
+        w.delete("a")
+        w.put(b"keep", key="b")
+    store.refresh()
+    assert Digest.of(TEXT) not in store
+    assert len(store) == 1
+    assert store.snapshots()[-1].objects == 1
+
+
+def _recount(store: Store) -> tuple[int, int, int]:
+    """
+    (objects, records, stored bytes) of the open snapshot, counted from its files.
+    """
+    view = store._view
+    deleted = {bytes(d) for d in view.deleted.tolist()}
+    objects = stored = 0
+    for index in view.indexes:
+        for digest, size in zip(
+            index.locations["digest"].tolist(), index.locations["stored_size"].tolist(), strict=True
+        ):
+            if bytes(digest) not in deleted:
+                objects += 1
+                stored += int(size)
+    return objects, len(view.catalogs), stored
+
+
+_store_ops = st.lists(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["put", "delete", "anonymous"]),
+            st.sampled_from("abcd"),
+            st.integers(0, 4),
+        ),
+        max_size=8,
+    ),
+    min_size=1,
+    max_size=4,
+)
+
+
+@given(commits=_store_ops)
+def test_manifest_counts_stay_exact(commits: list[list[tuple[str, str, int]]]):
+    with tempfile.TemporaryDirectory() as tmp:
+        store = blobhoard.create(Path(tmp, "s"))
+        for ops in commits:
+            with store.writer(on_conflict="replace", expected_bytes=1) as w:
+                for op, key, value in ops:
+                    content = b"content %d" % value * (value + 1)
+                    if op == "put":
+                        w.put(content, key=key)
+                    elif op == "anonymous":
+                        w.put(content)
+                    elif w._current(key) is not None:
+                        w.delete(key)
+            store.refresh()
+            stats = store.snapshots()[-1]
+            assert (stats.objects, stats.records, stats.stored_bytes) == _recount(store)
+            assert len(store) == stats.records
+        store.close()
+
+
+def test_delete_of_a_missing_key_raises(store: Store):
+    with store.writer() as w, pytest.raises(KeyError):
+        w.delete("nope")
+
+
+################################################################################
+# Placement
+################################################################################
+
+
+def _placement(root: Path, seed: int) -> list[list[str]]:
+    store = blobhoard.create(root)
+    with store.writer(seed=seed, expected_bytes=4 << 30, shard_size=1 << 30) as w:
+        for i in range(32):
+            w.put(b"object %d" % i, key=str(i))
+    layout = []
+    for shard in _files(store, "shards"):
+        with zipfile.ZipFile(shard) as z:
+            layout.append(z.namelist())
+    return layout
+
+
+def test_placement_is_random_and_reproducible(tmp_path: Path):
+    first = _placement(tmp_path / "a", seed=5)
+    assert len(first) == 4  # ceil(4 GiB / 1 GiB) open shards
+    assert first == _placement(tmp_path / "b", seed=5)
+    assert first != _placement(tmp_path / "c", seed=6)
+
+
+def test_full_shards_are_closed_and_a_new_one_started(store: Store):
+    with store.writer(expected_bytes=1, shard_size=len(TEXT)) as w:
+        for i in range(3):
+            w.put(TEXT + bytes([i]), key=str(i))
+    store.refresh()
+    assert len(_files(store, "shards")) == 3
+    for i in range(3):
+        assert store.get(str(i)) == TEXT + bytes([i])
+
+
+################################################################################
+# Lock, abort and concurrency
+################################################################################
+
+
+def test_second_writer_is_locked_out(store: Store):
+    with store.writer(), pytest.raises(LockedError):
+        store.writer()
+    with store.writer():  # released
+        pass
+
+
+def test_exception_discards_changes_and_releases_the_lock(store: Store):
+    def fail_while_writing() -> None:
+        with store.writer() as w:
+            w.put(TEXT, key="a")
+            raise RuntimeError("source failed")
+
+    with pytest.raises(RuntimeError, match="source failed"):
+        fail_while_writing()
+    store.refresh()
+    assert store.snapshot == 1
+    assert not Path(store.path, "LOCK").exists()
+    assert _files(store, "shards") == []
+    assert _files(store, "tmp") == []
+
+
+def test_abort_discards_uncommitted_changes_only(store: Store):
+    with store.writer() as w:
+        w.put(b"kept", key="kept")
+        w.commit()
+        w.put(b"dropped", key="dropped")
+        w.abort()
+        w.put(b"later", key="later")
+    store.refresh()
+    assert "kept" in store
+    assert "dropped" not in store
+    assert "later" in store
+
+
+def test_writer_is_based_on_the_newest_snapshot(store: Store):
+    stale = blobhoard.open(store.path)
+    with store.writer() as w:
+        w.put(b"a", key="a")
+    with stale.writer() as w:
+        w.put(b"b", key="b")
+    stale.refresh()
+    assert "a" in stale
+    assert "b" in stale
+
+
+def test_broken_lock_lets_exactly_one_writer_commit(store: Store):
+    first = store.writer()
+    Path(store.path, "LOCK").unlink()  # someone removed the lock by hand
+    second = store.writer()
+    first.put(b"one", key="k")
+    second.put(b"two", key="k")
+    assert second.commit() == 2
+    with pytest.raises(ConcurrentCommitError):
+        first.commit()
+    second.close()
+    first.close()
+    store.refresh()
+    assert store.get("k") == b"two"
+
+
+################################################################################
+# Fork, memory
+################################################################################
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_store_opened_before_fork_works_in_the_child(store: Store):
+    with store.writer() as w:
+        w.put(TEXT, key="t", meta={"label": 4})
+    store.refresh()
+    assert store.get("t") == TEXT  # the parent opens the shard and catalog first
+    read_end, write_end = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # child
+        ok = store.get("t") == TEXT and store.meta("t")["label"] == 4
+        os.write(write_end, b"1" if ok else b"0")
+        os._exit(0)
+    os.close(write_end)
+    assert os.read(read_end, 1) == b"1"
+    os.waitpid(pid, 0)
+    assert store.meta("t")["label"] == 4
+
+
+def _peak(fn: Callable[[], object]) -> int:
+    tracemalloc.start()
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+class _SyntheticFile(io.RawIOBase):
+    """
+    A synthetic object as a readable file, generated on demand.
+    """
+
+    def __init__(self, obj: SyntheticObject) -> None:
+        self.obj = obj
+        self.pos = 0
+
+    @override
+    def readable(self) -> bool:
+        return True
+
+    @override
+    def readinto(self, buffer: Buffer, /) -> int:
+        out = memoryview(buffer).cast("B")
+        data = self.obj.read(self.pos, min(len(out), 1 * MiB))
+        out[: len(data)] = data
+        self.pos += len(data)
+        return len(data)
+
+
+def _store_peaks(root: Path, size: int, compress: bool) -> list[int]:
+    """
+    Peak traced memory of putting a synthetic object, copying it out and reading it through a
+    file object.
+    """
+    obj = SyntheticObject(index=0, size=size, kind="mixed", content_seed=1)
+    store = blobhoard.create(root)
+
+    def put() -> None:
+        with store.writer(compress=compress, expected_bytes=1) as w:
+            w.put(io.BufferedReader(_SyntheticFile(obj)), key="big")
+
+    peaks = [_peak(put)]
+    store.refresh()
+    sha = hashlib.sha256()
+
+    class Sink(io.RawIOBase):
+        @override
+        def writable(self) -> bool:
+            return True
+
+        @override
+        def write(self, b: Buffer, /) -> int:
+            view = memoryview(b)
+            sha.update(view)
+            return len(view)
+
+    peaks.append(_peak(lambda: store.copy_to("big", io.BufferedWriter(Sink()))))
+    assert sha.hexdigest() == obj.sha256()
+
+    def read() -> None:
+        with store.open("big") as f:
+            while f.read(1 * MiB):
+                pass
+
+    peaks.append(_peak(read))
+    store.close()
+    return peaks
+
+
+@pytest.mark.parametrize("compress", [True, False])
+def test_memory_does_not_grow_with_object_size(tmp_path: Path, compress: bool):
+    # Multiples of the 8 MiB read block, so both sizes hold the same pieces at their peaks.
+    small = _store_peaks(tmp_path / "small", 16 * MiB, compress)
+    large = _store_peaks(tmp_path / "large", 48 * MiB, compress)
+    for small_peak, large_peak in zip(small, large, strict=True):
+        # 2 MiB slack: the small object's compressed bytes fill less than one 8 MiB read block.
+        assert large_peak < small_peak + 2 * MiB
+        assert large_peak < 24 * MiB  # read blocks and a few frames, far below 48 MiB
+
+
+################################################################################
+# Crash safety
+################################################################################
+
+_CRASH_SCRIPT = textwrap.dedent(
+    """
+    import os, sys
+    from pathlib import Path
+    import blobhoard
+    from blobhoard import _snapshot
+
+    root, step, occurrence = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    seen = 0
+
+    def hook(name):
+        global seen
+        if name == step:
+            seen += 1
+            if seen == occurrence:
+                os._exit(17)
+
+    store = blobhoard.open(root)
+    _snapshot.fault_hook = hook
+    with store.writer(on_conflict="replace", expected_bytes=1 << 20, shard_size=1 << 20) as w:
+        for i in range(6):
+            w.put(bytes([i]) * (300_000 + i), key=f"new{i}", meta={"label": i})
+        w.put(b"base-0-changed", key="base0")
+        w.delete("base1")
+    os._exit(0)
+    """
+)
+
+_CRASH_POINTS = [
+    ("object-written", 1),
+    ("object-written", 4),
+    ("commit-start", 1),
+    ("shards-written", 1),
+    ("index-written", 1),
+    ("deletions-written", 1),
+    ("catalog-written", 1),
+    ("manifest-written", 1),
+    ("manifest-linked", 1),
+    ("committed", 1),
+]
+
+
+@pytest.mark.parametrize(("step", "occurrence"), _CRASH_POINTS)
+def test_crash_at_any_step_leaves_a_consistent_store(store: Store, step: str, occurrence: int):
+    with store.writer() as w:
+        for i in range(3):
+            w.put(b"base %d" % i, key=f"base{i}")
+    script = [sys.executable, "-c", _CRASH_SCRIPT, store.path, step, str(occurrence)]
+    result = subprocess.run(script, check=False, capture_output=True, text=True)
+    assert result.returncode == 17, result.stderr
+
+    after = blobhoard.open(store.path)
+    if after.snapshot == 2:  # the crash came before the manifest was linked
+        assert [after.get(f"base{i}") for i in range(3)] == [b"base %d" % i for i in range(3)]
+        assert "new0" not in after
+    else:
+        assert after.snapshot == 3
+        assert step in ("manifest-linked", "committed")
+        assert after.get("base0") == b"base-0-changed"
+        assert "base1" not in after
+        assert after.get("new5") == bytes([5]) * 300_005
+        assert after.meta("new5")["label"] == 5
+    # The dead writer's lock is broken and the store accepts new commits.
+    with pytest.raises(LockedError):
+        after.writer()
+    lock = Path(store.path, "LOCK")
+    lock.write_text(lock.read_text().replace('"pid": ', '"pid": 1000000000 + '))
+    with after.writer(break_stale_lock=True) as w:
+        w.put(b"after crash", key="after")
+    after.refresh()
+    assert after.get("after") == b"after crash"

@@ -1,0 +1,1425 @@
+"""
+Stores: opening, reading and writing snapshots.
+
+A `Store` is a read-only view of one snapshot. Reading by key goes key -> catalog -> digest ->
+index -> shard, offset, size -> one `pread`. A `Writer` holds the store's lock, writes new
+shards, an index file, a catalog file and possibly a deletion list, and publishes them together
+as the next snapshot.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import math
+import os
+import random
+import secrets
+import threading
+from collections import OrderedDict
+from collections.abc import Buffer
+from collections.abc import Iterable
+from collections.abc import Iterator
+from collections.abc import Mapping
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import TracebackType
+from typing import IO
+from typing import BinaryIO
+from typing import Literal
+from typing import Self
+from typing import override
+
+import numpy as np
+
+from blobhoard import _catalog
+from blobhoard import _index
+from blobhoard import _shard
+from blobhoard import _snapshot
+from blobhoard import _zip
+from blobhoard import _zstd
+from blobhoard._catalog import MetaValue
+from blobhoard._catalog import Record
+from blobhoard._errors import FormatError
+from blobhoard._errors import IntegrityError
+from blobhoard._errors import SnapshotExpiredError
+from blobhoard._snapshot import Column
+from blobhoard._snapshot import Manifest
+from blobhoard._snapshot import Stats
+
+__all__ = [
+    "ColumnType",
+    "Digest",
+    "MetaValue",
+    "ObjectInfo",
+    "ObjectReader",
+    "Ref",
+    "SnapshotInfo",
+    "Source",
+    "Store",
+    "Writer",
+    "create",
+    "open",
+]
+
+type ColumnType = type[int] | type[float] | type[str] | type[bytes]
+type Source = Buffer | BinaryIO | os.PathLike[str]
+
+_SQL_TYPES: dict[type, str] = {int: "INTEGER", float: "REAL", str: "TEXT", bytes: "BLOB"}
+_PY_TYPES: dict[str, ColumnType] = {"INTEGER": int, "REAL": float, "TEXT": str, "BLOB": bytes}
+
+# Read size when streaming sources into the store.
+SOURCE_BLOCK = 8 << 20
+SEEK_TABLE_CACHE = 1024
+DEFAULT_OPEN_SHARDS = 16
+
+# NOTE: one cache per process, shared by every Store, so that many stores (or many reopenings
+# of one) never hold more than its capacity of descriptors.
+_SHARDS = _shard.ShardFiles()
+
+
+################################################################################
+# Identity
+################################################################################
+
+
+class Digest:
+    """
+    SHA-256 digest of an object's original content: the identity of the content.
+
+    Methods that take a `Ref` interpret a `str` as a user key and a `Digest` as content
+    identity, so there is never any doubt about which one is meant.
+
+    Args:
+        raw: The 32 digest bytes.
+
+    Raises:
+        ValueError: `raw` is not 32 bytes.
+    """
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: bytes, /) -> None:
+        raw = bytes(raw)
+        if len(raw) != 32:
+            raise ValueError(f"A digest is 32 bytes, got {len(raw)}.")
+        self._raw = raw
+
+    @classmethod
+    def from_hex(cls, text: str, /) -> Self:
+        """
+        Parse the 64-character hexadecimal form.
+        """
+        if len(text) != 64:
+            raise ValueError(f"A hex digest has 64 characters, got {len(text)}.")
+        return cls(bytes.fromhex(text))
+
+    @classmethod
+    def of(cls, data: Buffer, /) -> Self:
+        """
+        The digest of in-memory data.
+        """
+        return cls(hashlib.sha256(data).digest())
+
+    def hex(self) -> str:
+        return self._raw.hex()
+
+    def __bytes__(self) -> bytes:
+        return self._raw
+
+    @override
+    def __eq__(self, other: object, /) -> bool:
+        return isinstance(other, Digest) and other._raw == self._raw
+
+    def __lt__(self, other: Digest, /) -> bool:
+        return self._raw < other._raw
+
+    @override
+    def __hash__(self) -> int:
+        return hash(self._raw)
+
+    @override
+    def __repr__(self) -> str:
+        return f"Digest.from_hex({self.hex()!r})"
+
+    @override
+    def __reduce__(self) -> tuple[type[Digest], tuple[bytes]]:
+        return (Digest, (self._raw,))
+
+
+type Ref = str | Digest
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectInfo:
+    """
+    Location and size of one stored object, plus the record when looked up by key.
+    """
+
+    digest: Digest
+    size: int
+    """Original size in bytes."""
+    stored_size: int
+    """Bytes occupied in the shard (after compression, without headers)."""
+    compressed: bool
+    key: str | None
+    """The key used for the lookup; None when looked up by digest."""
+    meta: Mapping[str, MetaValue] | None
+    """The record's metadata columns; None when looked up by digest."""
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotInfo:
+    """
+    Summary of one snapshot, from its manifest.
+    """
+
+    number: int
+    parent: int | None
+    created: str
+    objects: int
+    records: int
+    stored_bytes: int
+    message: str
+
+
+################################################################################
+# One snapshot
+################################################################################
+
+
+class _View:
+    """
+    The immutable state of one open snapshot: its manifest, index files, deletion list and
+    catalog files.
+    """
+
+    def __init__(self, root: Path, manifest: Manifest) -> None:
+        self.root = root
+        self.manifest = manifest
+        self.indexes = [_index.Index(root / p) for p in manifest.indexes]
+        self.deleted = (
+            _index.read_deletions(root / manifest.deleted)
+            if manifest.deleted is not None
+            else np.zeros(0, dtype="V32")
+        )
+        self.catalogs = _catalog.Catalogs(root, manifest.catalogs, manifest.schema)
+
+    @classmethod
+    def load(cls, root: Path, store_id: str, number: int | None) -> _View:
+        """
+        Open snapshot `number`, or the newest.
+
+        Raises:
+            FileNotFoundError: There is no snapshot `number`.
+            FormatError: A file of the snapshot is invalid.
+        """
+        if number is None:
+            numbers = _snapshot.list_snapshots(root)
+            if not numbers:
+                raise FormatError(f"{root} has no snapshots.")
+            number = numbers[-1]
+        try:
+            manifest = _snapshot.read_manifest(root, number, store_id)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"{root} has no snapshot {number}.") from None
+        return cls(root, manifest)
+
+    def find(self, digest: bytes) -> tuple[str, _shard.Location] | None:
+        """
+        The shard path (relative) and location of `digest` in any index file, deleted or not.
+        """
+        for index in self.indexes:
+            row = index.find(digest)
+            if row is not None:
+                shard, loc = index.location(row)
+                return shard.path, loc
+        return None
+
+    def is_deleted(self, digest: bytes) -> bool:
+        return _index.contains_digest(self.deleted, digest)
+
+    def locate(self, digest: bytes) -> tuple[str, _shard.Location] | None:
+        """
+        Where object `digest` of this snapshot is, or None if it is not an object.
+        """
+        found = self.find(digest)
+        if found is None or self.is_deleted(digest):
+            return None
+        return found
+
+    def objects(self) -> int:
+        return sum(len(index) for index in self.indexes) - len(self.deleted)
+
+
+################################################################################
+# Opening and creating
+################################################################################
+
+
+def create(
+    path: str | os.PathLike[str],
+    *,
+    schema: Mapping[str, ColumnType] | None = None,
+    indexed: Sequence[str] = (),
+) -> Store:
+    """
+    Create an empty store at `path` and open it.
+
+    Args:
+        path: The store directory; it must not exist (its parent must).
+        schema: Typed, nullable metadata columns, by name: int, float, str or bytes.
+        indexed: Columns that get an SQL index, which speeds up filters on them.
+
+    Returns:
+        The store, at its first (empty) snapshot.
+
+    Raises:
+        FileExistsError: `path` exists.
+        ValueError: A column name or type is invalid, or `indexed` names an unknown column.
+    """
+    schema = dict(schema or {})
+    columns = []
+    for name, type_ in schema.items():
+        _catalog.check_column_name(name)
+        if type_ not in _SQL_TYPES:
+            raise ValueError(f"Column {name!r} has type {type_!r}; use int, float, str or bytes.")
+        columns.append(Column(name, _SQL_TYPES[type_], name in indexed))
+    unknown = set(indexed) - set(schema)
+    if unknown:
+        raise ValueError(f"indexed names columns not in the schema: {sorted(unknown)}.")
+
+    root = Path(path)
+    root.mkdir()
+    for sub in ("snapshots", "shards", "index", "catalog", "tmp"):
+        (root / sub).mkdir()
+    store_id = secrets.token_hex(16)
+    manifest = Manifest(
+        store_id=store_id,
+        number=1,
+        parent=None,
+        created=_snapshot.utc_now(),
+        schema=tuple(columns),
+        message="create",
+    )
+    _snapshot.publish(root, manifest)
+    # NOTE: the descriptor comes last, so a store whose creation was interrupted is reported as
+    # "not a blobhoard store" rather than opened half-made.
+    _snapshot.write_descriptor(root, store_id)
+    _snapshot.fsync_dir(root)
+    return Store(root)
+
+
+def open(  # noqa: A001 - mirrors builtins.open on purpose, as tarfile.open and zipfile do
+    path: str | os.PathLike[str],
+    *,
+    snapshot: int | None = None,
+    verify_reads: bool = False,
+) -> Store:
+    """
+    Open a store for reading at its newest snapshot, or at `snapshot`.
+
+    Opening reads the descriptor, lists `snapshots/` once, and reads the manifest and its index
+    files, whatever the store's size. Shards and catalog files are opened on first use.
+
+    Args:
+        path: The store directory.
+        snapshot: The snapshot number to open; the newest by default.
+        verify_reads: Check the SHA-256 of every whole-object read (`get`, `copy_to`).
+
+    Raises:
+        FormatError: `path` is not a store, or uses an unsupported format version.
+        FileNotFoundError: The requested snapshot does not exist.
+    """
+    return Store(path, snapshot=snapshot, verify_reads=verify_reads)
+
+
+################################################################################
+# Store
+################################################################################
+
+
+class Store:
+    """
+    A read-only view of one snapshot of a store. Thread-safe.
+
+    Create one with `blobhoard.open` or `blobhoard.create`. A store may be created before
+    `fork`: each process reopens its own file handles on first use. It pickles by path and
+    snapshot number.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        snapshot: int | None = None,
+        verify_reads: bool = False,
+    ) -> None:
+        self._root = Path(path)
+        self._store_id = _snapshot.read_descriptor(self._root)
+        self._verify_reads = verify_reads
+        self._view = _View.load(self._root, self._store_id, snapshot)
+        self._lock = threading.Lock()
+        self._tables: OrderedDict[tuple[str, int], _zstd.SeekTable] = OrderedDict()
+
+    @override
+    def __reduce__(self) -> tuple[object, tuple[str, int, bool]]:
+        return (_reopen, (str(self._root), self.snapshot, self._verify_reads))
+
+    @property
+    def path(self) -> str:
+        return str(self._root)
+
+    @property
+    def store_id(self) -> str:
+        return self._store_id
+
+    @property
+    def snapshot(self) -> int:
+        """
+        The snapshot this view reads. It does not change until `refresh`.
+        """
+        return self._view.manifest.number
+
+    @property
+    def schema(self) -> Mapping[str, ColumnType]:
+        """
+        The user metadata columns and their types.
+        """
+        return {c.name: _PY_TYPES[c.type] for c in self._view.manifest.schema}
+
+    def refresh(self) -> bool:
+        """
+        Move to the newest snapshot.
+
+        Returns:
+            Whether the snapshot changed.
+        """
+        numbers = _snapshot.list_snapshots(self._root)
+        if numbers and numbers[-1] != self.snapshot:
+            self._view = _View.load(self._root, self._store_id, numbers[-1])
+            return True
+        return False
+
+    def snapshots(self) -> list[SnapshotInfo]:
+        """
+        All retained snapshots, oldest first.
+        """
+        infos = []
+        for number in _snapshot.list_snapshots(self._root):
+            try:
+                m = _snapshot.read_manifest(self._root, number, self._store_id)
+            except FileNotFoundError:
+                continue  # removed meanwhile
+            infos.append(
+                SnapshotInfo(
+                    number=m.number,
+                    parent=m.parent,
+                    created=m.created,
+                    objects=m.stats.objects,
+                    records=m.stats.records,
+                    stored_bytes=m.stats.stored_bytes,
+                    message=m.message,
+                )
+            )
+        return infos
+
+    def writer(
+        self,
+        *,
+        on_conflict: Literal["error", "replace", "skip"] = "error",
+        compress: bool = False,
+        compression_level: int = _zstd.DEFAULT_LEVEL,
+        frame_size: int = _zstd.DEFAULT_FRAME_SIZE,
+        shard_size: int = 2 << 30,
+        chunk_size: int = _index.DEFAULT_CHUNK_SIZE,
+        alignment: int = _zip.DEFAULT_ALIGNMENT,
+        expected_bytes: int | None = None,
+        max_open_shards: int = 256,
+        seed: int | None = None,
+        commit_every: int | None = None,
+        break_stale_lock: bool = False,
+        message: str = "",
+    ) -> Writer:
+        """
+        Start writing a new snapshot based on the newest one (take the writer lock).
+
+        Args:
+            on_conflict: What `put` does when a key exists with *different* content: raise
+                ValueError, replace the record, or keep the existing record. Same content is
+                never written twice.
+            compress: Default for `put`: compress objects with zstd (True) or store them raw
+                (False, needs no zstd support). Raw objects allow zero-copy `view` and are
+                extracted by every ZIP tool.
+            compression_level: zstd level.
+            frame_size: Original bytes per zstd frame; a byte range of a compressed object
+                costs only the frames that overlap it. Larger frames compress slightly better.
+            shard_size: A shard is closed once it holds at least this many bytes.
+            chunk_size: The streaming read unit recorded in the index.
+            alignment: Alignment of object data in shards, a power of two up to 32 KiB.
+            expected_bytes: Expected size of the batch. Objects are spread at random over
+                ceil(expected_bytes / shard_size) open shards (16 if not given, at most
+                `max_open_shards`), so every shard is a random sample of the batch.
+            max_open_shards: Cap on the shards open at once.
+            seed: Makes placement reproducible.
+            commit_every: Publish an intermediate snapshot after this many bytes of new
+                objects, so an interrupted ingest loses at most that much work.
+            break_stale_lock: Take over the lock of a writer that is no longer running.
+            message: Recorded in the snapshots this writer publishes.
+
+        Raises:
+            LockedError: Another writer holds the lock.
+            ValueError: An option is out of range.
+        """
+        return Writer(
+            self,
+            on_conflict=on_conflict,
+            compress=compress,
+            compression_level=compression_level,
+            frame_size=frame_size,
+            shard_size=shard_size,
+            chunk_size=chunk_size,
+            alignment=alignment,
+            expected_bytes=expected_bytes,
+            max_open_shards=max_open_shards,
+            seed=seed,
+            commit_every=commit_every,
+            break_stale_lock=break_stale_lock,
+            message=message,
+        )
+
+    def close(self) -> None:
+        """
+        Close the catalog files. Shards stay in the per-process cache.
+        """
+        self._view.catalogs.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        self.close()
+
+    ############################################################################
+    # Lookup
+    ############################################################################
+
+    def _resolve(self, view: _View, ref: Ref) -> tuple[bytes, Record | None]:
+        """
+        The digest of `ref`, and its record if `ref` is a key.
+
+        Raises:
+            KeyError: The snapshot has no such key or object.
+            TypeError: `ref` is neither a str nor a Digest.
+        """
+        if isinstance(ref, str):
+            record = view.catalogs.lookup(ref)
+            if record is None:
+                raise KeyError(ref)
+            return record.digest, record
+        if isinstance(ref, Digest):
+            return bytes(ref), None
+        raise TypeError(f"A ref is a key (str) or a Digest, got {type(ref).__name__}.")
+
+    def _locate(self, ref: Ref) -> tuple[_View, bytes, Record | None, str, _shard.Location]:
+        view = self._view
+        digest, record = self._resolve(view, ref)
+        found = view.locate(digest)
+        if found is None:
+            if record is not None:
+                raise FormatError(
+                    f"Key {ref!r} names object {digest.hex()}, which the snapshot does not "
+                    f"locate; the store is inconsistent (run verify)."
+                )
+            raise KeyError(ref)
+        return view, digest, record, *found
+
+    def _open_shard(self, view: _View, path: str) -> _shard.OpenShard:
+        try:
+            return _SHARDS.open(str(view.root / path))
+        except FileNotFoundError:
+            self._check_expired(view)
+            raise FormatError(
+                f"Shard {path} of snapshot {view.manifest.number} is missing."
+            ) from None
+
+    def _check_expired(self, view: _View) -> None:
+        if not _snapshot.snapshot_path(view.root, view.manifest.number).exists():
+            raise SnapshotExpiredError(
+                f"Snapshot {view.manifest.number} of {view.root} was garbage-collected; reopen "
+                f"the store or call refresh()."
+            )
+
+    def _seek_table(self, fd: int, path: str, loc: _shard.Location) -> _zstd.SeekTable:
+        cache_key = (path, loc.data_offset)
+        with self._lock:
+            table = self._tables.get(cache_key)
+            if table is not None:
+                self._tables.move_to_end(cache_key)
+                return table
+        table = _shard.seek_table(fd, loc)
+        with self._lock:
+            self._tables[cache_key] = table
+            while len(self._tables) > SEEK_TABLE_CACHE:
+                self._tables.popitem(last=False)
+        return table
+
+    def __len__(self) -> int:
+        """
+        The number of records (keys), from the manifest: no catalog is read.
+        """
+        return self._view.manifest.stats.records
+
+    def __contains__(self, ref: object, /) -> bool:
+        view = self._view
+        if isinstance(ref, str):
+            return view.catalogs.lookup(ref) is not None
+        if isinstance(ref, Digest):
+            return view.locate(bytes(ref)) is not None
+        return False
+
+    def stat(self, ref: Ref, /) -> ObjectInfo:
+        """
+        Size, location and metadata of an object.
+
+        Raises:
+            KeyError: The snapshot has no such key or object.
+        """
+        _, digest, record, _, loc = self._locate(ref)
+        return ObjectInfo(
+            digest=Digest(digest),
+            size=loc.size,
+            stored_size=loc.stored_size,
+            compressed=loc.method == _zip.METHOD_ZSTD,
+            key=record.key if record else None,
+            meta=dict(record.meta) if record else None,
+        )
+
+    def meta(self, key: str, /) -> Mapping[str, MetaValue]:
+        """
+        The metadata columns of a key's record.
+
+        Raises:
+            KeyError: The snapshot has no such key.
+        """
+        record = self._view.catalogs.lookup(key)
+        if record is None:
+            raise KeyError(key)
+        return dict(record.meta)
+
+    def keys(self, digest: Digest, /) -> list[str]:
+        """
+        All keys whose content is `digest` (more than one after deduplication), sorted.
+        """
+        return self._view.catalogs.keys_for(bytes(digest))
+
+    ############################################################################
+    # Reading
+    ############################################################################
+
+    def get(self, ref: Ref, /) -> bytes:
+        """
+        The whole object: one read, plus decompression for compressed objects.
+
+        Holds the object in memory: for objects that may not fit, use `open` or `copy_to`.
+
+        Raises:
+            KeyError: The snapshot has no such key or object.
+            IntegrityError: With verify_reads, the content does not match its digest.
+        """
+        view, digest, _, path, loc = self._locate(ref)
+        data = _shard.read_object(self._open_shard(view, path).fd, loc)
+        if self._verify_reads and hashlib.sha256(data).digest() != digest:
+            raise IntegrityError(f"Object {digest.hex()} in {path} does not match its digest.")
+        return data
+
+    def read(self, ref: Ref, offset: int, size: int, /) -> bytes:
+        """
+        Bytes [offset, offset + size) of the object, clipped to its end.
+
+        For compressed objects only the zstd frames that overlap the range are read and
+        decompressed.
+        """
+        if offset < 0 or size < 0:
+            raise ValueError(f"offset and size must be non-negative, got {offset} and {size}.")
+        view, _, _, path, loc = self._locate(ref)
+        fd = self._open_shard(view, path).fd
+        table = None
+        if loc.method == _zip.METHOD_ZSTD and offset < loc.size and size:
+            table = self._seek_table(fd, path, loc)
+        return _shard.read_range(fd, loc, offset, offset + size, table=table)
+
+    def readinto(self, ref: Ref, buffer: Buffer, /, offset: int = 0) -> int:
+        """
+        Read object bytes from `offset` into a caller-provided writable buffer (for example a
+        pinned tensor), as many as fit or remain.
+
+        Returns:
+            The number of bytes read.
+        """
+        if offset < 0:
+            raise ValueError(f"offset must be non-negative, got {offset}.")
+        view, _, _, path, loc = self._locate(ref)
+        fd = self._open_shard(view, path).fd
+        with memoryview(buffer) as mv, mv.cast("B") as out:
+            n = max(0, min(len(out), loc.size - offset))
+            if loc.method == _zip.METHOD_STORED:
+                _preadinto(fd, out[:n], loc.data_offset + offset)
+            elif n:
+                table = self._seek_table(fd, path, loc)
+                out[:n] = _shard.read_range(fd, loc, offset, offset + n, table=table)
+        return n
+
+    def view(self, ref: Ref, /) -> memoryview:
+        """
+        Zero-copy read-only view of an uncompressed object, backed by `mmap`.
+
+        With the default 4 KiB alignment the view starts on a page boundary, so
+        `numpy.frombuffer` works with any dtype. The shard stays mapped while the view exists.
+
+        Raises:
+            ValueError: The object is compressed.
+        """
+        view, digest, _, path, loc = self._locate(ref)
+        if loc.method != _zip.METHOD_STORED:
+            raise ValueError(
+                f"Object {digest.hex()} is compressed, so it cannot be viewed without copying; "
+                f"use get, read or open."
+            )
+        self._open_shard(view, path)  # reports a missing shard clearly
+        mapped = _SHARDS.map(str(view.root / path))
+        return memoryview(mapped)[loc.data_offset : loc.data_offset + loc.size]
+
+    def open(self, ref: Ref, /) -> ObjectReader:
+        """
+        A seekable, read-only binary file object for the object. Memory use is bounded by one
+        zstd frame whatever the object's size.
+        """
+        view, digest, _, path, loc = self._locate(ref)
+        shard = self._open_shard(view, path)
+        table = self._seek_table(shard.fd, path, loc) if loc.method == _zip.METHOD_ZSTD else None
+        return ObjectReader(shard, loc, Digest(digest), table)
+
+    def copy_to(self, ref: Ref, dest: str | os.PathLike[str] | IO[bytes], /) -> int:
+        """
+        Stream the object to a path (created or truncated) or a writable binary file, in
+        pieces of at most 8 MiB.
+
+        Returns:
+            The number of bytes written.
+
+        Raises:
+            IntegrityError: With verify_reads, the content does not match its digest (the
+                destination then holds the bad content).
+        """
+        view, digest, _, path, loc = self._locate(ref)
+        fd = self._open_shard(view, path).fd
+        sha = hashlib.sha256() if self._verify_reads else None
+        written = 0
+        with (
+            Path(dest).open("wb")
+            if isinstance(dest, (str, os.PathLike))
+            else contextlib.nullcontext(dest) as out
+        ):
+            for piece in _shard.iter_object(fd, loc):
+                out.write(piece)
+                if sha is not None:
+                    sha.update(piece)
+                written += len(piece)
+        if sha is not None and sha.digest() != digest:
+            raise IntegrityError(f"Object {digest.hex()} in {path} does not match its digest.")
+        return written
+
+
+def _preadinto(fd: int, out: memoryview, offset: int) -> None:
+    """
+    Fill `out` from `fd` at `offset`.
+
+    Raises:
+        FormatError: The file ends first.
+    """
+    got = 0
+    while got < len(out):
+        n = os.preadv(fd, [out[got:]], offset + got)
+        if not n:
+            raise FormatError(f"Unexpected end of shard reading at offset {offset + got}.")
+        got += n
+
+
+def _reopen(path: str, snapshot: int, verify_reads: bool) -> Store:
+    return Store(path, snapshot=snapshot, verify_reads=verify_reads)
+
+
+################################################################################
+# Object reader
+################################################################################
+
+
+class ObjectReader(io.RawIOBase):
+    """
+    Seekable read-only file object over one stored object (see `Store.open`).
+
+    Raw objects are read with `pread` at the requested position; compressed objects decode one
+    frame at a time and keep only the current frame.
+    """
+
+    def __init__(
+        self,
+        shard: _shard.OpenShard,
+        loc: _shard.Location,
+        digest: Digest,
+        table: _zstd.SeekTable | None,
+    ) -> None:
+        super().__init__()
+        self._shard = shard  # keeps the descriptor open
+        self._loc = loc
+        self._digest = digest
+        self._table = table
+        self._pos = 0
+        self._frame = -1
+        self._frame_data = b""
+
+    @property
+    def digest(self) -> Digest:
+        return self._digest
+
+    @property
+    def size(self) -> int:
+        return self._loc.size
+
+    @override
+    def readable(self) -> bool:
+        return True
+
+    @override
+    def seekable(self) -> bool:
+        return True
+
+    @override
+    def tell(self) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+        return self._pos
+
+    @override
+    def seek(self, offset: int, whence: int = os.SEEK_SET, /) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+        match whence:
+            case os.SEEK_SET:
+                pos = offset
+            case os.SEEK_CUR:
+                pos = self._pos + offset
+            case os.SEEK_END:
+                pos = self._loc.size + offset
+            case _:
+                raise ValueError(f"Invalid whence {whence}.")
+        if pos < 0:
+            raise ValueError(f"Negative seek position {pos}.")
+        self._pos = pos
+        return pos
+
+    @override
+    def readinto(self, buffer: Buffer, /) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+        loc = self._loc
+        with memoryview(buffer) as mv, mv.cast("B") as out:
+            n = max(0, min(len(out), loc.size - self._pos))
+            if loc.method == _zip.METHOD_STORED:
+                _preadinto(self._shard.fd, out[:n], loc.data_offset + self._pos)
+            else:
+                self._fill_from_frames(out[:n])
+        self._pos += n
+        return n
+
+    def _fill_from_frames(self, out: memoryview) -> None:
+        table = self._table
+        assert table is not None
+        reader = _shard.entry_reader(self._shard.fd, self._loc)
+        got = 0
+        while got < len(out):
+            pos = self._pos + got
+            frame = pos // table.frame_size
+            if frame != self._frame:
+                (self._frame_data,) = _zstd.iter_frames(reader, table, frame, frame + 1)
+                self._frame = frame
+            skip = pos - frame * table.frame_size
+            piece = memoryview(self._frame_data)[skip : skip + len(out) - got]
+            out[got : got + len(piece)] = piece
+            got += len(piece)
+
+    @override
+    def readall(self) -> bytes:
+        out = bytearray(max(0, self._loc.size - self._pos))
+        self.readinto(out)
+        return bytes(out)
+
+
+################################################################################
+# Writer
+################################################################################
+
+
+def _chunks(source: Source) -> Iterator[bytes | memoryview]:
+    """
+    The content of a source in pieces of at most SOURCE_BLOCK bytes (one piece for in-memory
+    data). A piece is valid only until the next one is requested.
+    """
+    if isinstance(source, os.PathLike):
+        with Path(source).open("rb", buffering=0) as f:
+            yield from _read_into(f)
+    elif isinstance(source, Buffer):
+        yield memoryview(source)
+    elif isinstance(source, (io.RawIOBase, io.BufferedIOBase)):
+        yield from _read_into(source)
+    elif hasattr(source, "read"):
+        while data := source.read(SOURCE_BLOCK):
+            yield data
+    else:
+        hint = " (wrap a path in pathlib.Path)" if isinstance(source, str) else ""
+        raise TypeError(
+            f"A source is bytes-like data, a binary file or a path{hint}; got "
+            f"{type(source).__name__}."
+        )
+
+
+def _read_into(f: io.RawIOBase | io.BufferedIOBase) -> Iterator[memoryview]:
+    """
+    Read a file in pieces into one reused buffer.
+    """
+    buf = bytearray(SOURCE_BLOCK)
+    with memoryview(buf) as mv:
+        while True:
+            n = f.readinto(mv)
+            if n is None:
+                raise BlockingIOError("The source is non-blocking and has no data ready.")
+            if not n:
+                return
+            yield mv[:n]
+
+
+class _Slot:
+    """
+    One open shard of the writer's batch.
+    """
+
+    def __init__(self, writer: _shard.ShardWriter, relpath: str) -> None:
+        self.writer = writer
+        self.relpath = relpath
+
+
+class Writer:
+    """
+    Adds, replaces and deletes records; publishes them as one new snapshot. Not thread-safe.
+
+    Changes are invisible to readers until `commit`. Used as a context manager, the writer
+    commits on normal exit and discards everything since the last commit on an exception;
+    either way it then releases the lock. There is at most one writer per store.
+    """
+
+    def __init__(
+        self,
+        store: Store,
+        *,
+        on_conflict: Literal["error", "replace", "skip"],
+        compress: bool,
+        compression_level: int,
+        frame_size: int,
+        shard_size: int,
+        chunk_size: int,
+        alignment: int,
+        expected_bytes: int | None,
+        max_open_shards: int,
+        seed: int | None,
+        commit_every: int | None,
+        break_stale_lock: bool,
+        message: str,
+    ) -> None:
+        if on_conflict not in ("error", "replace", "skip"):
+            raise ValueError(
+                f"on_conflict must be 'error', 'replace' or 'skip', got {on_conflict!r}."
+            )
+        _zip.check_alignment(alignment)
+        _zstd.check_frame_size(frame_size)
+        if shard_size < 1 or chunk_size < 1 or max_open_shards < 1:
+            raise ValueError("shard_size, chunk_size and max_open_shards must be positive.")
+        if commit_every is not None and commit_every < 1:
+            raise ValueError(f"commit_every must be positive, got {commit_every}.")
+        if expected_bytes is not None and expected_bytes < 0:
+            raise ValueError(f"expected_bytes must be non-negative, got {expected_bytes}.")
+        self._root = store._root
+        self._store_id = store._store_id
+        self._on_conflict = on_conflict
+        self._compress = compress
+        self._level = compression_level
+        self._frame_size = frame_size
+        self._shard_size = shard_size
+        self._chunk_size = chunk_size
+        self._alignment = alignment
+        self._commit_every = commit_every
+        self._message = message
+        shards = (
+            math.ceil(expected_bytes / shard_size)
+            if expected_bytes is not None
+            else DEFAULT_OPEN_SHARDS
+        )
+        self._open_shards = max(1, min(shards, max_open_shards))
+        # NOTE: placement needs reproducibility, not unpredictability.
+        self._rng = random.Random(seed if seed is not None else secrets.randbits(64))  # noqa: S311
+
+        self._lock = _snapshot.acquire_lock(self._root, break_stale=break_stale_lock)
+        self._closed = False
+        try:
+            self._base = _View.load(self._root, self._store_id, None)
+            self._start_batch()
+        except BaseException:
+            _snapshot.release_lock(self._root, self._lock)
+            raise
+
+    def _start_batch(self) -> None:
+        """
+        Reset the state of uncommitted changes, with a new batch id.
+        """
+        self._batch = _snapshot.new_batch_id()
+        self._schema = list(self._base.manifest.schema)
+        self._schema_changed = False
+        self._slots: list[_Slot | None] = [None] * self._open_shards
+        self._next_seq = 0
+        self._finished: list[_index.ShardRecord] = []
+        self._new: dict[bytes, tuple[int, int]] = {}  # digest -> (size, stored size)
+        self._touched: set[bytes] = set()  # digests that may have lost or regained a record
+        self._new_keys = 0
+        self._unsaved_bytes = 0
+        self._working = _catalog.WorkingCatalog(
+            self._root / _snapshot.TMP / f"{self._batch}.sqlite", self._schema
+        )
+
+    @property
+    def snapshot(self) -> int:
+        """
+        The snapshot this writer's changes are based on (the last one it committed).
+        """
+        return self._base.manifest.number
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        if self._closed:
+            return
+        try:
+            if t is None:
+                self.commit()
+        finally:
+            self.close()
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise ValueError("The writer is closed; start a new one with Store.writer().")
+
+    ############################################################################
+    # Records
+    ############################################################################
+
+    def _current(self, key: str) -> Record | None:
+        """
+        The record of `key` as it stands with the uncommitted changes.
+        """
+        pending = self._working.lookup(key)
+        if pending is None:
+            return self._base.catalogs.lookup(key)
+        return pending or None
+
+    def _meta(self, meta: Mapping[str, MetaValue] | None) -> dict[str, MetaValue]:
+        columns = {c.name: c for c in self._schema}
+        out: dict[str, MetaValue] = {}
+        for name, value in (meta or {}).items():
+            column = columns.get(name)
+            if column is None:
+                raise ValueError(
+                    f"Unknown metadata column {name!r}; the schema has "
+                    f"{sorted(columns) or 'no columns'}. Add it with add_column."
+                )
+            out[name] = _catalog.check_value(column, value)
+        return out
+
+    def _set_record(self, record: Record) -> None:
+        if (
+            self._working.lookup(record.key) is None
+            and self._base.catalogs.lookup(record.key) is None
+        ):
+            self._new_keys += 1
+        self._working.put(record)
+
+    def put(
+        self,
+        source: Source,
+        *,
+        key: str | None = None,
+        meta: Mapping[str, MetaValue] | None = None,
+        compress: bool | None = None,
+    ) -> Digest:
+        """
+        Store one object and its record.
+
+        If the key exists with the same content, only the metadata given (if any) replaces
+        the record's metadata. If it exists with different content, the writer's
+        `on_conflict` decides.
+
+        Args:
+            source: Bytes-like data, a readable binary file, or a path (`os.PathLike`). Read
+                once, in pieces, so objects larger than memory are fine.
+            key: The record's key; the hex digest by default.
+            meta: Values of schema columns; columns not given are NULL.
+            compress: Overrides the writer's `compress` for this object.
+
+        Returns:
+            The object's digest.
+
+        Raises:
+            ValueError: The key exists with different content and on_conflict is "error"; or
+                the key or metadata is invalid.
+        """
+        self._require_open()
+        existing = None
+        if key is not None:
+            _catalog.check_key(key)
+            existing = self._current(key)
+            if existing is not None and self._on_conflict == "skip":
+                return Digest(existing.digest)
+        values = self._meta(meta)
+        digest, size, slot = self._store_object(
+            source, self._compress if compress is None else compress
+        )
+        if key is None:
+            key = digest.hex()
+            existing = self._current(key)
+        if existing is not None and existing.digest == digest:
+            if meta is not None and values != {k: existing.meta[k] for k in values}:
+                self._working.put(Record(key, digest, size, {**existing.meta, **values}))
+            self._after_put(slot)
+            return Digest(digest)
+        if existing is not None:
+            if self._on_conflict == "error":
+                self._undo_store(digest, slot)
+                raise ValueError(
+                    f"Key {key!r} exists with different content. Pass on_conflict='replace' to "
+                    f"Store.writer to replace it, or delete it first."
+                )
+            self._touched.add(existing.digest)
+        self._set_record(Record(key, digest, size, values))
+        self._after_put(slot)
+        return Digest(digest)
+
+    def _store_object(self, source: Source, compress: bool) -> tuple[bytes, int, int | None]:
+        """
+        Write an object into a random open shard unless its content is already stored.
+
+        Returns:
+            The digest, the size, and the slot it was written to (None if it was a duplicate).
+        """
+        slot_number = self._rng.randrange(self._open_shards)
+        slot = self._slots[slot_number]
+        if slot is None:
+            slot = self._new_slot(slot_number)
+        try:
+            entry = slot.writer.add(_chunks(source), compress=compress)
+        except _shard.DuplicateError as e:
+            size, _ = self._new[e.digest]
+            return e.digest, size, None
+        digest = entry.digest
+        if digest in self._new:
+            slot.writer.rollback()
+            return digest, entry.size, None
+        if self._base.find(digest) is not None:
+            slot.writer.rollback()
+            self._touched.add(digest)  # possibly a deleted object, referenced again
+            return digest, entry.size, None
+        self._new[digest] = (entry.size, entry.stored_size)
+        self._unsaved_bytes += entry.size
+        return digest, entry.size, slot_number
+
+    def _new_slot(self, number: int) -> _Slot:
+        directory = self._root / "shards" / self._batch
+        directory.mkdir(exist_ok=True)
+        relpath = f"shards/{self._batch}/{self._next_seq:06d}.zip"
+        self._next_seq += 1
+        writer = _shard.ShardWriter(
+            self._root / relpath,
+            alignment=self._alignment,
+            frame_size=self._frame_size,
+            level=self._level,
+        )
+        slot = _Slot(writer, relpath)
+        self._slots[number] = slot
+        return slot
+
+    def _undo_store(self, digest: bytes, slot: int | None) -> None:
+        if slot is None:
+            return
+        open_slot = self._slots[slot]
+        assert open_slot is not None
+        assert open_slot.writer.entries[-1].digest == digest
+        open_slot.writer.rollback()
+        size, _ = self._new.pop(digest)
+        self._unsaved_bytes -= size
+
+    def _after_put(self, slot: int | None) -> None:
+        """
+        Close the shard if it is full, and commit if `commit_every` bytes are waiting.
+        """
+        _snapshot.fault("object-written")
+        if slot is not None:
+            open_slot = self._slots[slot]
+            assert open_slot is not None
+            if open_slot.writer.size >= self._shard_size:
+                self._finish_slot(slot)
+        if self._commit_every is not None and self._unsaved_bytes >= self._commit_every:
+            self.commit()
+
+    def _finish_slot(self, number: int) -> None:
+        slot = self._slots[number]
+        assert slot is not None
+        self._slots[number] = None
+        if not slot.writer.entries:
+            slot.writer.abort()
+            return
+        file_size = slot.writer.finish()
+        self._finished.append(
+            _index.ShardRecord.from_entries(slot.relpath, file_size, slot.writer.entries)
+        )
+
+    def put_many(
+        self,
+        items: Iterable[tuple[str | None, Source, Mapping[str, MetaValue] | None]],
+        *,
+        skip_existing_keys: bool = False,
+    ) -> int:
+        """
+        `put` each (key, source, meta).
+
+        Args:
+            items: The objects.
+            skip_existing_keys: Skip keys that already exist without reading their source,
+                which makes re-running an interrupted ingest cheap.
+
+        Returns:
+            The number of items put (not skipped).
+        """
+        count = 0
+        for key, source, meta in items:
+            if skip_existing_keys and key is not None and self._current(key) is not None:
+                continue
+            self.put(source, key=key, meta=meta)
+            count += 1
+        return count
+
+    def update_meta(self, key: str, meta: Mapping[str, MetaValue]) -> None:
+        """
+        Set some metadata columns of an existing record; the others keep their values.
+
+        Raises:
+            KeyError: The key does not exist.
+        """
+        self._require_open()
+        record = self._current(key)
+        if record is None:
+            raise KeyError(key)
+        values = self._meta(meta)
+        self._working.put(Record(key, record.digest, record.size, {**record.meta, **values}))
+
+    def add_column(self, name: str, type_: ColumnType, *, indexed: bool = False) -> None:
+        """
+        Add a nullable metadata column; existing records have NULL in it.
+
+        Raises:
+            ValueError: The name is invalid or taken, or the type is not int, float, str or
+                bytes.
+        """
+        self._require_open()
+        _catalog.check_column_name(name)
+        if any(c.name == name for c in self._schema):
+            raise ValueError(f"Column {name!r} already exists.")
+        if type_ not in _SQL_TYPES:
+            raise ValueError(f"Column {name!r} has type {type_!r}; use int, float, str or bytes.")
+        column = Column(name, _SQL_TYPES[type_], indexed)
+        self._working.add_column(column)
+        self._schema.append(column)
+        self._schema_changed = True
+
+    def delete(self, key: str) -> None:
+        """
+        Remove a record. The content is removed when no other key refers to it.
+
+        Raises:
+            KeyError: The key does not exist.
+        """
+        self._require_open()
+        record = self._current(key)
+        if record is None:
+            raise KeyError(key)
+        in_base = self._base.catalogs.lookup(key) is not None
+        if not in_base:
+            self._new_keys -= 1
+        self._touched.add(record.digest)
+        self._working.delete(key, in_base=in_base)
+
+    ############################################################################
+    # Commit
+    ############################################################################
+
+    def _referenced(self, digest: bytes) -> bool:
+        """
+        Whether some record references `digest` once the uncommitted changes apply.
+        """
+        if self._working.keys_for(digest):
+            return True
+        return any(self._working.lookup(k) is None for k in self._base.catalogs.keys_for(digest))
+
+    def commit(self, message: str | None = None) -> int:
+        """
+        Publish everything written so far as a new snapshot.
+
+        Returns:
+            The new snapshot's number, or the current one if there was nothing to commit.
+
+        Raises:
+            ConcurrentCommitError: Another writer published first (possible only if the lock
+                was broken). Nothing is lost from the store, but this writer's changes are not
+                published and the writer is closed.
+        """
+        self._require_open()
+        root = self._root
+        base = self._base.manifest
+        _snapshot.fault("commit-start")
+        for number in range(len(self._slots)):
+            if self._slots[number] is not None:
+                self._finish_slot(number)
+        if not (self._finished or self._working.changed or self._schema_changed):
+            return base.number
+        if self._finished:
+            _snapshot.fsync_dir(root / "shards" / self._batch)
+            _snapshot.fsync_dir(root / "shards")
+        _snapshot.fault("shards-written")
+
+        indexes = list(base.indexes)
+        if self._finished:
+            relpath = f"index/{self._batch}.idx"
+            _index.write_index(root / relpath, self._finished, chunk_size=self._chunk_size)
+            indexes.append(relpath)
+        _snapshot.fault("index-written")
+
+        deleted, stored_delta = self._deletions()
+        deleted_path = base.deleted
+        if deleted != {bytes(d) for d in self._base.deleted.tolist()}:
+            deleted_path = None
+            if deleted:
+                deleted_path = f"index/{self._batch}.del"
+                _index.write_deletions(root / deleted_path, sorted(deleted))
+        _snapshot.fsync_dir(root / "index")
+        _snapshot.fault("deletions-written")
+
+        catalogs = list(base.catalogs)
+        _, deleted_keys = self._working.counts()
+        if self._working.changed or self._schema_changed:
+            relpath = f"catalog/{self._batch}.sqlite"
+            self._working.publish(root / relpath)
+            _snapshot.fsync_dir(root / "catalog")
+            catalogs.append(relpath)
+        else:
+            self._working.discard()
+        _snapshot.fault("catalog-written")
+
+        objects = sum(len(i) for i in self._base.indexes) + sum(
+            len(r.locations) for r in self._finished
+        )
+        manifest = Manifest(
+            store_id=self._store_id,
+            number=base.number + 1,
+            parent=base.number,
+            created=_snapshot.utc_now(),
+            indexes=tuple(indexes),
+            deleted=deleted_path,
+            catalogs=tuple(catalogs),
+            schema=tuple(self._schema),
+            stats=Stats(
+                objects=objects - len(deleted),
+                records=base.stats.records + self._new_keys - deleted_keys,
+                stored_bytes=base.stats.stored_bytes + stored_delta,
+            ),
+            message=self._message if message is None else message,
+        )
+        try:
+            _snapshot.publish(root, manifest)
+        except BaseException:
+            self._closed = True
+            _snapshot.release_lock(root, self._lock)
+            raise
+        _snapshot.fault("committed")
+        self._base = _View(root, manifest)
+        self._start_batch()
+        return manifest.number
+
+    def _deletions(self) -> tuple[set[bytes], int]:
+        """
+        The deletion list of the new snapshot, and the change in stored bytes of live objects.
+
+        Only digests whose references changed (touched or new) can change state; every other
+        digest keeps its state from the base snapshot.
+        """
+        deleted = {bytes(d) for d in self._base.deleted.tolist()}
+        delta = sum(stored for _, stored in self._new.values())
+        for digest in self._touched | set(self._new):
+            referenced = self._referenced(digest)
+            was_deleted = digest in deleted
+            if referenced and was_deleted:
+                deleted.discard(digest)
+                delta += self._stored_size(digest)
+            elif not referenced and not was_deleted:
+                deleted.add(digest)
+                delta -= self._stored_size(digest)
+        return deleted, delta
+
+    def _stored_size(self, digest: bytes) -> int:
+        if digest in self._new:
+            return self._new[digest][1]
+        found = self._base.find(digest)
+        assert found is not None
+        return found[1].stored_size
+
+    def abort(self) -> None:
+        """
+        Discard everything since the last commit (the writer stays open).
+        """
+        self._require_open()
+        self._discard()
+        self._start_batch()
+
+    def _discard(self) -> None:
+        for slot in self._slots:
+            if slot is not None:
+                slot.writer.abort()
+        _snapshot.remove_quietly([self._root / r.path for r in self._finished])
+        with_dir = self._root / "shards" / self._batch
+        if with_dir.is_dir() and not any(with_dir.iterdir()):
+            with_dir.rmdir()
+        self._working.discard()
+
+    def close(self) -> None:
+        """
+        Discard uncommitted changes and release the lock.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._discard()
+        finally:
+            _snapshot.release_lock(self._root, self._lock)

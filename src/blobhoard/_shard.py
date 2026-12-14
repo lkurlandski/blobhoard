@@ -31,12 +31,14 @@ from blobhoard import _zstd
 from blobhoard._errors import FormatError
 
 __all__ = [
+    "DuplicateError",
     "Entry",
     "Location",
     "OpenShard",
     "ShardFiles",
     "ShardWriter",
     "check_local_headers",
+    "entry_reader",
     "iter_object",
     "read_directory",
     "read_object",
@@ -96,6 +98,16 @@ class Entry:
     stored_size: int
     header_offset: int
     data_offset: int
+
+
+class DuplicateError(ValueError):
+    """
+    The object just written is already in the shard; it was not added.
+    """
+
+    def __init__(self, digest: bytes) -> None:
+        super().__init__(f"Object {digest.hex()} is already in this shard.")
+        self.digest = digest
 
 
 class ShardWriter:
@@ -159,7 +171,7 @@ class ShardWriter:
             The new entry.
 
         Raises:
-            ValueError: The content is already in this shard. Nothing was added.
+            DuplicateError: The content is already in this shard. Nothing was added.
             RuntimeError: compress is True but zstd support is not available.
         """
         fd = self._require_open()
@@ -195,7 +207,7 @@ class ShardWriter:
         digest = sha.digest()
         if digest in self._digests:
             os.ftruncate(fd, header_offset)
-            raise ValueError(f"Object {digest.hex()} is already in this shard.")
+            raise DuplicateError(digest)
 
         entry = Entry(
             digest=digest,
@@ -325,7 +337,7 @@ def check_local_headers(fd: int, directory: _zip.Directory) -> None:
             raise FormatError(f"The local header of entry {i} disagrees with the directory.")
 
 
-def _entry_reader(fd: int, loc: Location) -> _zstd.ReadAt:
+def entry_reader(fd: int, loc: Location) -> _zstd.ReadAt:
     def read_at(offset: int, n: int) -> bytes:
         assert 0 <= offset <= offset + n <= loc.stored_size
         return pread_exact(fd, loc.data_offset + offset, n)
@@ -351,7 +363,7 @@ def seek_table(fd: int, loc: Location) -> _zstd.SeekTable:
     """
     if loc.method != _zip.METHOD_ZSTD:
         raise ValueError("Only zstd entries have a seek table.")
-    return _zstd.read_seek_table(_entry_reader(fd, loc), loc.stored_size, loc.size)
+    return _zstd.read_seek_table(entry_reader(fd, loc), loc.stored_size, loc.size)
 
 
 def read_range(
@@ -374,7 +386,7 @@ def read_range(
     if loc.method == _zip.METHOD_STORED:
         return pread_exact(fd, loc.data_offset + start, stop - start)
     table = table or seek_table(fd, loc)
-    return _zstd.read_range(_entry_reader(fd, loc), table, start, stop)
+    return _zstd.read_range(entry_reader(fd, loc), table, start, stop)
 
 
 def iter_object(fd: int, loc: Location, *, block_size: int = BLOCK_SIZE) -> Iterator[bytes]:
@@ -387,7 +399,7 @@ def iter_object(fd: int, loc: Location, *, block_size: int = BLOCK_SIZE) -> Iter
             yield pread_exact(fd, loc.data_offset + start, min(block_size, loc.size - start))
         return
     table = seek_table(fd, loc)
-    reader = _entry_reader(fd, loc)
+    reader = entry_reader(fd, loc)
     yield from _zstd.iter_frames(reader, table, 0, table.frames, max_read=block_size)
 
 
@@ -403,7 +415,9 @@ class OpenShard:
         self.map: mmap.mmap | None = None
 
     def __del__(self) -> None:
-        os.close(self.fd)
+        # NOTE: __del__ runs even when the open in __init__ failed.
+        if hasattr(self, "fd"):
+            os.close(self.fd)
 
 
 class ShardFiles:

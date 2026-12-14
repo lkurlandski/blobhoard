@@ -152,6 +152,8 @@ class Store:
     @property
     def path(self) -> str: ...
     @property
+    def store_id(self) -> str: ...
+    @property
     def snapshot(self) -> int:
         """The snapshot this view reads. It does not change until ``refresh``."""
     @property
@@ -278,7 +280,6 @@ class Store:
         max_open_shards: int = 256,
         seed: int | None = None,
         commit_every: int | None = None,
-        threads: int | None = None,
         break_stale_lock: bool = False,
         message: str = "",
     ) -> Writer:
@@ -301,7 +302,7 @@ class Store:
 
         ``commit_every`` (bytes) publishes intermediate
         snapshots during a long ingest, so an interruption loses at most that much work.
-        ``threads`` hashes and compresses objects in parallel (default: CPU count, max 16).
+        (A ``threads`` option for parallel hashing and compression is planned with ingest.)
 
         Raises ``LockedError`` if another writer holds the lock.
         """
@@ -379,7 +380,13 @@ class Writer:
         lock was broken); nothing is lost from the store, but this writer's changes are not
         published.
         """
-    def abort(self) -> None: ...
+    @property
+    def snapshot(self) -> int:
+        """The snapshot the uncommitted changes are based on (the last one committed)."""
+    def abort(self) -> None:
+        """Discard everything since the last commit; the writer stays open."""
+    def close(self) -> None:
+        """Discard uncommitted changes and release the lock."""
     def optimize(
         self,
         *,

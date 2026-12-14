@@ -33,11 +33,35 @@
   - Upstream report drafted, not filed: `agent/notes/cpython-zipfile-zstd-report.md`.
   - Deferred to later milestones: index writing and merging hold all rows in memory (fine
     up to ~10^8 objects; scale work is Milestone 3); `Index` has no explicit close.
-- **Next session: Milestone 2, store** (design.md section 8.3): snapshots, catalog files,
-  `create`/`open`/`Writer`/`get`/`read`/`open`/`view`/`copy_to`, random placement, lock and
-  commit protocol, dedup, deletes, crash-injection tests. Writer options per #30/#31
-  (`compress=False` default, `compression_level`, `frame_size`). Start by reading design.md
-  sections 5.5, 5.7, 5.8 and FORMAT.md sections 4, 8-10; stop for review at the end.
+- **Milestone 2 (store): done and approved, committed on `dev` 2026-12-14** (not pushed).
+  - `src/blobhoard/_snapshot.py` (descriptor, manifests, `link(2)` publish, lock with stale
+    breaking, fault hook), `_catalog.py` (working catalog in `tmp/` with `unix-none`, publish by
+    `VACUUM INTO`, newest-wins reader, fork-safe), `store.py` (`Digest`, `Store`, `ObjectReader`,
+    `Writer`, `create`, `open`); public names exported from `__init__.py`; errors `LockedError`,
+    `ConcurrentCommitError`, `SnapshotExpiredError` added.
+  - Writer: random placement over P open shards (seeded), roll-over at `shard_size`, dedup by
+    rollback (within a batch and against the base snapshot), revival of deleted content without
+    rewriting, deletes via `deleted_keys` + deletion list, `commit_every`, `abort`/`close`,
+    incremental manifest stats.
+  - Tests: `tests/test_{snapshot,catalog,store}.py`, 111 new (215 total pass, 3 skipped):
+    hypothesis round trips of every read method and of newest-wins catalogs vs a dict model;
+    crash injection at 10 points (subprocess + `os._exit`); broken-lock double writer; fork;
+    flat memory for 16 vs 48 MiB objects (put, copy_to, open/read); corruption with
+    `verify_reads`; expired snapshot.
+  - Small Milestone 1 changes: `_shard.DuplicateError` (a `ValueError` carrying the digest),
+    `entry_reader` made public, `OpenShard.__del__` fixed for a failed open (latent bug),
+    `_index.check_path` public, `_index.contains_digest`.
+  - Measured (local SSD, py3.13, at f7f664e + working tree): put ~196 us per 100 KB object,
+    get by key ~43 us warm.
+  - Decisions #32-#36 accepted. #36 made manifest `stats` normative: `len(store)` reads
+    `stats.records`; a property test recounts objects, records and stored bytes from the files.
+  - Deferred: parallel `put_many`/`threads` (Milestone 5), merge policy, `optimize`, GC,
+    `verify` (Milestone 3); garbage left by crashes is collected by GC then.
+- **Next session: Milestone 3, maintenance and integrity** (design.md section 8.3): geometric
+  merge policy for index and catalog files, `optimize`, compaction, `reshuffle`, GC with
+  retention, `verify` (quick/structure/full, including the #36 stats check), index rebuild;
+  scale tests at 10^9 synthetic entries. Start by reading design.md 5.4, 5.5 and 5.7 and
+  FORMAT.md 7.8, 8, 10.3 and 12; stop for review at the end.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
   size is user-tunable, so the 64 MiB default is not a design risk; measure it later in the
   benchmark milestone. Not part of Milestone 1.

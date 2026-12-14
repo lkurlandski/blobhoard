@@ -41,6 +41,8 @@ __all__ = [
     "DEFAULT_CHUNK_SIZE",
     "Index",
     "ShardRecord",
+    "check_path",
+    "contains_digest",
     "merge_indexes",
     "read_deletions",
     "rebuild_index",
@@ -103,7 +105,7 @@ def _align(offset: int) -> int:
     return -(-offset // SECTION_ALIGNMENT) * SECTION_ALIGNMENT
 
 
-def _check_path(path: str) -> None:
+def check_path(path: str) -> None:
     parts = path.split("/")
     if "\\" in path or any(part in ("", ".", "..") for part in parts):
         raise ValueError(
@@ -204,7 +206,7 @@ def write_index(
     chunks = []
     row = 0
     for number, shard in enumerate(shards):
-        _check_path(shard.path)
+        check_path(shard.path)
         loc = shard.locations.astype(LOCATION_DTYPE, copy=True)
         loc["shard"] = number
         loc["flags"] = 0
@@ -399,7 +401,7 @@ class Index:
             pos += _SHARD_RECORD.size
             try:
                 path = bytes(self._map[pos : pos + length]).decode()
-                _check_path(path)
+                check_path(path)
             except (UnicodeDecodeError, ValueError):
                 raise FormatError(f"{self.path}: invalid shard path in the shard table.") from None
             pos += length
@@ -619,6 +621,19 @@ def write_deletions(path: str | os.PathLike[str], digests: Iterable[bytes]) -> N
     body += data
     with _new_file(path) as f:
         f.write(body + hashlib.sha256(body).digest())
+
+
+def contains_digest(digests: np.ndarray, digest: bytes) -> bool:
+    """
+    Whether a sorted V32 array (such as a deletion list) holds `digest`; a binary search.
+    """
+    if not len(digests):
+        return False
+    prefixes = _digest_columns(digests)[:, 0]
+    prefix = np.uint64(int.from_bytes(digest[:8], "big"))
+    lo = int(np.searchsorted(prefixes, prefix, side="left"))
+    hi = int(np.searchsorted(prefixes, prefix, side="right"))
+    return any(bytes(digests[i]) == digest for i in range(lo, hi))
 
 
 def read_deletions(path: str | os.PathLike[str]) -> np.ndarray:
