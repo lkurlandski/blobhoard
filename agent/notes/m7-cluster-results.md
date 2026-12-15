@@ -167,7 +167,7 @@ baselines are flushed at once, by one `syncfs`.
 - Two nodes: locking, links, and a commit read from another node.
 - Random reads against the baselines: not run here, for the reason in section 3.
 - Lustre and GPFS: CephFS says nothing certain about either.
-- #81 as implemented, above all with sparse selections (see the end of section 8).
+- Sparse selections through a loader: run in one process only (section 8).
 
 ## 8. The hint as implemented (#80)
 
@@ -223,12 +223,48 @@ One hint per run of members without a gap above 1 MiB. Same setting, median and 
 
 - With 8 workers the library lost 8 of 9 times, by 1.5% in the median of the paired ratios. After the
   first quarter of the bytes the two are equal (7595 and 7597), so the loss is in the start-up.
-- Sparse selections were run in one process only, and only here. On CephFS #81 as implemented has not
-  run; with everything selected it gives the same hints as "per unit" above.
+- Sparse selections were run in one process only.
 
 Command (`repeated` is enough, a local disk has no servers that cache): `uv run --group benchmarks python benchmarks/units.py --root <root> --condition repeated
 --repetitions 7 --workers 0 1 8 --variant library unannounced object-announced`; sparse: `--workers 0
 --fraction 0.5`
+
+### #81 as implemented, on CephFS
+
+2026-12-15, at 683b79a, same node type and settings as section 4: `large` at 10%, a fresh copy per
+measurement, interleaved. **On another file system than the runs above:** same Ceph cluster, stripe
+layout and read-ahead, but other metadata servers and another storage pool, because the first one was
+full. Compare within this table, not with the earlier ones. The test suite passes there (537 passed,
+9 skipped). Median and range in MiB/s; "wins" compares with no hint in the same repetition.
+
+| Selected | Workers | Runs | No hint | Per run (library) | Wins | Per object (#80) | Per unit |
+|---|---|---|---|---|---|---|---|
+| all | 0 | 9 | 2105 [1359-2374] | **3981** [2877-5162] | 9 of 9 | 3344 [2319-4634] | 3472 [1651-4730] |
+| all | 1 | 9 | 2002 [1461-2407] | **3935** [2682-5027] | 9 of 9 | 3210 [1591-4097] | 3563 [1667-4614] |
+| all | 8 | 9 | 9766 [6292-10870] | 8812 [5821-12657] | 3 of 9 | 8196 [3389-10527] | 8014 [6220-10955] |
+| random 50% | 0 | 11 | 955 [753-1150] | 1847 [1101-2467] | 11 of 11 | 1810 [1391-2505] | 2364 [1293-2830] |
+| random 10% | 0 | 11 | 566 [421-692] | 711 [495-940] | 9 of 11 | 696 [497-902] | 736 [497-964] |
+
+- **#81 is confirmed:** about twice as fast as no hints with 0 and 1 workers (median of the paired
+  ratios 2.08 and 2.01), 1.88 times with a random half of the objects and 1.28 with a tenth.
+- With everything selected, "per run" and "per unit" give the same hints, so the difference between
+  those two columns is noise.
+- 8 workers: no difference shown. The paired ratios range from 0.58 to 1.86 (median 0.94); after the
+  first quarter of the bytes the library won 7 of 9.
+- Against #80: won 6 of 9 and 7 of 9 with 0 and 1 workers, no difference shown on sparse selections.
+- Sparse selections receive more than they use. Bytes received per byte of payload, medians:
+
+| Selected | No hint | Per run (library) | Per object (#80) | Per unit |
+|---|---|---|---|---|
+| random 50% | 1.54 | 1.69 | 1.60 | 1.95 |
+| random 10% | 1.86 | 2.65 | 2.59 | 4.70 |
+
+The baselines in a separate run, 5 repetitions, everything selected, MiB/s:
+
+| Workers | Library | Loose files | WebDataset |
+|---|---|---|---|
+| 1 | 3964 [3015-4352] | 228 [204-235] | 436 [375-466] |
+| 8 | 10007 [9511-11392] | 2511 [1779-2662] | 3195 [2668-3596] |
 
 ## Harness changes on this branch
 
