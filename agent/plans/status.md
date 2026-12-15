@@ -193,11 +193,34 @@
     behind when a signal arrived while a writing command started, PyTorch's warning about more
     workers than CPUs, ty needs Python 3.12 in CI, and a `bsdtar` that cannot read zstd entries.
     At ec02cd2 the guard, lint, build and Linux 3.12-3.14 pass. **To check: the macOS job** of CI
-    run 49566516876 (`gh run view 49566516876`) was still queued. It tests the `bsdtar` fix, which
+    run 49566516876 (`gh run view 49566516876`) never got a runner (GitHub had no macOS capacity;
+    seen 2026-12-15), so it has to run again. It tests the `bsdtar` fix, which
     assumes that macOS's `bsdtar` is built without zstd; if it passes, say so in FORMAT.md 5.7.
-- **Milestone 7 (benchmarks): scoped 2026-12-15; starts in a new session; no code yet.** Scope
-  and answers: `agent/notes/m7-scope-and-questions.md` (read section 6 first). #74-#78
-  accepted. Next: section 5, step 1.
+- **Milestone 7 (benchmarks): in progress; handoff of 2026-12-15.** Scope: `agent/notes/m7-scope-and-questions.md`.
+  - **The user's direction:** priorities are streaming >> random access >> batched writes >>
+    single writes. Ingest is measured too (user, later the same day). Short preliminary runs and optimization come
+    first (so M7 and M8 overlap), then a long overnight run.
+  - **Next step (proposed, not yet approved):** profile streaming before changing any code.
+    Targets, from `agent/notes/m7-preliminary-results.md`:
+    1. Streaming with 8 loader workers: peak memory 4.6-4.9 GB (loose files 1.3-1.4 GB) and
+       0.4 s to the first item (loose files 0.04-0.19 s). Throughput is already the best or tied
+       with 8 workers; in one process on 2 MiB objects loose files are slightly ahead.
+    2. Random reads: about 20-25 us of overhead per warm read (4 KiB range: 26 us against 2-6);
+       cold 100 KB objects 0.36 ms against 0.29 for loose files.
+  - **Harness:** `benchmarks/` (dev-only). `run.py --help` describes the suites; data and
+    results live under `/scratch` in `blobhoard-bench` (sources kept, stores deleted). The
+    preliminary read-only run, about 20 minutes:
+    `uv run --group benchmarks python benchmarks/run.py --root <root> --scale 0.05
+    --dataset large lognormal_100k --suite stream startup random --only readers=1,8
+    --repetitions 3`, then `benchmarks/report.py <results>`. Do not edit `benchmarks/*.py` while
+    a run is going: every measurement starts a fresh process.
+  - **Baseline settings:** LMDB and SQLite were tuned by measurement on `large` (values are the
+    field defaults in `systems.py`); WebDataset and loose files are reasoned, not measured. Show
+    the user the final settings before the overnight run, then log them as a decision.
+  - **Open:** `metadata_cache.py` (sudo helper that drops cached inodes) is untested as root: the
+    user runs its `check`. File-operation counts (B5) need `strace` from an administrator or the
+    cluster. Not decided by the user: `wids` for random access to WebDataset; zstd-compressed
+    baselines for the compression comparison. No `benchmarks/README.md` yet.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk

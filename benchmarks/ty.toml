@@ -1,0 +1,14 @@
+# Type-check settings for the benchmarks
+# (run: uv run --group benchmarks ty check --config-file benchmarks/ty.toml).
+[environment]
+python-version = "3.12"
+extra-paths = ["benchmarks", "tests"]
+
+[src]
+include = ["benchmarks"]
+
+[rules]
+all = "error"
+
+[terminal]
+error-on-warning = true

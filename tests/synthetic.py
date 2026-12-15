@@ -118,6 +118,7 @@ type SizeDistribution = LogNormal | Pareto | Mixture | Fixed
 #: ``small`` exists as a contrast to show where per-object overhead starts to matter.
 SIZE_PRESETS: dict[str, SizeDistribution] = {
     "small": LogNormal(median=32 * KiB, sigma=1.0, minimum=1 * KiB, maximum=512 * KiB),
+    "lognormal_100k": LogNormal(median=100_000, sigma=1.0, minimum=4 * KiB, maximum=8 * MiB),
     "large": LogNormal(median=2 * MiB, sigma=1.0, minimum=128 * KiB, maximum=64 * MiB),
     "heavy_tail": Pareto(alpha=1.2, minimum=256 * KiB, maximum=512 * MiB),
     "mixed": Mixture(

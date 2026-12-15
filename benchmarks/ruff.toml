@@ -1,0 +1,17 @@
+# Lint settings for the benchmarks: the project's rules, plus what measurement scripts need.
+extend = "../pyproject.toml"
+src = [".", "../src", "../tests"]
+
+[lint]
+extend-ignore = [
+    "PTH123", # builtin open takes the string paths that hot loops build
+    "PLR0911", # tables written as a function read best with early returns
+    "S311", # random numbers choose samples here, they protect nothing
+    "S603", # subprocess with arguments built from our own command line
+    "S607", # git is resolved from PATH on purpose
+    "S608", # SQL is built from our own constants
+    "T201", # these are command-line scripts; print is their interface
+]
+
+[lint.per-file-ignores]
+"test_*.py" = ["S", "PLR"]

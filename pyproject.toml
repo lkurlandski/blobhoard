@@ -40,6 +40,8 @@ dev = [
 # The PyTorch adapters' tests; on Linux from PyTorch's CPU-only index (see [tool.uv.sources]),
 # which avoids several GB of GPU libraries.
 torch = ["torch>=2.4"]
+# Other storage systems, for performance comparisons; not installed by default.
+benchmarks = ["lmdb>=3.0", "webdataset>=1.0.2"]
 
 [build-system]
 requires = ["uv_build>=0.13.15,<0.14"]

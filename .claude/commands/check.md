@@ -8,7 +8,9 @@ failure; collect them all, then summarize what failed and the likely cause.
 2. `uv run ruff check .`
 3. `uv run ty check` and `uv run ty check --config-file release/ty.toml`
 4. `uv run pytest` and `uv run pytest release/tests`
-5. `uv run python release/guard.py`
+5. `uv run --group benchmarks ty check --config-file benchmarks/ty.toml` and
+   `uv run --group benchmarks pytest benchmarks`
+6. `uv run python release/guard.py`
 
 Do not "fix" a failure by weakening a check (skipping tests, adding ignores, loosening the
 guard). If that seems necessary, stop and ask.
