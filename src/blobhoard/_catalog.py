@@ -445,9 +445,10 @@ class _File:
             self.db.close()
             raise FormatError(f"{path} is not a valid catalog file: records lacks columns.")
         self.present = [c for c in schema if c.name in present]
+        self._by_key = _select(self.present, "key = ?")
 
     def lookup(self, key: str, schema: Sequence[Column]) -> Record | Literal[False] | None:
-        row = self.db.execute(_select(self.present, "key = ?"), (key,)).fetchone()
+        row = self.db.execute(self._by_key, (key,)).fetchone()
         if row is not None:
             return _record(row, self.present, schema)
         if self.db.execute("SELECT 1 FROM deleted_keys WHERE key = ?", (key,)).fetchone():

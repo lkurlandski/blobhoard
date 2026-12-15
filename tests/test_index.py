@@ -330,6 +330,13 @@ def test_unknown_row_flags_raise_format_error(tmp_path: Path, index_bytes: bytes
         patched.location(0)
 
 
+def test_location_of_a_row_outside_the_index_is_refused(tmp_path: Path, index_bytes: bytes):
+    index = _index.Index(_write_bytes(tmp_path, index_bytes))
+    for row in (-1, len(index)):
+        with pytest.raises(IndexError):
+            index.location(row)
+
+
 def _write_bytes(tmp_path: Path, data: bytes) -> Path:
     path = tmp_path / "copy.idx"
     path.write_bytes(data)

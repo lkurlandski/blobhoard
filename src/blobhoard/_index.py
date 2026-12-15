@@ -103,6 +103,10 @@ CHUNK_DTYPE = np.dtype(
     ]
 )
 assert (LOCATION_DTYPE.itemsize, LOOKUP_DTYPE.itemsize, CHUNK_DTYPE.itemsize) == (64, 16, 32)
+# The fields of a location after its digest. Decoding one record this way is several times
+# faster than through NumPy, whose cost per call only pays off for many records.
+_LOCATION = struct.Struct("<IHHQQQ")
+assert 32 + _LOCATION.size == LOCATION_DTYPE.itemsize
 
 _MAX_CHUNK_ROWS = 0xFFFFFFFF
 # Rows processed at once when verifying or merging (64 MiB of locations).
@@ -471,6 +475,9 @@ class Index:
         self.lookup = np.frombuffer(m, dtype=LOOKUP_DTYPE, count=n, offset=lookup_off)
         self.locations = np.frombuffer(m, dtype=LOCATION_DTYPE, count=n, offset=loc_off)
         self.chunks = np.frombuffer(m, dtype=CHUNK_DTYPE, count=c, offset=chunk_off)
+        self._prefixes = self.lookup["prefix"]
+        self._lookup_offset = lookup_off
+        self._location_offset = loc_off
         self.shards = self._read_shard_table(shard_off, s, trailer, n)
 
     def __len__(self) -> int:
@@ -509,12 +516,16 @@ class Index:
         bucket = prefix >> (64 - bits) if bits else 0
         lo = int(self.fanout[bucket - 1]) if bucket else 0
         hi = int(self.fanout[bucket])
-        prefixes = self.lookup["prefix"][lo:hi]
-        first = lo + int(np.searchsorted(prefixes, prefix, side="left"))
-        last = lo + int(np.searchsorted(prefixes, prefix, side="right"))
-        for row in self.lookup["row"][first:last].tolist():
-            if bytes(self.locations[row]["digest"]) == digest:
-                return int(row)
+        first = lo + int(self._prefixes[lo:hi].searchsorted(np.uint64(prefix)))
+        m = self._map
+        for i in range(first, min(hi, len(self))):
+            pos = self._lookup_offset + LOOKUP_DTYPE.itemsize * i
+            if m[pos : pos + 8] != digest[:8]:
+                break
+            row = int.from_bytes(m[pos + 8 : pos + 16], "little")
+            start = self._location_offset + LOCATION_DTYPE.itemsize * row
+            if row < len(self) and m[start : start + 32] == digest:
+                return row
         return None
 
     def find_many(self, digests: np.ndarray) -> np.ndarray:
@@ -593,22 +604,17 @@ class Index:
         Raises:
             FormatError: The row uses flags or a method this version does not know.
         """
-        rec = self.locations[row]
-        if int(rec["flags"]) != 0 or int(rec["method"]) not in (
-            _zip.METHOD_STORED,
-            _zip.METHOD_ZSTD,
-        ):
+        if not 0 <= row < len(self):
+            raise IndexError(f"{self.path} has no row {row}.")
+        start = self._location_offset + LOCATION_DTYPE.itemsize * row
+        shard, method, flags, data_offset, stored_size, size = map(
+            int, _LOCATION.unpack_from(self._map, start + 32)
+        )
+        if flags != 0 or method not in (_zip.METHOD_STORED, _zip.METHOD_ZSTD):
             raise FormatError(f"{self.path}: row {row} uses an unknown method or flags.")
-        shard = int(rec["shard"])
         if shard >= len(self.shards):
             raise FormatError(f"{self.path}: row {row} names shard {shard}, which is not listed.")
-        loc = _shard.Location(
-            method=int(rec["method"]),
-            data_offset=int(rec["data_offset"]),
-            stored_size=int(rec["stored_size"]),
-            size=int(rec["size"]),
-        )
-        return self.shards[shard], loc
+        return self.shards[shard], _shard.Location(method, data_offset, stored_size, size)
 
     def verify(self) -> None:
         """

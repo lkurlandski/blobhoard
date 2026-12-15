@@ -207,12 +207,12 @@
        with 100 KB objects, 0.4-0.5 s to the first item) is not worth added complexity (user).
        **Checked on a cluster (CephFS) on 2026-12-15** (`agent/notes/m7-cluster-results.md`):
        the rule of #79 was slow there with one worker, so objects are now announced to the kernel
-       first (#80). Merged into `dev` (user). **Next, on the
-       workstation:** a quick check that #80 does no harm on its NVMe disk (command in the note,
-       section 8; about 17 GB under `/scratch`). `library` must not be slower than `unannounced`.
-       Then go on with random reads (target 2).
-    2. Random reads: about 20-25 us of overhead per warm read (4 KiB range: 26 us against 2-6);
-       cold 100 KB objects 0.36 ms against 0.29 for loose files.
+       first (#80). Merged into `dev` (user).
+       **The NVMe check of #80 failed** (2026-12-15): 8-14% slower with 0 and 1 workers. One hint per
+       contiguous run instead is proposed as #81 and waits for the user.
+    2. Random reads: improved on 2026-12-15 (`agent/notes/m7-random-reads.md`), not committed. Warm
+       4 KiB range 26 -> 12 us (loose files 4); cold 100 KB objects 0.39 -> 0.35 ms (loose files
+       0.28), part of the rest is outside the library.
     3. Ingest, after the reads but still in this milestone (user). On CephFS most of its time is
        `fsync` of one shard after another. No proper run yet (`--suite ingest parts`). First look: in single
        runs, 8 threads were slower than 1 on 100 KB objects (233 against 356 MiB/s), and 8

@@ -167,7 +167,7 @@ baselines are flushed at once, by one `syncfs`.
 - Two nodes: locking, links, and a commit read from another node.
 - Random reads against the baselines: not run here, for the reason in section 3.
 - Lustre and GPFS: CephFS says nothing certain about either.
-- #80 on the workstation's NVMe disk.
+- #81 (proposed): the hint per contiguous run, see the end of section 8.
 
 ## 8. The hint as implemented (#80)
 
@@ -193,8 +193,23 @@ repetition.
 - One run each of the baselines with 100 KB objects (3.9 GB): loose files 12 MiB/s with 1 worker and
   199 with 8, WebDataset 500 and 2538.
 
-To check on the workstation (`repeated` is enough, a local disk has no servers that cache):
-`uv run --group benchmarks python benchmarks/units.py --root <root> --condition repeated
+### Checked on the workstation's NVMe disk: #80 does harm with few workers
+
+2026-12-15, ext4, shared machine (load 6-16), `large` at 10%, 7 interleaved repetitions; median and
+range in MiB/s. "Wins" compares with no hint in the same repetition.
+
+| Workers | No hint | Per object (library) | Wins | Per unit | Wins | One request | Wins |
+|---|---|---|---|---|---|---|---|
+| 0 | 3290 [3092-3682] | 2893 [2807-3465] | 0 of 7 | 3250 [3148-3530] | 3 of 7 | 2505 [2285-2750] | 0 of 7 |
+| 1 | 3212 [3176-3689] | 2905 [2762-3018] | 0 of 7 | 3283 [3111-3670] | 3 of 7 | 2582 [2287-3347] | 0 of 7 |
+| 8 | 5315 [5232-5499] | 5173 [3776-5269] | 0 of 7 | 5346 [5217-5387] | 3 of 7 | 5333 [5280-5378] | 4 of 7 |
+
+An earlier run of the first two on a busier machine agrees for 0 and 1 workers (10% slower, 1 win of
+7 each) and shows nothing with 8 (3 of 7). One hint per unit does no harm here and was the faster
+form on CephFS. A likely reason, not tested: this disk's read-ahead is 128 KiB, so one call for a
+unit is cut off early and does almost nothing. Proposed as #81.
+
+Command (`repeated` is enough, a local disk has no servers that cache): `uv run --group benchmarks python benchmarks/units.py --root <root> --condition repeated
 --repetitions 7 --workers 0 1 8 --variant library unannounced`
 
 ## Harness changes on this branch

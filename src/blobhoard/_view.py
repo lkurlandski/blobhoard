@@ -130,6 +130,13 @@ class View:
             return None
         return found
 
+    def file(self, path: str) -> str:
+        """
+        The full path of a file of the store, given its path relative to the root.
+        """
+        # NOTE: every random read asks for one, and joining Path objects takes microseconds.
+        return f"{self.root}/{path}"
+
     def deleted_rows(self, index: _index.Index) -> np.ndarray:
         """
         The rows of `index` whose digests are in the deletion list, sorted.

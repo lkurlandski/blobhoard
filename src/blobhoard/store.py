@@ -588,7 +588,7 @@ class Store:
 
     def _open_shard(self, view: View, path: str) -> _shard.OpenShard:
         try:
-            return _SHARDS.open(str(view.root / path))
+            return _SHARDS.open(view.file(path))
         except FileNotFoundError:
             self._check_expired(view)
             raise FormatError(
@@ -895,7 +895,7 @@ class Store:
                 f"use get, read or open."
             )
         self._open_shard(view, path)  # reports a missing shard clearly
-        mapped = _SHARDS.map(str(view.root / path))
+        mapped = _SHARDS.map(view.file(path))
         return memoryview(mapped)[loc.data_offset : loc.data_offset + loc.size]
 
     def open(self, ref: Ref, /) -> ObjectReader:
