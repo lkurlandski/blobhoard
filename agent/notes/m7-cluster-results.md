@@ -167,7 +167,7 @@ baselines are flushed at once, by one `syncfs`.
 - Two nodes: locking, links, and a commit read from another node.
 - Random reads against the baselines: not run here, for the reason in section 3.
 - Lustre and GPFS: CephFS says nothing certain about either.
-- #81 (proposed): the hint per contiguous run, see the end of section 8.
+- #81 as implemented, above all with sparse selections (see the end of section 8).
 
 ## 8. The hint as implemented (#80)
 
@@ -209,8 +209,26 @@ An earlier run of the first two on a busier machine agrees for 0 and 1 workers (
 form on CephFS. A likely reason, not tested: this disk's read-ahead is 128 KiB, so one call for a
 unit is cut off early and does almost nothing. Proposed as #81.
 
+### #81 as implemented, on the same disk
+
+One hint per run of members without a gap above 1 MiB. Same setting, median and range in MiB/s.
+
+| Selected | Workers | Runs | No hint | Per run (library) | Wins | Per object (#80) | Wins |
+|---|---|---|---|---|---|---|---|
+| all | 0 | 9 | 3264 [3018-3386] | 3236 [3043-3769] | 3 of 9 | 2837 [2696-3277] | 0 of 9 |
+| all | 1 | 9 | 3137 [3069-3319] | 3184 [3042-3288] | 5 of 9 | 2812 [2733-3130] | 0 of 9 |
+| all | 8 | 9 | 5361 [5212-5447] | 5308 [4859-5360] | 1 of 9 | 5144 [4968-5186] | 0 of 9 |
+| random 50% | 0 | 11 | 2655 [2472-3146] | 2721 [2515-2971] | 6 of 11 | 2482 [2208-2749] | 0 of 11 |
+| random 10% | 0 | 11 | 1785 [1586-2070] | 1821 [1603-2099] | 7 of 11 | 1758 [1584-2018] | 5 of 11 |
+
+- With 8 workers the library lost 8 of 9 times, by 1.5% in the median of the paired ratios. After the
+  first quarter of the bytes the two are equal (7595 and 7597), so the loss is in the start-up.
+- Sparse selections were run in one process only, and only here. On CephFS #81 as implemented has not
+  run; with everything selected it gives the same hints as "per unit" above.
+
 Command (`repeated` is enough, a local disk has no servers that cache): `uv run --group benchmarks python benchmarks/units.py --root <root> --condition repeated
---repetitions 7 --workers 0 1 8 --variant library unannounced`
+--repetitions 7 --workers 0 1 8 --variant library unannounced object-announced`; sparse: `--workers 0
+--fraction 0.5`
 
 ## Harness changes on this branch
 

@@ -809,16 +809,22 @@ class Stream(Iterable[Item]):
 def _announce(fd: int, offsets: list[int], sizes: list[int]) -> None:
     """
     Tell the kernel which ranges of a file will be read soon, so that it starts fetching them.
+    The ranges are in file order; each run of them without a gap above `GAP` gets one hint.
 
     Reads that follow one another otherwise wait for a round trip each, which is slow on network
     file systems.
     """
     if not hasattr(os, "posix_fadvise"):  # macOS
         return
-    # NOTE: one call per range, not one for all: Linux may cut a call off at the device's
-    # read-ahead size (a few MiB), and the gaps between the ranges are not wanted.
-    for offset, size in zip(offsets, sizes, strict=True):
-        os.posix_fadvise(fd, offset, size, os.POSIX_FADV_WILLNEED)
+    # NOTE: not one hint per range. Linux may cut a hint off at the device's read-ahead size, so a
+    # local disk hardly notices one hint for many objects, whereas one for each object made
+    # streaming from NVMe about 10% slower. A network file system fetches the whole run.
+    first = 0
+    for i in range(1, len(offsets) + 1):
+        end = offsets[i - 1] + sizes[i - 1]
+        if i == len(offsets) or offsets[i] - end > GAP:
+            os.posix_fadvise(fd, offsets[first], end - offsets[first], os.POSIX_FADV_WILLNEED)
+            first = i
 
 
 class _Prefetcher:

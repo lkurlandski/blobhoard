@@ -437,6 +437,21 @@ def test_members_read_one_by_one_are_announced_first(store: Store, monkeypatch: 
     assert calls[0][0] == "announce"
 
 
+@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="needs posix_fadvise")
+def test_one_hint_covers_each_run_of_objects(monkeypatch: pytest.MonkeyPatch):
+    hints: list[tuple[int, int]] = []
+
+    def record(fd: int, offset: int, size: int, advice: int) -> None:
+        hints.append((offset, size))
+
+    monkeypatch.setattr(os, "posix_fadvise", record)
+    gap = stream_module.GAP
+    stream_module._announce(0, [], [])
+    assert hints == []
+    stream_module._announce(0, [100, 300 + gap, 1000 + 2 * gap], [200, 10, 5])
+    assert hints == [(100, 210 + gap), (1000 + 2 * gap, 5)]  # a gap of exactly GAP is bridged
+
+
 def test_streaming_works_without_posix_fadvise(store: Store, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delattr(os, "posix_fadvise", raising=False)
     monkeypatch.setattr(stream_module, "ALONE", 1)

@@ -208,12 +208,15 @@
        **Checked on a cluster (CephFS) on 2026-12-15** (`agent/notes/m7-cluster-results.md`):
        the rule of #79 was slow there with one worker, so objects are now announced to the kernel
        first (#80). Merged into `dev` (user).
-       **The NVMe check of #80 failed** (2026-12-15): 8-14% slower with 0 and 1 workers. One hint per
-       contiguous run instead is proposed as #81 and waits for the user.
-    2. Random reads: improved on 2026-12-15 (`agent/notes/m7-random-reads.md`), not committed. Warm
+       **The NVMe check of #80 failed** (2026-12-15): 8-14% slower with 0 and 1 workers. Fixed by
+       one hint per contiguous run (#81): no loss on NVMe, also
+       with sparse selections. On the cluster, #81 as implemented is still to be run.
+    2. Random reads: improved on 2026-12-15 (`agent/notes/m7-random-reads.md`). Warm
        4 KiB range 26 -> 12 us (loose files 4); cold 100 KB objects 0.39 -> 0.35 ms (loose files
        0.28), part of the rest is outside the library.
-    3. Ingest, after the reads but still in this milestone (user). On CephFS most of its time is
+    3. **Next session (handoff of 2026-12-15, evening).** Proposed start: a proper baseline run, then
+       why 8 threads are slower than 1 on 100 KB objects, then flushing shards in parallel.
+       Ingest, after the reads but still in this milestone (user). On CephFS most of its time is
        `fsync` of one shard after another. No proper run yet (`--suite ingest parts`). First look: in single
        runs, 8 threads were slower than 1 on 100 KB objects (233 against 356 MiB/s), and 8
        threads reached 602 MiB/s on 2 MiB objects against about 2,300 for loose files.
