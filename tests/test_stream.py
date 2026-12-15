@@ -396,6 +396,20 @@ def test_gaps_in_sparse_units_are_skipped(store: Store, monkeypatch: pytest.Monk
     assert sum(reads) < sum(store.stat(d).stored_size for d in sel) + 30 * 4096
 
 
+def test_units_of_large_objects_are_read_one_by_one(store: Store, monkeypatch: pytest.MonkeyPatch):
+    expected = _expected(store)
+    for shuffle in ("chunks", "none"):
+        together = list(store.stream(shuffle=shuffle))
+        with monkeypatch.context() as patch:
+            patch.setattr(stream_module, "ALONE", 1)
+            apart = list(store.stream(shuffle=shuffle))
+        assert _digests(apart) == _digests(together)
+        assert {i.digest: i.read() for i in apart} == expected
+        assert all(isinstance(i._data, bytes) for i in apart)
+        stored = [i for i in apart if i._loc.stored_size == i.size]
+        assert all(i.read() is i._data for i in stored)  # no copy
+
+
 def test_a_selection_of_another_snapshot_is_refused(store: Store, tmp_path: Path):
     other = blobhoard.create(tmp_path / "other")
     with pytest.raises(ValueError, match="another store"):
@@ -421,6 +435,27 @@ def _peak(fn: Callable[[], object]) -> int:
         return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+
+
+@pytest.mark.parametrize("alone", [1, 1 << 40], ids=["one by one", "together"])
+def test_a_finished_window_is_freed_before_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alone: int
+):
+    monkeypatch.setattr(stream_module, "ALONE", alone)
+    s = blobhoard.create(tmp_path / "s")
+    with s.writer(seed=0, chunk_size=MiB, expected_bytes=0) as w:
+        for i in range(96):
+            obj = SyntheticObject(index=i, size=MiB // 4, kind="random", content_seed=i)
+            w.put(obj.read(0, obj.size), key=f"o{i}")
+    s.refresh()
+
+    def consume() -> None:
+        for item in s.stream(window=6, prefetch_bytes=MiB):
+            item.read()
+
+    # A window of 6 chunks and up to 2 prefetched ones; two windows at once would be 12.
+    chunk = stream_module._units(s.all()).length.mean()
+    assert _peak(consume) < 10 * chunk
 
 
 def test_memory_does_not_grow_with_object_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

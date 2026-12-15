@@ -786,7 +786,7 @@ class Store:
         iterates the whole rank, taking items from its workers in turn.
 
         `shuffle="chunks"` (default) visits the selected objects of the index's chunks (about
-        64 MiB of physically adjacent objects, each read with one request) in a random order,
+        64 MiB of physically adjacent objects, each read front to back) in a random order,
         and mixes the objects of `window` consecutive chunks of a worker. The writer places
         objects randomly, so this gives near-IID items at sequential-read speed. `"exact"` is
         a uniform permutation of all objects at one read per object; `"none"` reads in

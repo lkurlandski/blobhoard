@@ -8,13 +8,14 @@ batch. The planner works on **units**, the selected objects of one chunk:
 1. *Shuffle.* Units are permuted by (seed, epoch) and dealt round-robin to the
    `world_size x num_workers` slots. Each slot groups its units into **windows** of `window`
    consecutive units and yields the objects of a window in a random order, so each worker reads
-   one unit at a time with one request (plus one per gap above 1 MiB in sparse units) and yields
-   near-IID items. `shuffle="exact"` permutes all objects instead, one read per object;
-   `shuffle="none"` keeps physical order.
+   one unit at a time, front to back, and yields near-IID items. `shuffle="exact"` permutes all
+   objects instead, one read per object; `shuffle="none"` keeps physical order.
 2. *Balance.* Ranks yield equal counts by default (`uneven="truncate"`), so collective
    operations never wait on a rank that ran out.
-3. *Read.* A few threads prefetch upcoming units within `prefetch_bytes`; items are slices of
-   the unit buffers. Objects larger than 64 MiB are never prefetched: they are read when used.
+3. *Read.* A few threads prefetch upcoming units within `prefetch_bytes`. A unit of small
+   objects is read with one request (plus one per gap above 1 MiB in sparse units) and its items
+   are slices of that buffer; objects of 1 MiB or more on average are read one after another.
+   Objects larger than 64 MiB are never prefetched: they are read when used.
 4. *Resume.* The order is a pure function of (selection, shuffle, window, seed, epoch, rank,
    world_size, num_workers, uneven). The state is that plus the number of items the rank
    consumed. A consumer that takes items from its workers round-robin (PyTorch's `DataLoader`
@@ -66,6 +67,8 @@ __all__ = ["Item", "Stream", "StreamState"]
 GAP = 1 << 20
 # Objects stored in more bytes than this are read when used, never prefetched.
 LARGE = 64 << 20
+# The members of a unit are read one by one if they are at least this large on average.
+ALONE = 1 << 20
 PREFETCH_THREADS = 4
 # Requests queued at most, whatever their size (objects read when used count 0 bytes).
 MAX_PENDING = 64
@@ -244,7 +247,7 @@ class Item:
         path: str,
         loc: _shard.Location,
         digest: Digest,
-        data: memoryview | None,
+        data: bytes | memoryview | None,
         columns: Mapping[str, MetaValue],
     ) -> None:
         self._store = store
@@ -365,8 +368,8 @@ class _Fetched:
     positions: np.ndarray
     path: str
     locs: np.ndarray
-    data: list[memoryview | None]
-    """Each member's stored bytes; None for objects read when used."""
+    data: list[bytes | memoryview | None]
+    """Each member's stored bytes; None for objects read when used, and once its item is made."""
     shard: _shard.OpenShard
 
 
@@ -696,6 +699,7 @@ class Stream(Iterable[Item]):
                 j = int(np.searchsorted(ends, k, side="right"))
                 member = k - (int(ends[j - 1]) if j else 0)
                 yield self._item(fetched[j], member)
+            del fetched  # a resume skips items: free theirs before the next window arrives
 
     def _iter_exact(
         self, worker: int, begin: int, stop: int, pool: ThreadPoolExecutor, budget: int
@@ -729,7 +733,8 @@ class Stream(Iterable[Item]):
     def _fetch(self, request: _Request) -> _Fetched:
         """
         Read the members of `request` (in a prefetch thread): one read per run of members
-        without a gap above `GAP`; objects above `LARGE` are left for `Item.read`.
+        without a gap above `GAP`, or one per member if they are large (see `ALONE`); objects
+        above `LARGE` are left for `Item.read`.
         """
         view = self._selection._view
         index = view.indexes[request.index]
@@ -742,26 +747,39 @@ class Stream(Iterable[Item]):
         starts = locs["data_offset"].astype(np.int64)
         ends = starts + locs["stored_size"].astype(np.int64)
         small = locs["stored_size"] <= LARGE
-        data: list[memoryview | None] = [None] * len(locs)
+        # NOTE: large objects get a buffer each. `Item.read` then returns it without a copy, it is
+        # freed with its item, and the allocator reuses it. A buffer of a whole unit is returned
+        # to the kernel every time, and faulting in new pages costs about as much as the copy.
+        # Small objects stay in one request: many short reads per unit measured a third slower.
+        alone = small.any() and locs["stored_size"][small].mean() >= ALONE
+        data: list[bytes | memoryview | None] = [None] * len(locs)
         run: list[int] = []
 
         def flush() -> None:
             if not run:
                 return
             first, last = int(starts[run[0]]), int(ends[run[-1]])
-            buffer = memoryview(_shard.pread_exact(shard.fd, first, last - first))
-            for m in run:
-                data[m] = buffer[int(starts[m]) - first : int(ends[m]) - first]
+            buffer = _shard.pread_exact(shard.fd, first, last - first)
+            if len(run) == 1:
+                data[run[0]] = buffer
+            else:
+                view = memoryview(buffer)
+                for m in run:
+                    data[m] = view[int(starts[m]) - first : int(ends[m]) - first]
             run.clear()
 
         for m in np.flatnonzero(small).tolist():
-            if run and starts[m] - ends[run[-1]] > GAP:
+            if run and (alone or starts[m] - ends[run[-1]] > GAP):
                 flush()
             run.append(m)
         flush()
         return _Fetched(positions=request.positions, path=path, locs=locs, data=data, shard=shard)
 
     def _item(self, fetched: _Fetched, member: int) -> Item:
+        """
+        The item of `member`, which takes over its bytes: they are freed when the item is.
+        """
+        data, fetched.data[member] = fetched.data[member], None
         rec = fetched.locs[member]
         loc = _shard.Location(
             method=int(rec["method"]),
@@ -780,7 +798,7 @@ class Stream(Iterable[Item]):
             path=fetched.path,
             loc=loc,
             digest=Digest(bytes(rec["digest"])),
-            data=fetched.data[member],
+            data=data,
             columns=columns,
         )
 

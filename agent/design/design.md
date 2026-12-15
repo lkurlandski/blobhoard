@@ -263,7 +263,7 @@ The idea is to **shuffle the read plan, not the data**, over a randomly laid-out
 2. *Shuffle.* Units are permuted with a keyed bijection seeded by (seed, epoch) (#50) and dealt
    round-robin to the `world_size x num_workers` slots. Each slot groups its units into
    **windows** of `window` consecutive units (default 4, #55) and yields a window's objects in a random order. Each
-   worker reads one unit with one request, then part of another shard: about one seek per
+   worker reads one unit front to back, then part of another shard: about one seek per
    64 MiB (~3% on disk-backed storage, ~0 on flash), a different order every epoch, and even
    load across workers. Since each chunk is a random sample of its batch, batches are near-IID;
    the remaining structure is that the same ~640 objects arrive within the same window each
@@ -276,7 +276,9 @@ The idea is to **shuffle the read plan, not the data**, over a randomly laid-out
    rank's own items) so collective operations never hang. Units are dealt whole, so ranks
    differ by about one unit before balancing; truncation drops at most that.
 5. *Read.* Each worker prefetches upcoming units with 4 threads, bounded by `prefetch_bytes`
-   (256 MiB). Objects are yielded as slices of the unit buffers; objects stored in more than
+   (256 MiB). A unit of small objects is one request, and its objects are slices of that buffer;
+   objects of 1 MiB or more on average are read one after another into a buffer each, which
+   saves a copy and is freed with its item (#79). Objects stored in more than
    64 MiB are never prefetched and are read when used (`Item.read`/`Item.open`). Mixing a window
    needs the whole window resident, so memory is about `window` units plus `prefetch_bytes`:
    ~512 MiB per worker at the defaults (`window=4`, #55); users raise `window` for more mixing.

@@ -9,7 +9,7 @@ memory-mapped and used without parsing:
 - the lookup column, sorted by digest: an 8-byte digest prefix and the row, with a fanout table
   over the top digest bits, so a lookup touches about three pages;
 - the chunk table: each shard's rows cut into runs of about `chunk_size` bytes, the units that
-  streaming reads with one request each;
+  streaming reads front to back;
 - the shard table: paths, file sizes and row ranges;
 - a SHA-256 trailer over everything before it.
 

@@ -200,11 +200,12 @@
   - **The user's direction:** priorities are streaming >> random access >> batched writes >>
     single writes. Ingest is measured too (user, later the same day). Short preliminary runs and optimization come
     first (so M7 and M8 overlap), then a long overnight run.
-  - **Next step (proposed, not yet approved):** profile streaming before changing any code.
-    Targets, from `agent/notes/m7-preliminary-results.md`:
-    1. Streaming with 8 loader workers: peak memory 4.6-4.9 GB (loose files 1.3-1.4 GB) and
-       0.4 s to the first item (loose files 0.04-0.19 s). Throughput is already the best or tied
-       with 8 workers; in one process on 2 MiB objects loose files are slightly ahead.
+  - **Optimization targets**, from `agent/notes/m7-preliminary-results.md`:
+    1. Streaming: profiled and improved on 2026-12-15 (`agent/notes/m7-streaming-profile.md`; #79
+       accepted for now). 2 MiB objects with 8 workers: 4.7 -> 3.3 GB
+       peak, half the CPU, about 19% faster. The rest (4.7 GB peak
+       with 100 KB objects, 0.4-0.5 s to the first item) is not worth added complexity (user).
+       **To confirm on the cluster:** #79 against one request per unit.
     2. Random reads: about 20-25 us of overhead per warm read (4 KiB range: 26 us against 2-6);
        cold 100 KB objects 0.36 ms against 0.29 for loose files.
     3. Ingest, after the reads: no proper run yet (`--suite ingest parts`). First look: in single
@@ -217,6 +218,8 @@
     --dataset large lognormal_100k --suite stream startup random --only readers=1,8
     --repetitions 3`, then `benchmarks/report.py <results>`. Do not edit `benchmarks/*.py` while
     a run is going: every measurement starts a fresh process.
+  - **To do before the overnight run:** the `stream` suite should also report throughput after a
+    warm-up, for every system alike, so that start-up does not distort short runs (user).
   - **Baseline settings:** LMDB and SQLite were tuned by measurement on `large` (values are the
     field defaults in `systems.py`); WebDataset and loose files are reasoned, not measured. Show
     the user the final settings before the overnight run, then log them as a decision.
