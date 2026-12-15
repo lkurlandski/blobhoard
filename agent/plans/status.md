@@ -205,10 +205,12 @@
        accepted for now). 2 MiB objects with 8 workers: 4.7 -> 3.3 GB
        peak, half the CPU, about 19% faster. The rest (4.7 GB peak
        with 100 KB objects, 0.4-0.5 s to the first item) is not worth added complexity (user).
-       **Checked on a cluster (CephFS) on 2026-12-15** (`agent/notes/m7-cluster-results.md`,
-       branch `cluster`): the rule of #79 was slow there with one worker, so objects are now
-       announced to the kernel first (#80). **To do before merging `cluster` into `dev`:** check
-       #80 on the workstation's NVMe disk (command in the note, section 8).
+       **Checked on a cluster (CephFS) on 2026-12-15** (`agent/notes/m7-cluster-results.md`):
+       the rule of #79 was slow there with one worker, so objects are now announced to the kernel
+       first (#80). Merged into `dev` (user). **Next, on the
+       workstation:** a quick check that #80 does no harm on its NVMe disk (command in the note,
+       section 8; about 17 GB under `/scratch`). `library` must not be slower than `unannounced`.
+       Then go on with random reads (target 2).
     2. Random reads: about 20-25 us of overhead per warm read (4 KiB range: 26 us against 2-6);
        cold 100 KB objects 0.36 ms against 0.29 for loose files.
     3. Ingest, after the reads but still in this milestone (user). On CephFS most of its time is
