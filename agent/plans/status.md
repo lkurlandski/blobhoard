@@ -214,12 +214,13 @@
     2. Random reads: improved on 2026-12-15 (`agent/notes/m7-random-reads.md`). Warm
        4 KiB range 26 -> 12 us (loose files 4); cold 100 KB objects 0.39 -> 0.35 ms (loose files
        0.28), part of the rest is outside the library.
-    3. **Next session (handoff of 2026-12-15, evening).** Proposed start: a proper baseline run, then
-       why 8 threads are slower than 1 on 100 KB objects, then flushing shards in parallel.
-       Ingest, after the reads but still in this milestone (user). On CephFS most of its time is
-       `fsync` of one shard after another. No proper run yet (`--suite ingest parts`). First look: in single
-       runs, 8 threads were slower than 1 on 100 KB objects (233 against 356 MiB/s), and 8
-       threads reached 602 MiB/s on 2 MiB objects against about 2,300 for loose files.
+    3. Ingest: measured on 2026-12-15 (`agent/notes/m7-ingest.md`). More threads slow 100 KB
+       objects down; grouping them into larger tasks is rejected as too much code for the gain
+       (#82). **Still open:** flushing shards in parallel at commit, to be tried on the cluster
+       and dropped without a clear gain.
+    4. **To look at next:** on 42 GB of `large` with 8 workers, blobhoard streamed in stored order
+       no faster than loose files (3768 against 3912 MiB/s, 2 runs, ranges overlap) and used
+       far more CPU (209 against 41 s); see the end of `m7-ingest.md`.
   - **Harness:** `benchmarks/` (dev-only). `run.py --help` describes the suites; data and
     results live under `/scratch` in `blobhoard-bench` (sources kept, stores deleted). The
     preliminary read-only run, about 20 minutes:
@@ -227,8 +228,10 @@
     --dataset large lognormal_100k --suite stream startup random --only readers=1,8
     --repetitions 3`, then `benchmarks/report.py <results>`. Do not edit `benchmarks/*.py` while
     a run is going: every measurement starts a fresh process.
-  - **To do before the overnight run:** the `stream` suite should also report throughput after a
-    warm-up, for every system alike, so that start-up does not distort short runs (user).
+  - **Throughput after a warm-up (done 2026-12-15):** `stream` records when each 5% of the payload
+    arrived, and the report shows "steady MiB/s" over the middle half, for every system alike.
+    Leaving out only the start would count data read ahead before it (up to 31 GB/s on 4 GB). It
+    shows "-" if a window is under 5 s; with 8 workers that needs the full-size datasets.
   - **Baseline settings:** LMDB and SQLite were tuned by measurement on `large` (values are the
     field defaults in `systems.py`); WebDataset and loose files are reasoned, not measured. Show
     the user the final settings before the overnight run, then log them as a decision.

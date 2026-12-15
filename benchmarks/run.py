@@ -58,6 +58,7 @@ from systems import System
 RANGE_SIZE = 4096
 LABELS = 100
 MIXING_BATCH = 256
+PROGRESS_STEPS = 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -218,6 +219,8 @@ def run_stream(case: Case, root: Path) -> dict[str, Json]:
     sizes: Iterable[list[int]]
     count = total = 0
     first = 0.0
+    # Seconds until each step of the payload had arrived, for throughput without the start-up.
+    progress: list[Json] = []
     with Cost() as cost:
         start = time.perf_counter()
         if workers == 0:
@@ -229,10 +232,16 @@ def run_stream(case: Case, root: Path) -> dict[str, Json]:
                 first = time.perf_counter() - start
             count += len(batch)
             total += sum(batch)
+            while len(progress) < total * PROGRESS_STEPS // source.total_bytes:
+                progress.append(time.perf_counter() - start)
     if (count, total) != (len(source), source.total_bytes):
         raise RuntimeError(f"Read {count} objects, {total} bytes instead of the whole dataset.")
     result = cost.result | _rates(cost, source)
-    return result | {"first_item_seconds": first, "metadata_dropped": metadata_dropped}
+    return result | {
+        "first_item_seconds": first,
+        "progress_seconds": progress,
+        "metadata_dropped": metadata_dropped,
+    }
 
 
 def run_startup(case: Case, root: Path) -> dict[str, Json]:

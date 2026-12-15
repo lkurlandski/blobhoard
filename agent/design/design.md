@@ -306,7 +306,8 @@ Milestone 4 working tree): all objects 0.02 s / 19 MB peak; a 10^7-object select
   chosen shard, so memory stays bounded. If the digest already exists, the shard is truncated
   back and only the record is added. `put_many(threads=n)` and `ingest(threads=n)` process
   several objects at once (hashing, zstd and I/O release the GIL), one per open shard, with
-  records still set in input order on the calling thread (#60, #66).
+  records still set in input order on the calling thread (#60, #66). Each object is its own task,
+  so threads help for large objects and can slow small ones down (#82).
 - **Ingest sources** (#61, #67). `IngestSource.directory`, `files`, `tar` and `store` produce
   (key, content, metadata) lazily: a directory walk lists one directory at a time (no `stat`
   per file); a tar file is read once from start to end on the calling thread, members up to

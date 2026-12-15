@@ -1520,10 +1520,12 @@ class Writer:
         (hashing, CRC-32, zstd and file I/O release the GIL), at most `2 * threads` objects at
         a time. Each open shard takes one object at a time, so at most as many threads as the
         writer has open shards are used (`expected_bytes / shard_size`, 16 by default); give
-        `expected_bytes` a large enough estimate, or leave it out, to use more. Threads pay
-        off for large objects (measured on a local SSD: 16 MiB objects 2.2x faster with 16
-        threads, including the final commit); for objects around 100 KB the catalog work on
-        the calling thread limits the gain to about 1.3x.
+        `expected_bytes` a large enough estimate, or leave it out, to use more.
+
+        Threads pay off for large objects: try 2 to 4 if objects are about 1 MiB or larger, and
+        more if they are much larger. Keep 1 for small objects. Around 100 KB, handing each
+        object to a thread can cost more than the thread saves, and the call gets slower
+        (measured on a local SSD: about 40% slower with 8 threads than with 1).
 
         Records are still set in input order on the calling thread, so key conflicts
         resolve exactly as with sequential puts. Which open shard receives an object still

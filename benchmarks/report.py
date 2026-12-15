@@ -4,12 +4,14 @@ Summarize results as Markdown tables: `python benchmarks/report.py results/*.jso
 Each row is one case; numbers are the median over the repetitions, with the smallest and largest
 value in brackets. Cold runs also show how much was read from disk relative to what was asked
 for: well below 100% means the cache was not empty, far above it means read-ahead was wasted.
+Streams also show their throughput without start-up and end ("steady"), if they ran long enough.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 from collections import defaultdict
 from collections.abc import Callable
@@ -19,6 +21,26 @@ from typing import Any
 MiB = 1 << 20
 
 type Line = dict[str, Any]
+
+#: A shorter window says more about what was read ahead before it than about reading.
+MIN_STEADY_SECONDS = 5
+
+
+def _steady_rate(result: Line) -> float:
+    """
+    MiB/s while the middle half of the payload arrived: without the start-up, and without the end,
+    when a system that reads ahead only hands out what it already holds. NaN if that was too
+    short to say anything, or not recorded.
+    """
+    progress = result.get("progress_seconds")
+    if not progress:
+        return math.nan
+    quarter = len(progress) // 4
+    seconds = progress[3 * quarter - 1] - progress[quarter - 1]
+    if seconds < MIN_STEADY_SECONDS:
+        return math.nan
+    return float(result["payload_bytes"] / 2 / seconds / MiB)
+
 
 #: Columns of each suite: title, value from a result, number format.
 COLUMNS: dict[str, list[tuple[str, Callable[[Line], float], str]]] = {
@@ -39,6 +61,7 @@ COLUMNS: dict[str, list[tuple[str, Callable[[Line], float], str]]] = {
     ],
     "stream": [
         ("MiB/s", lambda r: r["mib_per_second"], ".0f"),
+        ("steady MiB/s", _steady_rate, ".0f"),
         ("first item s", lambda r: r["first_item_seconds"], ".3f"),
         ("CPU s", lambda r: r["cpu_seconds"], ".1f"),
         ("peak MiB", lambda r: r["peak_memory_bytes"] / MiB, ".0f"),
@@ -108,6 +131,9 @@ def _print_table(
         cells = [shown, system, settings]
         for _, value, form in columns:
             values = [value(r) for r in results]
+            if any(math.isnan(v) for v in values):
+                cells.append("-")
+                continue
             cell = f"{statistics.median(values):{form}}"
             if len(values) > 1:
                 cell += f" [{min(values):{form}}-{max(values):{form}}]"
