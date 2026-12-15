@@ -207,6 +207,9 @@
        with 8 workers; in one process on 2 MiB objects loose files are slightly ahead.
     2. Random reads: about 20-25 us of overhead per warm read (4 KiB range: 26 us against 2-6);
        cold 100 KB objects 0.36 ms against 0.29 for loose files.
+    3. Ingest, after the reads: no proper run yet (`--suite ingest parts`). First look: in single
+       runs, 8 threads were slower than 1 on 100 KB objects (233 against 356 MiB/s), and 8
+       threads reached 602 MiB/s on 2 MiB objects against about 2,300 for loose files.
   - **Harness:** `benchmarks/` (dev-only). `run.py --help` describes the suites; data and
     results live under `/scratch` in `blobhoard-bench` (sources kept, stores deleted). The
     preliminary read-only run, about 20 minutes:
