@@ -29,6 +29,9 @@ from loader_probes import content  # noqa: E402 (needs the importorskip above)
 from loader_probes import digest_hex  # noqa: E402 (needs the importorskip above)
 from loader_probes import rank_items  # noqa: E402 (needs the importorskip above)
 
+# Loaders here may have more workers than a small machine has CPUs; only speed would suffer.
+pytestmark = pytest.mark.filterwarnings("ignore:This DataLoader will create:UserWarning")
+
 START_METHODS = ["fork", "spawn", "forkserver"]
 N = 300
 

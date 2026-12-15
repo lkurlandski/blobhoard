@@ -17,6 +17,7 @@ import re
 import signal
 import sys
 import tarfile
+import threading
 from collections.abc import Callable
 from collections.abc import Generator
 from collections.abc import Iterator
@@ -198,6 +199,33 @@ def _ref(store: Store, args: argparse.Namespace) -> Ref:
 
 
 @contextlib.contextmanager
+def _held_signals() -> Generator[Callable[[], None]]:
+    """
+    Hold back SIGTERM and SIGINT until the block ends or calls the function it is given. One
+    arriving between taking the writer lock and entering the writer's `with` block would
+    otherwise end the program with the lock left behind.
+    """
+    held: list[int] = []
+    handlers = {}
+
+    def release() -> None:
+        while handlers:
+            signal.signal(*handlers.popitem())
+        while held:
+            signal.raise_signal(held.pop())
+
+    # NOTE: blocking the signals (pthread_sigmask) does not work: they would be delivered to one
+    # of NumPy's threads, and Python would still run the handler in the main thread at once.
+    if threading.current_thread() is threading.main_thread():  # others cannot set handlers
+        for number in (signal.SIGTERM, signal.SIGINT):
+            handlers[number] = signal.signal(number, lambda n, _: held.append(n))
+    try:
+        yield release
+    finally:
+        release()
+
+
+@contextlib.contextmanager
 def _writer(
     store: Store,
     args: argparse.Namespace,
@@ -211,18 +239,18 @@ def _writer(
     """
     A writer that commits when the block succeeds; takes over a lock if `--break-lock` is given.
     """
-    try:
-        writer = store.writer(
+    with (
+        _held_signals() as release,
+        store.writer(
             on_conflict=on_conflict,
             compress=compress,
             expected_bytes=expected_bytes,
             commit_every=commit_every,
             break_stale_lock=args.break_lock,
             message=message,
-        )
-    except LockedError as e:
-        raise _CommandError(str(e).replace("pass break_stale_lock=True", "use --break-lock")) from e
-    with writer:
+        ) as writer,
+    ):
+        release()
         yield writer
 
 
@@ -912,7 +940,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 128 + signal.SIGPIPE
     except (_CommandError, BlobhoardError, OSError, ValueError, RuntimeError) as e:
-        _note(f"blobhoard: error: {e}")
+        message = str(e)
+        if isinstance(e, LockedError):
+            message = message.replace("pass break_stale_lock=True", "use --break-lock")
+        _note(f"blobhoard: error: {message}")
         return 1
     return status
 

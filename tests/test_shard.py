@@ -380,7 +380,10 @@ def test_unzip_lists_every_entry_and_extracts_raw_ones(conformance_shard: Path):
 @pytest.mark.parametrize("tool", ["bsdtar", "7z"])
 def test_tool_extracts_every_entry(conformance_shard: Path, tool: str):
     exe = _tool(tool)
-    for name, data in zip(_names(), _CONFORMANCE_OBJECTS, strict=True):
+    entries = list(zip(_names(), _CONFORMANCE_OBJECTS, strict=True))
+    if tool == "bsdtar" and b"libzstd/" not in _run(exe, "--version"):
+        entries = entries[2:]  # built without zstd: only the raw entries
+    for name, data in entries:
         if tool == "bsdtar":
             out = _run(exe, "-xOf", str(conformance_shard), name)
         else:

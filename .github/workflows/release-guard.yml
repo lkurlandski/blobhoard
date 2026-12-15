@@ -18,6 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          # The version ty checks for (pyproject.toml); newer ones lack backports.zstd.
+          python-version: "3.12"
       - run: uv sync --frozen
       - run: uv run --frozen ty check --config-file release/ty.toml
       - run: uv run --frozen pytest release/tests
