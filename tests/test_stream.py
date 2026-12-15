@@ -9,6 +9,7 @@ from __future__ import annotations
 import collections
 import json
 import multiprocessing
+import os
 import subprocess
 import sys
 import textwrap
@@ -408,6 +409,38 @@ def test_units_of_large_objects_are_read_one_by_one(store: Store, monkeypatch: p
         assert all(isinstance(i._data, bytes) for i in apart)
         stored = [i for i in apart if i._loc.stored_size == i.size]
         assert all(i.read() is i._data for i in stored)  # no copy
+
+
+def test_members_read_one_by_one_are_announced_first(store: Store, monkeypatch: pytest.MonkeyPatch):
+    calls: list[tuple[str, int, int]] = []
+    read = stream_module._shard.pread_exact
+
+    def announce(fd: int, offsets: list[int], sizes: list[int]) -> None:
+        calls.extend(("announce", o, n) for o, n in zip(offsets, sizes, strict=True))
+
+    def counting(fd: int, offset: int, size: int) -> bytes:
+        calls.append(("read", offset, size))
+        return read(fd, offset, size)
+
+    monkeypatch.setattr(stream_module, "_announce", announce)
+    monkeypatch.setattr(stream_module._shard, "pread_exact", counting)
+    monkeypatch.setattr(stream_module, "PREFETCH_THREADS", 1)  # one unit at a time
+    sel = store.select("label = 0").sample(30, seed=1)  # sparse: the gaps must not be announced
+    list(store.stream(sel))
+    assert {what for what, _, _ in calls} == {"read"}  # small objects: nothing to announce
+    calls.clear()
+    monkeypatch.setattr(stream_module, "ALONE", 1)
+    list(store.stream(sel))
+    announced = [(o, n) for what, o, n in calls if what == "announce"]
+    assert announced == [(o, n) for what, o, n in calls if what == "read"]
+    assert len(announced) == len(sel)
+    assert calls[0][0] == "announce"
+
+
+def test_streaming_works_without_posix_fadvise(store: Store, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delattr(os, "posix_fadvise", raising=False)
+    monkeypatch.setattr(stream_module, "ALONE", 1)
+    assert {i.digest: i.read() for i in store.stream()} == _expected(store)
 
 
 def test_a_selection_of_another_snapshot_is_refused(store: Store, tmp_path: Path):

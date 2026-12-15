@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import os
 import pickle
 import subprocess
@@ -536,7 +537,10 @@ def test_parallel_put_many_commits_every_n_bytes(tmp_path: Path):
     with s.writer(commit_every=100_000) as w:
         w.put_many(items, threads=4)
     s.refresh()
-    assert len(s.snapshots()) >= 6
+    # A commit is due after 10 objects and includes those in flight, at most two per thread.
+    counts = [snapshot.objects for snapshot in s.snapshots()]
+    assert counts[-1] == len(items)
+    assert all(after - before <= 10 + 2 * 4 for before, after in itertools.pairwise(counts))
     assert {k: s.get(k) for k in _contents(s)} == {k: bytes(c) for k, c, _ in items}  # ty: ignore[invalid-argument-type] - the sources are bytes
     assert s.verify("structure").ok
 

@@ -1,7 +1,7 @@
 # Milestone 7: first results on a parallel filesystem (dev-only)
 
-2026-12-15, on branch `cluster` from 772b9e6. One interactive allocation on one node. Library code
-was not changed. Host, user and site names are left out on purpose.
+2026-12-15, on branch `cluster` from 772b9e6. One interactive allocation on one node. Sections 1-5
+measure the library as it was; section 8 has what changed afterwards. Host, user and site names are left out on purpose.
 
 ## Summary
 
@@ -151,28 +151,55 @@ A profile of the ingest with one worker: **12.2 of 16.6 s in `fsync`**, SHA-256 
 writing 0.5 s. The shards (about 24) are filled side by side and then flushed one after another. The
 baselines are flushed at once, by one `syncfs`.
 
-## 6. Proposals (nothing is changed yet)
+## 6. Proposals and the user's answers (2026-12-15)
 
-1. **#79: keep the rule and add the announcement.** It is one system call per unit and the fastest
-   with one worker. First check that it does no harm on the local NVMe disk, and with 100 KB objects.
-   If it does, the choice is between one request (faster here) and the current rule (less CPU and
-   memory).
-2. **Ingest: start flushing shards before the end, or flush them in parallel.** The largest gain
-   found today, but ingest comes after the reads in your order.
-3. **Give the tar reader a fixed buffer** (for example 64 KiB). One argument, and it fixes the only
-   real defect among the four tests. The other three need their limits adjusted.
-4. **Before the overnight run:** fresh copies for cold random reads, received network bytes instead of
-   "disk/asked", and longer streams for 8 workers.
+1. **#79: keep the rule and announce the objects first.** Approved, if it does no harm on local NVMe
+   and with 100 KB objects. Implemented (#80); see section 8. The NVMe check is still to do.
+2. **Ingest: start flushing shards before the end, or flush them in parallel.** Stays in Milestone 7,
+   after the work on reading.
+3. **Give the tar reader a fixed buffer** of 64 KiB and correct the three other tests. Approved and
+   done: the suite passes on CephFS (535 passed, 9 skipped).
+4. **Before the overnight run** (not discussed yet): fresh copies for cold random reads, received
+   network bytes instead of "disk/asked", and longer streams for 8 workers.
 
 ## 7. Open
 
 - Two nodes: locking, links, and a commit read from another node.
 - Random reads against the baselines: not run here, for the reason in section 3.
 - Lustre and GPFS: CephFS says nothing certain about either.
-- 100 KB objects on CephFS.
+- #80 on the workstation's NVMe disk.
+
+## 8. The hint as implemented (#80)
+
+Section 4 announced a whole unit with one call. The library announces **each object** instead:
+
+- Linux may cut one call off at the read-ahead size. On this node's local disk, a call for 64 MiB
+  fetched 4 MiB, while 16 calls of 4 MiB fetched all 64. CephFS has no such limit.
+- A call for the whole unit would also fetch the unselected gaps of a sparse selection.
+
+Fresh copies, interleaved; median and range in MiB/s. "Wins" compares with no hint in the same
+repetition.
+
+| Dataset | Workers | Runs | No hint | Per object (library) | Wins | Per unit |
+|---|---|---|---|---|---|---|
+| `large` | 1 | 7 | 1960 [1753-2173] | **3607** [2537-4276] | 7 of 7 | 4249 [3645-4950] |
+| `large` | 8 | 7 | 8814 [7360-12318] | 9988 [7829-12128] | 4 of 7 | 10648 [6847-13101] |
+| 100 KB | 1 | 9 | 3033 [2532-4191] | 3407 [2139-4326] | 4 of 9 | |
+| 100 KB | 8 | 9 | 8249 [4433-10065] | 8270 [5484-10274] | 6 of 9 | |
+
+- CPU time is unchanged (1.20 against 1.15 s on `large`, 1 worker).
+- 100 KB objects are read with one request and never announced, so those two columns run the same
+  reads: their differences show the noise.
+- One run each of the baselines with 100 KB objects (3.9 GB): loose files 12 MiB/s with 1 worker and
+  199 with 8, WebDataset 500 and 2538.
+
+To check on the workstation (`repeated` is enough, a local disk has no servers that cache):
+`uv run --group benchmarks python benchmarks/units.py --root <root> --condition repeated
+--repetitions 7 --workers 0 1 8 --variant library unannounced`
 
 ## Harness changes on this branch
 
 - `benchmarks/measure.py`: the environment record crashed on ARM. It also records how many CPUs the
   job may use, and leaves out mount options that identify the site.
-- `benchmarks/units.py`: the comparison of section 4.
+- `benchmarks/units.py`: the comparisons of sections 4 and 8. Section 4 calls "current" what is
+  now `unannounced`, and "announced" what is now `unit-announced`.

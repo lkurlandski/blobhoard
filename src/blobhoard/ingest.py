@@ -333,7 +333,9 @@ def _tar_members(path: Path, meta_fn: MetaFn | None) -> Iterator[_Item]:
     """
     (key, content, metadata) of the regular members of one tar file, in file order.
     """
-    with path.open("rb") as f:
+    # NOTE: by default the buffer is as large as the file system's preferred block, 4 MiB on some
+    # parallel file systems, and that much would be read to get the header of a skipped member.
+    with path.open("rb", buffering=1 << 16) as f:
         magic = f.read(6)
         f.seek(0)
         stream: BinaryIO = f

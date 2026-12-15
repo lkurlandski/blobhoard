@@ -205,14 +205,14 @@
        accepted for now). 2 MiB objects with 8 workers: 4.7 -> 3.3 GB
        peak, half the CPU, about 19% faster. The rest (4.7 GB peak
        with 100 KB objects, 0.4-0.5 s to the first item) is not worth added complexity (user).
-       **Checked on a cluster (CephFS) on 2026-12-15, waiting for the user's review**
-       (`agent/notes/m7-cluster-results.md`, branch `cluster`): #79 is slower than one request
-       per unit with one process there, and equal with 8 workers. Announcing the unit with
-       `posix_fadvise` first was fastest with one worker; proposed, not implemented. The note
-       also covers the test suite on CephFS, cold reads and slow ingest (`fsync`).
+       **Checked on a cluster (CephFS) on 2026-12-15** (`agent/notes/m7-cluster-results.md`,
+       branch `cluster`): the rule of #79 was slow there with one worker, so objects are now
+       announced to the kernel first (#80). **To do before merging `cluster` into `dev`:** check
+       #80 on the workstation's NVMe disk (command in the note, section 8).
     2. Random reads: about 20-25 us of overhead per warm read (4 KiB range: 26 us against 2-6);
        cold 100 KB objects 0.36 ms against 0.29 for loose files.
-    3. Ingest, after the reads: no proper run yet (`--suite ingest parts`). First look: in single
+    3. Ingest, after the reads but still in this milestone (user). On CephFS most of its time is
+       `fsync` of one shard after another. No proper run yet (`--suite ingest parts`). First look: in single
        runs, 8 threads were slower than 1 on 100 KB objects (233 against 356 MiB/s), and 8
        threads reached 602 MiB/s on 2 MiB objects against about 2,300 for loose files.
   - **Harness:** `benchmarks/` (dev-only). `run.py --help` describes the suites; data and

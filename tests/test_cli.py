@@ -351,7 +351,9 @@ def test_reading_commands_use_flat_memory(tmp_path: Path):
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        assert peak < 28 * MiB, args
+        # Below the 48 MiB object, with room for file buffers of the file system's preferred
+        # block size (4 MiB on some parallel file systems).
+        assert peak < 32 * MiB, args
     assert (tmp_path / "range").read_bytes() == s.read("zstd", 1, 47 * MiB)
     with tarfile.open(tmp_path / "out.tar") as tar:
         member = tar.extractfile("zstd")

@@ -278,7 +278,8 @@ The idea is to **shuffle the read plan, not the data**, over a randomly laid-out
 5. *Read.* Each worker prefetches upcoming units with 4 threads, bounded by `prefetch_bytes`
    (256 MiB). A unit of small objects is one request, and its objects are slices of that buffer;
    objects of 1 MiB or more on average are read one after another into a buffer each, which
-   saves a copy and is freed with its item (#79). Objects stored in more than
+   saves a copy and is freed with its item (#79). The kernel is told about all of them first
+   (`posix_fadvise`), so that it fetches the next ones during each read (#80). Objects stored in more than
    64 MiB are never prefetched and are read when used (`Item.read`/`Item.open`). Mixing a window
    needs the whole window resident, so memory is about `window` units plus `prefetch_bytes`:
    ~512 MiB per worker at the defaults (`window=4`, #55); users raise `window` for more mixing.

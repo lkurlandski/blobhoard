@@ -14,7 +14,8 @@ batch. The planner works on **units**, the selected objects of one chunk:
    operations never wait on a rank that ran out.
 3. *Read.* A few threads prefetch upcoming units within `prefetch_bytes`. A unit of small
    objects is read with one request (plus one per gap above 1 MiB in sparse units) and its items
-   are slices of that buffer; objects of 1 MiB or more on average are read one after another.
+   are slices of that buffer; objects of 1 MiB or more on average are read one after another,
+   after telling the kernel about all of them, so it can fetch the next ones meanwhile.
    Objects larger than 64 MiB are never prefetched: they are read when used.
 4. *Resume.* The order is a pure function of (selection, shuffle, window, seed, epoch, rank,
    world_size, num_workers, uneven). The state is that plus the number of items the rank
@@ -753,6 +754,8 @@ class Stream(Iterable[Item]):
         # Small objects stay in one request: many short reads per unit measured a third slower.
         alone = small.any() and locs["stored_size"][small].mean() >= ALONE
         data: list[bytes | memoryview | None] = [None] * len(locs)
+        if alone:
+            _announce(shard.fd, starts[small].tolist(), locs["stored_size"][small].tolist())
         run: list[int] = []
 
         def flush() -> None:
@@ -801,6 +804,21 @@ class Stream(Iterable[Item]):
             data=data,
             columns=columns,
         )
+
+
+def _announce(fd: int, offsets: list[int], sizes: list[int]) -> None:
+    """
+    Tell the kernel which ranges of a file will be read soon, so that it starts fetching them.
+
+    Reads that follow one another otherwise wait for a round trip each, which is slow on network
+    file systems.
+    """
+    if not hasattr(os, "posix_fadvise"):  # macOS
+        return
+    # NOTE: one call per range, not one for all: Linux may cut a call off at the device's
+    # read-ahead size (a few MiB), and the gaps between the ranges are not wanted.
+    for offset, size in zip(offsets, sizes, strict=True):
+        os.posix_fadvise(fd, offset, size, os.POSIX_FADV_WILLNEED)
 
 
 class _Prefetcher:

@@ -1,7 +1,11 @@
 """
-Decision #79 on a parallel filesystem: members of a unit read one by one (the current rule)
-against one request per unit, with loose files and WebDataset for comparison. "announced" is the
-current rule after one `posix_fadvise(WILLNEED)` for the whole unit.
+How to read the members of a unit (decisions #79, #80), with loose files and WebDataset for
+comparison:
+
+    library         one by one if they are large, after a read-ahead hint for each
+    unannounced     the same without hints
+    unit-announced  the same with one hint for the whole unit
+    one-request     always the whole unit at once
 
     python benchmarks/units.py --root <directory> --scale 0.1 --repetitions 5
 
@@ -10,7 +14,7 @@ measurement therefore reads a copy of the store that was written just before and
 the servers have not cached it either. `repeated` reads one copy again and again.
 
 Every measurement is a fresh process. Within a repetition the cases run in random order and use
-the same seed, so both rules read the same objects in the same order.
+the same seed, so all rules read the same objects in the same order.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from pathlib import Path
 
 import blobhoard.stream
 import measure
+from data import DATASETS
 from data import prepare
 from run import shard_size
 from systems import SYSTEMS
@@ -36,33 +41,22 @@ from systems import Stored
 MiB = 1 << 20
 WARM_UP = 0.25  # of the bytes, left out of the second throughput
 VARIANTS = {
-    "current": ("blobhoard", blobhoard.stream.ALONE),
+    "library": ("blobhoard", blobhoard.stream.ALONE),
+    "unannounced": ("blobhoard", blobhoard.stream.ALONE),
+    "unit-announced": ("blobhoard", blobhoard.stream.ALONE),
     "one-request": ("blobhoard", 1 << 62),
-    "announced": ("blobhoard", blobhoard.stream.ALONE),
     "files": ("files", 0),
     "webdataset": ("webdataset", 0),
 }
 
 
-def announce_units() -> None:
+def announce_units(fd: int, offsets: list[int], sizes: list[int]) -> None:
     """
-    Make the current rule tell the kernel about a whole unit before reading its members.
+    One hint from the first to the last member, instead of one per member.
     """
-    fetch = blobhoard.stream.Stream._fetch
-
-    def announced(self, request):
-        view = self._selection._view
-        index = view.indexes[request.index]
-        locs = index.locations[
-            self._selection._rows_at(request.positions) - view.row_bases[request.index]
-        ]
-        shard = self._store._open_shard(view, index.shards[int(locs["shard"][0])].path)
-        start = int(locs["data_offset"][0])
-        end = int(locs["data_offset"][-1]) + int(locs["stored_size"][-1])
-        os.posix_fadvise(shard.fd, start, end - start, os.POSIX_FADV_WILLNEED)
-        return fetch(self, request)
-
-    blobhoard.stream.Stream._fetch = announced
+    if offsets:
+        span = offsets[-1] + sizes[-1] - offsets[0]
+        os.posix_fadvise(fd, offsets[0], span, os.POSIX_FADV_WILLNEED)
 
 
 def received_bytes() -> int:
@@ -80,8 +74,10 @@ def stream(variant: str, stored: Stored, workers: int, seed: int) -> dict[str, o
     name, alone = VARIANTS[variant]
     # Loader workers are forked, so they inherit the patched value.
     blobhoard.stream.ALONE = alone  # ty: ignore[invalid-assignment] - a constant, varied on purpose
-    if variant == "announced":
-        announce_units()
+    if variant == "unannounced":
+        blobhoard.stream._announce = lambda fd, offsets, sizes: None  # ty: ignore[invalid-assignment] - patched on purpose
+    elif variant == "unit-announced":
+        blobhoard.stream._announce = announce_units  # ty: ignore[invalid-assignment] - patched on purpose
     system = SYSTEMS[name]()
     measure.drop_cache(stored.path)
     count = total = 0
@@ -122,6 +118,7 @@ def copy_store(source: Path, target: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--dataset", choices=DATASETS, default="large")
     parser.add_argument("--scale", type=float, default=0.1)
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--workers", type=int, nargs="+", default=[0, 1, 8])
@@ -135,10 +132,10 @@ def main() -> None:
         print(json.dumps(stream(variant, stored, workers, seed)))
         return
 
-    work = args.root.resolve(strict=True) / "alone"
-    work.mkdir(exist_ok=True)
-    source = prepare("large", args.root / "sources", scale=args.scale)
-    for name in ("blobhoard", "files", "webdataset"):
+    work = args.root.resolve(strict=True) / "units" / f"{args.dataset}-{args.scale:g}"
+    work.mkdir(parents=True, exist_ok=True)
+    source = prepare(args.dataset, args.root / "sources", scale=args.scale)
+    for name in {VARIANTS[v][0] for v in args.variant}:
         if not (work / name).exists():
             SYSTEMS[name]().ingest(source, work / name, workers=8, shard_size=shard_size(source))
     measure.flush(work)

@@ -228,7 +228,7 @@ def _write_and_read_peaks(path: Path, obj: SyntheticObject, compress: bool) -> t
     sha = hashlib.sha256()
 
     def read() -> None:
-        with path.open("rb") as f:
+        with path.open("rb", buffering=0) as f:  # a buffer can be 4 MiB on parallel file systems
             for piece in _shard.iter_object(f.fileno(), _location(entry), block_size=4 * MiB):
                 sha.update(piece)
 
