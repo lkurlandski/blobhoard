@@ -62,6 +62,6 @@ sources.
 | stored | loose files | 3912 (3628-4196) | 41 |
 
 At 5% (4.2 GB, 3 runs), blobhoard reached 5150 shuffled and 5237 stored, loose files 4683 and 4368.
-Not explained yet: blobhoard's CPU time grew faster than the data. One of the three stored runs at 5%
+Explained in `m7-streaming-cpu.md`. Blobhoard's CPU time grew faster than the data. One of the three stored runs at 5%
 shows the same without more data: 20.2 s of CPU instead of 4.5-5.0, and 2570 instead of about 5250 MiB/s.
 The machine's load was higher during the 42 GB run (10-23 against 3-6 before each case).

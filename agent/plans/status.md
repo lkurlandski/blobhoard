@@ -218,9 +218,10 @@
        objects down; grouping them into larger tasks is rejected as too much code for the gain
        (#82). **Still open:** flushing shards in parallel at commit, to be tried on the cluster
        and dropped without a clear gain.
-    4. **To look at next:** on 42 GB of `large` with 8 workers, blobhoard streamed in stored order
-       no faster than loose files (3768 against 3912 MiB/s, 2 runs, ranges overlap) and used
-       far more CPU (209 against 41 s); see the end of `m7-ingest.md`.
+    4. CPU time of streaming with 8 workers: explained on 2026-12-15
+       (`agent/notes/m7-streaming-cpu.md`). It is kernel time that bare reads with as many readers
+       cost too, on this machine; no change to the library. On 21 GB, blobhoard is 7-9% faster
+       than loose files (5 runs).
   - **Harness:** `benchmarks/` (dev-only). `run.py --help` describes the suites; data and
     results live under `/scratch` in `blobhoard-bench` (sources kept, stores deleted). The
     preliminary read-only run, about 20 minutes:
