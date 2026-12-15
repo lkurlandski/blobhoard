@@ -189,6 +189,15 @@
   - Tests: `tests/test_cli.py` (83), 7 new in `test_select.py`. The program is also run as a
     process: pipes, closed pipes, a pseudo-terminal, SIGTERM/SIGINT during an ingest.
   - Not done: no progress output during long ingests.
+  - First CI run of the library (ec975f2) failed; fixed in ec02cd2: the CLI could leave the lock
+    behind when a signal arrived while a writing command started, PyTorch's warning about more
+    workers than CPUs, ty needs Python 3.12 in CI, and a `bsdtar` that cannot read zstd entries.
+    At ec02cd2 the guard, lint, build and Linux 3.12-3.14 pass. **To check: the macOS job** of CI
+    run 49566516876 (`gh run view 49566516876`) was still queued. It tests the `bsdtar` fix, which
+    assumes that macOS's `bsdtar` is built without zstd; if it passes, say so in FORMAT.md 5.7.
+- **Milestone 7 (benchmarks): scoped 2026-12-15; starts in a new session; no code yet.** Scope
+  and answers: `agent/notes/m7-scope-and-questions.md` (read section 6 first). #74-#78
+  accepted. Next: section 5, step 1.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
