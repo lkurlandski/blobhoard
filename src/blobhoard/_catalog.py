@@ -15,10 +15,12 @@ writes a compact file with its b-trees in order.
 from __future__ import annotations
 
 import heapq
+import itertools
 import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import urllib.parse
 from collections.abc import Iterable
@@ -525,6 +527,39 @@ def _mentioned(db: sqlite3.Connection, keys: Sequence[str]) -> set[str]:
     return {str(k) for (k,) in rows}
 
 
+def _first(row: tuple[str, bytes, tuple[MetaValue, ...]]) -> str:
+    return row[0]
+
+
+def _after_prefix(prefix: str) -> str:
+    """
+    The smallest string greater than every key that starts with `prefix`. Code point order is
+    also SQLite's order (bytes of UTF-8).
+    """
+    stem = prefix.rstrip(chr(sys.maxunicode))
+    if not stem:
+        # No string follows these; a key never reaches this length.
+        return chr(sys.maxunicode) * (MAX_KEY_BYTES + 1)
+    code = ord(stem[-1]) + 1
+    return stem[:-1] + chr(0xE000 if code == 0xD800 else code)  # surrogates are not characters
+
+
+def _starts_with(
+    prefix: str, params: Sequence[MetaValue] | Mapping[str, MetaValue]
+) -> tuple[str, Sequence[MetaValue] | Mapping[str, MetaValue]]:
+    """
+    The SQL condition that a key starts with `prefix`, as a range of keys, and `params` with the
+    range's bounds added. Placeholders follow the style of `params`: the two cannot be mixed.
+    """
+    end = _after_prefix(prefix)
+    if isinstance(params, Mapping):
+        named: dict[str, MetaValue] = {str(name): value for name, value in params.items()}
+        named["blobhoard_start"] = prefix
+        named["blobhoard_end"] = end
+        return "key >= :blobhoard_start AND key < :blobhoard_end", named
+    return "key >= ? AND key < ?", [*params, prefix, end]
+
+
 class Catalogs:
     """
     The catalog files of one snapshot, combined newest-wins. Thread-safe.
@@ -626,11 +661,13 @@ class Catalogs:
         params: Sequence[MetaValue] | Mapping[str, MetaValue],
         *,
         keys: Iterable[str] | None = None,
+        prefix: str | None = None,
         columns: Sequence[str] = (),
+        ordered: bool = False,
     ) -> Iterator[tuple[str, bytes, tuple[MetaValue, ...]]]:
         """
         (key, digest, values of `columns`) of every record of the snapshot (newest wins) that
-        matches `where` and, if given, is one of `keys`. Not in any particular order.
+        matches `where` and, if given, is one of `keys` and starts with `prefix`.
 
         The fragment sees `key`, `size` and every schema column (NULL in files that lack it).
         Each file is queried on its own read-only connection; a match from an older file counts
@@ -639,8 +676,11 @@ class Catalogs:
         Args:
             where: An SQL expression, or None for every record.
             params: Values bound to the fragment's placeholders (never interpolated).
-            keys: Restrict the result to these keys.
+            keys: Restrict the result to these keys (not with `ordered`).
+            prefix: Restrict the result to keys starting with this; reads only that range.
             columns: Schema columns (or "key", "size") whose values to return.
+            ordered: Yield records in key order (by code point); otherwise in no particular
+                order.
 
         Raises:
             ValueError: The fragment is not valid SQL for this schema.
@@ -651,12 +691,29 @@ class Catalogs:
             if name not in (*names, "key", "size"):
                 raise ValueError(f"Unknown column {name!r}; the schema has {names}.")
         wanted = sorted(set(keys)) if keys is not None else None
-        files = [_File(self.root / p, self.schema) for p in self.paths]
+        # NOTE: ordered results read all files at once, and looking up one file's keys in another
+        # reuses the temporary key table that a query restricted to `keys` is still reading.
+        assert wanted is None or not ordered
+        files: list[_File] = []
         try:
-            for i, f in enumerate(files):
-                yield from self._query_file(
-                    f, files[i + 1 :], where=where, params=params, wanted=wanted, columns=columns
+            files.extend(_File(self.root / p, self.schema) for p in self.paths)
+            parts = [
+                self._query_file(
+                    f,
+                    files[i + 1 :],
+                    where=where,
+                    params=params,
+                    wanted=wanted,
+                    prefix=prefix,
+                    columns=columns,
+                    ordered=ordered,
                 )
+                for i, f in enumerate(files)
+            ]
+            if ordered:
+                yield from heapq.merge(*parts, key=_first)
+            else:
+                yield from itertools.chain.from_iterable(parts)
         finally:
             for f in files:
                 f.db.close()
@@ -669,7 +726,9 @@ class Catalogs:
         where: str | None,
         params: Sequence[MetaValue] | Mapping[str, MetaValue],
         wanted: Sequence[str] | None,
+        prefix: str | None,
         columns: Sequence[str],
+        ordered: bool,
     ) -> Iterator[tuple[str, bytes, tuple[MetaValue, ...]]]:
         present = {c.name for c in f.present}
         projected = ", ".join(
@@ -684,15 +743,28 @@ class Catalogs:
         if wanted is not None:
             _fill_temp(f.db, wanted)
             conditions.append("key IN (SELECT key FROM temp.blobhoard_keys)")
+        if prefix is not None:
+            condition, params = _starts_with(prefix, params)
+            conditions.append(condition)
         outputs = "".join(f", {_quote(c)}" for c in columns)
         sql = f"SELECT key, digest{outputs} FROM ({inner})"  # noqa: S608 - see above
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
-        try:
-            cursor = f.db.execute(sql, params)
-        except sqlite3.Error as e:
-            raise ValueError(f"Invalid selection {where!r}: {e}") from None
-        while batch := cursor.fetchmany(QUERY_BATCH):
+        if ordered:
+            sql += " ORDER BY key"
+        cursor = None
+        while True:
+            try:
+                cursor = cursor or f.db.execute(sql, params)
+                batch = cursor.fetchmany(QUERY_BATCH)
+            except sqlite3.Error as e:
+                # SQLite reports a damaged file as a plain DatabaseError; errors in the fragment
+                # (some appear only when a row is evaluated) are of its subclasses.
+                if type(e) is sqlite3.DatabaseError:
+                    raise FormatError(f"{f.path} is damaged: {e}") from None
+                raise ValueError(f"Invalid selection {where!r}: {e}") from None
+            if not batch:
+                return
             hidden: set[str] = set()
             if newer:
                 batch_keys = [str(row[0]) for row in batch]

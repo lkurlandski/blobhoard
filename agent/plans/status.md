@@ -177,10 +177,25 @@
   - Step 6 (docs) done: stub (`IngestSource`, `Writer.ingest(threads=)`), design.md 5.7.
     FORMAT.md needs nothing. Full suite 442 passed.
   - **Milestone 5 complete and approved (2026-12-14); committed on `dev` (not pushed).**
+- **Milestone 6 (CLI): done and approved, committed on `dev` 2026-12-15.** Scope, questions and
+  answers: `agent/notes/m6-scope-and-questions.md`. Decisions #68-#73 accepted (#70: no metadata
+  options for shell `ingest`).
+  - `Store.records` / `RecordInfo`; `_catalog.Catalogs.query(prefix=, ordered=)`.
+  - `cli.py`, `__main__.py`, `[project.scripts]`: `create`, `put`, `ingest`, `rm`, `ls`, `stat`,
+    `get`, `select`, `export`, `snapshots`, `verify`, `repair`, `optimize`, `gc`.
+  - Fixed on the way: `select` and `keys` on a collected snapshot raised `FileNotFoundError`, now
+    `SnapshotExpiredError` like `get`; a catalog page damaged below the header raised a raw
+    sqlite3 error in queries, now `FormatError`.
+  - Tests: `tests/test_cli.py` (83), 7 new in `test_select.py`. The program is also run as a
+    process: pipes, closed pipes, a pseudo-terminal, SIGTERM/SIGINT during an ingest.
+  - Not done: no progress output during long ingests.
+- **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
+  and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
   size is user-tunable, so the 64 MiB default is not a design risk; measure it later in the
   benchmark milestone. Not part of Milestone 1.
-- Nothing is pushed yet; `git push` always needs the user's approval.
+- `dev` was first pushed with library code on 2026-12-15 (through Milestone 6), with the user's
+  approval. Every further `git push` needs approval again.
 
 ## Where Phase 0 differs from the kickoff brief (user decisions)
 

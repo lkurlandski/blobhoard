@@ -26,6 +26,9 @@ dependencies = [
 [project.optional-dependencies]
 torch = ["torch>=2.4"]
 
+[project.scripts]
+blobhoard = "blobhoard.cli:run"
+
 [dependency-groups]
 dev = [
     "hypothesis>=6.100",

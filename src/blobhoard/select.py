@@ -687,10 +687,13 @@ def _run_select(
         parts.append(found)
         digests.clear()
 
-    for _, digest, _ in view.catalogs.query(where, params, keys=key_list):
-        digests.append(digest)
-        if len(digests) == BLOCK:
-            flush()
+    try:
+        for _, digest, _ in view.catalogs.query(where, params, keys=key_list):
+            digests.append(digest)
+            if len(digests) == BLOCK:
+                flush()
+    except FileNotFoundError as e:
+        raise store._missing_catalog(view, e) from None
     if digests:
         flush()
     rows = np.unique(np.concatenate([np.zeros(0, np.int64), *parts]))

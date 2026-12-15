@@ -19,6 +19,7 @@ from blobhoard.store import MetaValue
 from blobhoard.store import ObjectInfo
 from blobhoard.store import ObjectReader
 from blobhoard.store import Problem
+from blobhoard.store import RecordInfo
 from blobhoard.store import Ref
 from blobhoard.store import SnapshotInfo
 from blobhoard.store import Source
@@ -51,6 +52,7 @@ __all__ = [
     "ObjectInfo",
     "ObjectReader",
     "Problem",
+    "RecordInfo",
     "Ref",
     "Selection",
     "SelectionSpec",

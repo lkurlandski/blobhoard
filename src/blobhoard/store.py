@@ -51,6 +51,7 @@ from blobhoard import _zip
 from blobhoard import _zstd
 from blobhoard._catalog import MetaValue
 from blobhoard._catalog import Record
+from blobhoard._errors import BlobhoardError
 from blobhoard._errors import FormatError
 from blobhoard._errors import IntegrityError
 from blobhoard._errors import SnapshotExpiredError
@@ -72,6 +73,7 @@ __all__ = [
     "ObjectInfo",
     "ObjectReader",
     "Problem",
+    "RecordInfo",
     "Ref",
     "SnapshotInfo",
     "Source",
@@ -186,6 +188,20 @@ class ObjectInfo:
     """The key used for the lookup; None when looked up by digest."""
     meta: Mapping[str, MetaValue] | None
     """The record's metadata columns; None when looked up by digest."""
+
+
+@dataclass(frozen=True, slots=True)
+class RecordInfo:
+    """
+    One record: a key, the object it names and its metadata (see `Store.records`).
+    """
+
+    key: str
+    digest: Digest
+    size: int
+    """Original size of the object in bytes."""
+    meta: Mapping[str, MetaValue]
+    """Every schema column; None where the record has no value."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,8 +561,17 @@ class Store:
         try:
             return view.catalogs.lookup(key)
         except FileNotFoundError as e:
+            raise self._missing_catalog(view, e) from None
+
+    def _missing_catalog(self, view: View, e: FileNotFoundError) -> BlobhoardError:
+        """
+        The error to raise when a catalog file of `view` is gone.
+        """
+        try:
             self._check_expired(view)
-            raise FormatError(f"{e} The store is inconsistent (run verify).") from None
+        except SnapshotExpiredError as expired:
+            return expired
+        return FormatError(f"{e} The store is inconsistent (run verify).")
 
     def _locate(self, ref: Ref) -> tuple[View, bytes, Record | None, str, _shard.Location]:
         view = self._view
@@ -638,7 +663,63 @@ class Store:
         """
         All keys whose content is `digest` (more than one after deduplication), sorted.
         """
-        return self._view.catalogs.keys_for(bytes(digest))
+        view = self._view
+        try:
+            return view.catalogs.keys_for(bytes(digest))
+        except FileNotFoundError as e:
+            raise self._missing_catalog(view, e) from None
+
+    def records(
+        self,
+        where: str | None = None,
+        params: Sequence[MetaValue] | Mapping[str, MetaValue] = (),
+        *,
+        prefix: str | None = None,
+    ) -> Iterator[RecordInfo]:
+        """
+        List the records (keys) of the snapshot, in key order (by Unicode code point).
+
+        >>> for r in store.records("label = ?", (3,), prefix="train/"):
+        ...     print(r.key, r.size)
+
+        Records are streamed from the catalog: memory does not depend on their number, and the
+        objects themselves are not read. To read many objects, use `select` and `stream`, which
+        read them in an efficient order.
+
+        Args:
+            where: An SQL `WHERE` fragment over `key`, `size` and the schema columns, as for
+                `select`, but tested per record: a key whose content is also stored under a
+                matching key is not listed for that.
+            params: Values bound to the fragment's placeholders.
+            prefix: Only keys starting with this; the rest of the catalog is not read.
+
+        Raises:
+            ValueError: The fragment is not valid SQL for this schema. This and errors in
+                reading the catalog are raised while iterating.
+        """
+        if where is not None and not isinstance(where, str):
+            raise TypeError(f"where must be a str or None, got {type(where).__name__}.")
+        if isinstance(params, (str, bytes)):
+            raise TypeError("params must be a sequence or a mapping of values, not a str or bytes.")
+        return self._iter_records(self._view, where, params, prefix)
+
+    def _iter_records(
+        self,
+        view: View,
+        where: str | None,
+        params: Sequence[MetaValue] | Mapping[str, MetaValue],
+        prefix: str | None,
+    ) -> Iterator[RecordInfo]:
+        names = [c.name for c in view.manifest.schema]
+        try:
+            for key, digest, (size, *values) in view.catalogs.query(
+                where, params, prefix=prefix, columns=("size", *names), ordered=True
+            ):
+                assert isinstance(size, int)
+                meta = dict(zip(names, values, strict=True))
+                yield RecordInfo(key, Digest(digest), size, meta)
+        except FileNotFoundError as e:
+            raise self._missing_catalog(view, e) from None
 
     ############################################################################
     # Selection and streaming

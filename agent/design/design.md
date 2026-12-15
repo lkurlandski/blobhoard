@@ -445,8 +445,8 @@ stores, resumable and idempotent; random physical layout and `reshuffle`; snapsh
 automatic index/catalog merging, `optimize`, compaction and garbage collection; `verify` at three
 levels and index rebuild; a framework-agnostic stream with rank/worker partitioning, chunk
 shuffle or exact shuffle, bounded memory and exact resume; PyTorch iterable and map-style
-adapters (optional extra); a thin CLI (`ls`, `stat`, `get`, `put`, `ingest`, `select`,
-`verify`, `optimize`, `gc`, `snapshots`, `export`).
+adapters (optional extra); listing of records; a thin CLI (`create`, `put`, `ingest`, `rm`,
+`ls`, `stat`, `get`, `select`, `export`, `snapshots`, `verify`, `repair`, `optimize`, `gc`).
 
 **Later.** zstd dictionaries; a second container; O_DIRECT and GPU direct-storage reads; parallel
 decompression of one object; elastic resume onto a different world size; JAX/Grain adapter;
@@ -477,7 +477,7 @@ than zstd; lookups by hashes other than SHA-256 (store them as metadata).
 | `_view.py` | one open snapshot; tolerates damaged index files so verify and repair work |
 | `_maintain.py` | merge policy, `optimize`, `reshuffle`, compaction, GC |
 | `_verify.py` | verification, `repair` (index rebuild) |
-| `cli.py` | `argparse` front end over the public API |
+| `cli.py` | `argparse` front end over the public API; the `blobhoard` program and `python -m blobhoard` (`__main__.py`) |
 | `torch.py` | PyTorch adapters (imported only when used) |
 
 ### 8.2 Dependencies (#21)
@@ -506,9 +506,12 @@ Each milestone ends with its tests passing and is usable on its own.
 4. **Selection and streaming.** `select`, `split`, `sample`, saved selections; `Stream` with
    planning, shuffle, partitioning, prefetch and resume, single process then multi-process.
 5. **Adapters and ingest.** PyTorch adapters, fork safety, `IngestSource`s, resumable ingest.
-6. **CLI and user documentation.** First release (including the simplified public design
-   explanation, #23).
+6. **CLI.** `Store.records` and the `blobhoard` command.
 7. **Benchmarks.** Section 10, on a local SSD and on a parallel filesystem.
+8. **Light optimization**, guided by the benchmarks.
+9. **Bug hunting and polishing.**
+10. **User documentation**, including the simplified public design explanation (#23).
+11. **Publishing.** First release; freezes format 1.0 (#73).
 
 ### 8.4 Testing
 

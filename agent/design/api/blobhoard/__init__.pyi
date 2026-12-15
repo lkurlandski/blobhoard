@@ -174,6 +174,16 @@ class Store:
     def meta(self, key: str, /) -> Mapping[str, MetaValue]: ...
     def keys(self, digest: Digest, /) -> list[str]:
         """All keys whose content is ``digest`` (more than one after deduplication)."""
+    def records(
+        self,
+        where: str | None = None,
+        params: Sequence[MetaValue] | Mapping[str, MetaValue] = (),
+        *,
+        prefix: str | None = None,
+    ) -> Iterator[RecordInfo]:
+        """List records in key order, streaming; ``where`` is tested per record (not per object
+        as in ``select``), and ``prefix`` reads only that range of keys.
+        """
 
     # Reading --------------------------------------------------------------------------------
 
@@ -322,6 +332,15 @@ class Store:
     def __exit__(
         self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None
     ) -> None: ...
+
+@dataclass(frozen=True, slots=True)
+class RecordInfo:
+    """One record, from ``Store.records``."""
+
+    key: str
+    digest: Digest
+    size: int
+    meta: Mapping[str, MetaValue]
 
 @dataclass(frozen=True, slots=True)
 class SnapshotInfo:

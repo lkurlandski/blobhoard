@@ -22,7 +22,10 @@ import blobhoard
 from blobhoard import Digest
 from blobhoard import FormatError
 from blobhoard import Selection
+from blobhoard import SnapshotExpiredError
 from blobhoard import Store
+from blobhoard import _catalog
+from blobhoard import _maintain
 
 SCHEMA = {"label": int, "score": float, "name": str, "blob": bytes}
 
@@ -173,6 +176,141 @@ def test_select_matches_a_model(
         want = {Digest.of(c) for c, lab in model.values() if lab == label}
         assert set(s.select("label = ?", (label,))) == want
     assert set(s.all()) == {Digest.of(c) for c, _ in model.values()}
+
+
+################################################################################
+# Listing records
+################################################################################
+
+
+def test_records_are_listed_in_key_order_with_their_metadata(tmp_path: Path):
+    s = blobhoard.create(tmp_path / "s", schema={"label": int, "name": str})
+    with s.writer() as w:
+        w.put(b"two", key="b", meta={"label": 2})
+        w.put(b"one", key="a", meta={"label": 1, "name": "x"})
+        w.put(b"one", key="c")
+    s.refresh()
+    records = list(s.records())
+    assert [(r.key, r.size, dict(r.meta)) for r in records] == [
+        ("a", 3, {"label": 1, "name": "x"}),
+        ("b", 3, {"label": 2, "name": None}),
+        ("c", 3, {"label": None, "name": None}),
+    ]
+    assert records[0].digest == Digest.of(b"one")
+    # Filters apply to records, not to objects: "c" shares the content of "a".
+    assert [r.key for r in s.records("label = 1")] == ["a"]
+
+
+def test_records_rejects_bad_input(store: Store):
+    with pytest.raises(ValueError, match="Invalid selection"):
+        next(store.records("no_such_column = 1"))
+    with pytest.raises(ValueError, match="Invalid selection"):
+        list(store.records("abs(-9223372036854775807 - 1) = label"))  # fails on evaluation
+    with pytest.raises(TypeError, match="not a str"):
+        store.records("label = ?", "1")
+
+
+def test_records_with_prefix_and_either_parameter_style(store: Store):
+    want = [f"k01{i}" for i in range(10) if (10 + i) % 4 == 1]
+    assert [r.key for r in store.records("label = ?", (1,), prefix="k01")] == want
+    assert [r.key for r in store.records("label = :l", {"l": 1}, prefix="k01")] == want
+    assert [r.key for r in store.records("label = 1 -- comment", prefix="k01")] == want
+
+
+def test_a_prefix_is_read_as_a_key_range(store: Store):
+    db = store._view.catalogs._open()[0].db
+    statements: list[str] = []
+    db.set_trace_callback(statements.append)
+    catalogs = store._view.catalogs
+    files = catalogs._open()
+    list(
+        catalogs._query_file(
+            files[0],
+            [],
+            where=None,
+            params=(),
+            wanted=None,
+            prefix="k01",
+            columns=("size",),
+            ordered=True,
+        )
+    )
+    db.set_trace_callback(None)
+    plan = " ".join(str(row[3]) for row in db.execute(f"EXPLAIN QUERY PLAN {statements[-1]}"))
+    assert "SEARCH" in plan
+    assert "TEMP B-TREE" not in plan  # already in key order
+
+
+_KEYS = st.text(st.sampled_from("a/b%_\ud7ff\ue000\U0010ffff"), min_size=1, max_size=4)
+
+
+@settings(max_examples=40, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    commits=st.lists(st.lists(st.tuples(_KEYS, st.integers(0, 2)), max_size=12), max_size=4),
+    prefix=st.one_of(st.just(""), _KEYS),
+)
+def test_records_match_a_model(
+    tmp_path_factory: pytest.TempPathFactory, commits: list[list[tuple[str, int]]], prefix: str
+):
+    s = blobhoard.create(tmp_path_factory.mktemp("model") / "s", schema={"label": int})
+    model: dict[str, tuple[bytes, int]] = {}
+    # Small catalogs would be merged at commit, and one file has nothing to combine.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_maintain, "merge_catalogs_if_due", lambda root, catalogs, schema: catalogs)
+        patch.setattr(_catalog, "QUERY_BATCH", 2)
+        for ops in commits:
+            with s.writer(on_conflict="replace") as w:
+                for key, label in ops:
+                    if label == 0 and key in model:
+                        w.delete(key)
+                        del model[key]
+                    else:
+                        content = f"{key} {label}".encode()
+                        w.put(content, key=key, meta={"label": label})
+                        model[key] = (content, label)
+        s.refresh()
+        for label in (None, 1):
+            where = None if label is None else "label = :label"
+            found = s.records(where, {} if label is None else {"label": label}, prefix=prefix)
+            want = [
+                (key, Digest.of(content), len(content), {"label": lab})
+                for key, (content, lab) in sorted(model.items())
+                if key.startswith(prefix) and label in (None, lab)
+            ]
+            assert [(r.key, r.digest, r.size, dict(r.meta)) for r in found] == want
+
+
+def test_catalog_queries_of_a_collected_snapshot_say_it_expired(store: Store):
+    digest = store.stat("k000").digest
+    with store.writer() as w:
+        w.delete("k001")
+        w.optimize()
+        w.gc(keep_snapshots=1, keep_for_seconds=0)
+    old = store
+    old._view.catalogs.close()  # files already open stay readable after they are deleted
+    with pytest.raises(SnapshotExpiredError):
+        list(old.records())
+    with pytest.raises(SnapshotExpiredError):
+        old.select("label = 1")
+    with pytest.raises(SnapshotExpiredError):
+        old.keys(digest)
+
+
+def test_a_damaged_catalog_page_is_a_format_error(tmp_path: Path):
+    s = blobhoard.create(tmp_path / "s")
+    with s.writer() as w:
+        for i in range(2000):
+            w.put(b"%d" % i, key=f"{i:04d}" + "p" * 200)
+    s.refresh()
+    (relpath,) = s._view.manifest.catalogs
+    path = Path(s.path) / relpath
+    data = bytearray(path.read_bytes())
+    for page in range(2 * _catalog.PAGE_SIZE, len(data), _catalog.PAGE_SIZE):
+        data[page : page + 100] = b"\xff" * 100
+    path.chmod(0o644)
+    path.write_bytes(data)
+    with pytest.raises(FormatError, match="damaged"):
+        list(blobhoard.open(s.path).records())
 
 
 ################################################################################
