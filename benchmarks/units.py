@@ -1,0 +1,169 @@
+"""
+Decision #79 on a parallel filesystem: members of a unit read one by one (the current rule)
+against one request per unit, with loose files and WebDataset for comparison. "announced" is the
+current rule after one `posix_fadvise(WILLNEED)` for the whole unit.
+
+    python benchmarks/units.py --root <directory> --scale 0.1 --repetitions 5
+
+Dropping the page cache empties this node's cache only. With `--condition fresh` every
+measurement therefore reads a copy of the store that was written just before and never read, so
+the servers have not cached it either. `repeated` reads one copy again and again.
+
+Every measurement is a fresh process. Within a repetition the cases run in random order and use
+the same seed, so both rules read the same objects in the same order.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import blobhoard.stream
+import measure
+from data import prepare
+from run import shard_size
+from systems import SYSTEMS
+from systems import Stored
+
+MiB = 1 << 20
+WARM_UP = 0.25  # of the bytes, left out of the second throughput
+VARIANTS = {
+    "current": ("blobhoard", blobhoard.stream.ALONE),
+    "one-request": ("blobhoard", 1 << 62),
+    "announced": ("blobhoard", blobhoard.stream.ALONE),
+    "files": ("files", 0),
+    "webdataset": ("webdataset", 0),
+}
+
+
+def announce_units() -> None:
+    """
+    Make the current rule tell the kernel about a whole unit before reading its members.
+    """
+    fetch = blobhoard.stream.Stream._fetch
+
+    def announced(self, request):
+        view = self._selection._view
+        index = view.indexes[request.index]
+        locs = index.locations[
+            self._selection._rows_at(request.positions) - view.row_bases[request.index]
+        ]
+        shard = self._store._open_shard(view, index.shards[int(locs["shard"][0])].path)
+        start = int(locs["data_offset"][0])
+        end = int(locs["data_offset"][-1]) + int(locs["stored_size"][-1])
+        os.posix_fadvise(shard.fd, start, end - start, os.POSIX_FADV_WILLNEED)
+        return fetch(self, request)
+
+    blobhoard.stream.Stream._fetch = announced
+
+
+def received_bytes() -> int:
+    """
+    Bytes the node received over its physical interfaces (virtual ones count the same bytes again).
+    """
+    return sum(
+        int((i / "statistics/rx_bytes").read_text())
+        for i in Path("/sys/class/net").iterdir()
+        if (i / "device").exists()
+    )
+
+
+def stream(variant: str, stored: Stored, workers: int, seed: int) -> dict[str, object]:
+    name, alone = VARIANTS[variant]
+    # Loader workers are forked, so they inherit the patched value.
+    blobhoard.stream.ALONE = alone  # ty: ignore[invalid-assignment] - a constant, varied on purpose
+    if variant == "announced":
+        announce_units()
+    system = SYSTEMS[name]()
+    measure.drop_cache(stored.path)
+    count = total = 0
+    first = warm_at = 0.0
+    warm_bytes = 0
+    before = received_bytes()
+    with measure.Cost() as cost:
+        start = time.perf_counter()
+        if workers == 0:
+            sizes = ([len(d)] for d in system.iterate(stored, shuffle=True, seed=seed))
+        else:
+            sizes = system.load(stored, len, shuffle=True, seed=seed, workers=workers)
+        for batch in sizes:
+            now = time.perf_counter() - start
+            first = first or now
+            count += len(batch)
+            total += sum(batch)
+            if not warm_bytes and total >= WARM_UP * stored.total_bytes:
+                warm_at, warm_bytes = now, total
+    assert (count, total) == (stored.count, stored.total_bytes)
+    return cost.result | {
+        "mib_per_second": total / cost.seconds / MiB,
+        "warm_mib_per_second": (total - warm_bytes) / (cost.seconds - warm_at) / MiB,
+        "first_item_seconds": first,
+        "received_per_byte": (received_bytes() - before) / total,
+    }
+
+
+def copy_store(source: Path, target: Path) -> None:
+    for directory, _, _ in os.walk(source):
+        (target / Path(directory).relative_to(source)).mkdir(parents=True)
+    files = list(measure.files_of(source))
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda f: shutil.copyfile(f, target / f.relative_to(source)), files))
+    measure.flush(target)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--scale", type=float, default=0.1)
+    parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument("--workers", type=int, nargs="+", default=[0, 1, 8])
+    parser.add_argument("--condition", choices=("fresh", "repeated"), default="fresh")
+    parser.add_argument("--variant", choices=VARIANTS, nargs="+", default=list(VARIANTS))
+    parser.add_argument("--one", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.one:
+        variant, path, count, total, workers, seed = json.loads(args.one)
+        stored = Stored(Path(path), count, total)
+        print(json.dumps(stream(variant, stored, workers, seed)))
+        return
+
+    work = args.root.resolve(strict=True) / "alone"
+    work.mkdir(exist_ok=True)
+    source = prepare("large", args.root / "sources", scale=args.scale)
+    for name in ("blobhoard", "files", "webdataset"):
+        if not (work / name).exists():
+            SYSTEMS[name]().ingest(source, work / name, workers=8, shard_size=shard_size(source))
+    measure.flush(work)
+    cases = [(v, w) for v in args.variant for w in args.workers]
+    out = work / f"{args.condition}-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+    with out.open("w") as log:
+        log.write(json.dumps({"environment": measure.environment(work)}) + "\n")
+        for seed in range(args.repetitions):
+            for variant, workers in random.sample(cases, len(cases)):
+                path = work / VARIANTS[variant][0]
+                if args.condition == "fresh":
+                    copy_store(path, work / "copy")
+                    path = work / "copy"
+                one = [variant, str(path), len(source), source.total_bytes, workers, seed]
+                command = [sys.executable, __file__, "--root", str(work), "--one", json.dumps(one)]
+                load = os.getloadavg()[0]
+                done = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True)
+                shutil.rmtree(work / "copy", ignore_errors=True)
+                line = {"variant": variant, "workers": workers, "seed": seed, "load": load}
+                line |= json.loads(done.stdout)
+                log.write(json.dumps(line) + "\n")
+                log.flush()
+                print(" ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"
+                               for k, v in line.items()), flush=True)  # fmt: skip
+
+
+if __name__ == "__main__":
+    main()

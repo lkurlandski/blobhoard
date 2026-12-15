@@ -205,7 +205,11 @@
        accepted for now). 2 MiB objects with 8 workers: 4.7 -> 3.3 GB
        peak, half the CPU, about 19% faster. The rest (4.7 GB peak
        with 100 KB objects, 0.4-0.5 s to the first item) is not worth added complexity (user).
-       **To confirm on the cluster:** #79 against one request per unit.
+       **Checked on a cluster (CephFS) on 2026-12-15, waiting for the user's review**
+       (`agent/notes/m7-cluster-results.md`, branch `cluster`): #79 is slower than one request
+       per unit with one process there, and equal with 8 workers. Announcing the unit with
+       `posix_fadvise` first was fastest with one worker; proposed, not implemented. The note
+       also covers the test suite on CephFS, cold reads and slow ingest (`fsync`).
     2. Random reads: about 20-25 us of overhead per warm read (4 KiB range: 26 us against 2-6);
        cold 100 KB objects 0.36 ms against 0.29 for loose files.
     3. Ingest, after the reads: no proper run yet (`--suite ingest parts`). First look: in single

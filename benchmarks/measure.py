@@ -26,6 +26,9 @@ type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 
+#: Mount options of network file systems that name the site, the user or a key.
+IDENTIFYING_OPTIONS = ("name", "secret", "fsid", "mds_namespace", "addr", "clientaddr", "mountaddr")
+
 ################################################################################
 # The machine
 ################################################################################
@@ -37,7 +40,7 @@ def environment(target: Path) -> dict[str, Json]:
 
     Host name, user name and paths are left out: results are meant to be shared.
     """
-    cpuinfo = Path("/proc/cpuinfo").read_text().splitlines()
+    lscpu = dict(line.split(":", 1) for line in _run("lscpu"))
     meminfo = Path("/proc/meminfo").read_text().split()
     device, fstype, options = _mount(target)
     packages: dict[str, Json] = {
@@ -51,11 +54,14 @@ def environment(target: Path) -> dict[str, Json]:
         "lmdb_engine": ".".join(map(str, lmdb.version())),
         "sqlite": sqlite3.sqlite_version,
         "kernel": platform.release(),
-        "cpu": next(line.split(": ")[1] for line in cpuinfo if line.startswith("model name")),
+        "cpu": lscpu["Model name"].strip(),  # /proc/cpuinfo does not name ARM processors
         "cpus": os.cpu_count(),
+        "cpus_allowed": len(os.sched_getaffinity(0)),  # a batch job may get a part of a node
         "memory_gib": round(int(meminfo[1]) / 2**20),
         "file_system": fstype,
-        "mount_options": options,
+        "mount_options": ",".join(
+            o for o in options.split(",") if o.split("=")[0] not in IDENTIFYING_OPTIONS
+        ),
         "disks": [" ".join(d.split()) for d in _run("lsblk", "-sno", "TYPE,MODEL,SIZE", device)],
     }
 
