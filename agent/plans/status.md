@@ -210,7 +210,8 @@
        first (#80). Merged into `dev` (user).
        **The NVMe check of #80 failed** (2026-12-15): 8-14% slower with 0 and 1 workers. Fixed by
        one hint per contiguous run (#81): no loss on NVMe, also
-       with sparse selections. On the cluster, #81 as implemented is still to be run.
+       with sparse selections. Confirmed on CephFS the same day: about twice as fast as
+       no hints with 0 and 1 workers, no difference shown with 8.
     2. Random reads: improved on 2026-12-15 (`agent/notes/m7-random-reads.md`). Warm
        4 KiB range 26 -> 12 us (loose files 4); cold 100 KB objects 0.39 -> 0.35 ms (loose files
        0.28), part of the rest is outside the library.
