@@ -211,10 +211,12 @@
        --warm-up 0 --repetitions 1`.
     4. Warm-up check: `agent/notes/m7-warmup.py <root>`. Throughput must stop rising before 10 s.
        Show the user the table.
-    5. Tuning pilot (section 5 of the plan), with `--set` and `--first-repetition 100`. Show the user
-       the settings; log them as a decision; put them into `systems.py` as defaults.
+    5. Tuning pilot: done on 2026-12-16 (section 5 of the plan); the settings stay as they are
+       (#87). Not to be repeated on other machines.
     6. Commit, so that the tree is clean. Then `run.py --root <root> --out <file>` without other
        options runs everything. The same command continues an interrupted run.
+       On a shared machine, run `agent/notes/m7-load-monitor.py` next to it (as root) and compare its
+       log with the results before trusting them. The log names other users: never commit it.
     7. `report.py <file>` and `figures.py --out <directory> <file>`. Cases where another system wins
        come first. Stop for the user's review.
     Afterwards the same on the cluster, on a whole node requested for exclusive use and not in an

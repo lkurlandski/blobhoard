@@ -109,6 +109,26 @@ shards), LMDB (read-ahead), SQLite (page size) and the loader's `prefetch_factor
 per system for everything, shown to the user and logged as a decision before the final runs. blobhoard
 keeps its defaults.
 
+Run on 2026-12-16 with `m7-pilot.py` (NVMe, ext4; datasets `2m` and `256k`; 8 and 32 workers; shuffled;
+two runs each, without blobhoard). Result (#87): nothing changes. Changes are relative to the
+settings in `systems.py`.
+
+| Setting | Result |
+|---|---|
+| `prefetch_factor` 4 instead of 2, 32 workers (`2m` / `256k`) | files +22% / +14%, LMDB +5% / +36%, SQLite +2% / +16%, WebDataset -1% / +2%. With 8 workers -1% to +7%. |
+| WebDataset, shuffle buffer 1 GiB instead of 256 MiB | +22% / +12% with 32 workers, -10% / -8% with 8; 43 GB of memory instead of 16. On `2m` the whole dataset had been read before the measurement ended, so part of the gain is the buffer being emptied. |
+| WebDataset, shuffle buffer 64 MiB | -4% to +4% |
+| WebDataset, shards a quarter instead of half the size | streams with 32 workers -6% / -1%; random reads with 8 readers +16% / +10% |
+| WebDataset, shards of the full size | streams with 32 workers -4% / -5% |
+| WebDataset, read buffer 1 or 8 MiB | -3% to 0% |
+| `wids`, 32 open shards instead of 128 | random reads 3% to 68% slower |
+| LMDB, no read-ahead | streams 2 to 9 times, random reads 3 to 8 times slower |
+| SQLite, pages of 64 KiB instead of 16 KiB | streams -24% to +5%, random reads -7% to +9% |
+| SQLite, pages of 4 KiB | streams -2% to +7%, random reads -8% to +1% |
+
+Runs with 32 workers vary: loose files with the same settings gave 4,048 and 5,346 MiB/s on `2m`.
+The report has to say that some of the other systems are faster with `prefetch_factor` 4.
+
 ## 6. Order of work on a new machine
 
 See the handoff in `agent/plans/status.md`.
