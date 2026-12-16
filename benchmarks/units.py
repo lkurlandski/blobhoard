@@ -148,7 +148,7 @@ def copy_store(source: Path, target: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--dataset", choices=DATASETS, default="large")
+    parser.add_argument("--dataset", choices=DATASETS, default="2m")
     parser.add_argument("--scale", type=float, default=0.1)
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--workers", type=int, nargs="+", default=[0, 1, 8])

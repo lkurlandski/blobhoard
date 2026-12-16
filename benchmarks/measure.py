@@ -5,6 +5,7 @@ CPU, disk traffic and memory. Linux only.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import platform
@@ -44,7 +45,7 @@ def environment(target: Path) -> dict[str, Json]:
     meminfo = Path("/proc/meminfo").read_text().split()
     device, fstype, options = _mount(target)
     packages: dict[str, Json] = {
-        p: version(p) for p in ("blobhoard", "lmdb", "numpy", "torch", "webdataset")
+        p: version(p) for p in ("blobhoard", "lmdb", "numpy", "torch", "webdataset", "wids")
     }
     return {
         "commit": "".join(_run("git", "rev-parse", "HEAD")),
@@ -62,8 +63,48 @@ def environment(target: Path) -> dict[str, Json]:
         "mount_options": ",".join(
             o for o in options.split(",") if o.split("=")[0] not in IDENTIFYING_OPTIONS
         ),
+        "kernel_command_line": _read("/proc/cmdline", hide=("root", "resume")),
+        "governor": _read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        "cpu_mhz": [
+            _read(f"/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_{end}_freq")[:-3]
+            for end in ("min", "max")
+        ],
+        "numa_nodes": len(list(Path("/sys/devices/system/node").glob("node[0-9]*"))),
+        "iommu_groups": len(list(Path("/sys/kernel/iommu_groups").glob("*"))),
+        "block_devices": _block_devices(target),
         "disks": [" ".join(d.split()) for d in _run("lsblk", "-sno", "TYPE,MODEL,SIZE", device)],
     }
+
+
+def _read(path: str, *, hide: tuple[str, ...] = ()) -> str:
+    """
+    A one-line system file, or "" if this machine does not have it.
+    """
+    try:
+        words = Path(path).read_text().split()
+    except OSError:
+        return ""
+    return " ".join(w for w in words if w.split("=")[0] not in hide)
+
+
+def _block_devices(path: Path) -> list[Json]:
+    """
+    Read-ahead, scheduler and kind of every disk below the file system of `path`.
+    """
+    device = path.stat().st_dev
+    pending = [Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}")]
+    found: list[Json] = []
+    while pending:
+        current = pending.pop().resolve()
+        below = list(current.glob("slaves/*"))
+        pending += below
+        if not (current / "queue").exists():
+            current = current.parent  # a partition: its disk has the settings
+        queue = current / "queue"
+        if not below and queue.exists():
+            names = ("rotational", "scheduler", "read_ahead_kb", "max_sectors_kb", "nr_requests")
+            found.append({name: _read(str(queue / name)) for name in names})
+    return found
 
 
 def _run(*command: str) -> list[str]:
@@ -203,18 +244,33 @@ def disk_bytes() -> tuple[int, int]:
     return int(fields["read_bytes"]), int(fields["write_bytes"])
 
 
-def _anonymous_bytes() -> int:
-    total = 0
+def running_cpu_seconds() -> float:
+    """
+    CPU time so far of this process and the descendants that are still running.
+    """
+    ticks = 0
+    for pid in _process_tree():
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+            ticks += int(fields[11]) + int(fields[12])
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _process_tree() -> Iterator[int]:
     pending = [os.getpid()]
     while pending:
         pid = pending.pop()
-        try:
-            status = Path(f"/proc/{pid}/status").read_text()
+        yield pid
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
             for task in Path(f"/proc/{pid}/task").iterdir():
                 pending += map(int, (task / "children").read_text().split())
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # ended while we looked
-        for line in status.splitlines():
-            if line.startswith("RssAnon:"):
-                total += int(line.split()[1]) * 1024
+
+
+def _anonymous_bytes() -> int:
+    total = 0
+    for pid in _process_tree():
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                if line.startswith("RssAnon:"):
+                    total += int(line.split()[1]) * 1024
     return total

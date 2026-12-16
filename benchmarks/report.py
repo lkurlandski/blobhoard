@@ -1,159 +1,119 @@
 """
-Summarize results as Markdown tables: `python benchmarks/report.py results/*.jsonl`.
+Print results as Markdown tables: `python benchmarks/report.py results/*.jsonl`.
 
-Each row is one case; numbers are the median over the repetitions, with the smallest and largest
-value in brackets. Cold runs also show how much was read from disk relative to what was asked
-for: well below 100% means the cache was not empty, far above it means read-ahead was wasted.
-Streams also show their throughput without start-up and end ("steady"), if they ran long enough.
+Each cell is the median of the repetitions, with the smallest and largest value in brackets. Streams
+whose measured part was shorter than 5 seconds are counted as missing.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
-import math
-import statistics
-from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+
+import numpy as np
+
+from results import Line
+from results import group
+from results import load
+from results import name_of
+from results import rank
+from results import spread
+from results import too_short
 
 MiB = 1 << 20
 
-type Line = dict[str, Any]
-
-#: A shorter window says more about what was read ahead before it than about reading.
-MIN_STEADY_SECONDS = 5
-
-
-def _steady_rate(result: Line) -> float:
-    """
-    MiB/s while the middle half of the payload arrived: without the start-up, and without the end,
-    when a system that reads ahead only hands out what it already holds. NaN if that was too
-    short to say anything, or not recorded.
-    """
-    progress = result.get("progress_seconds")
-    if not progress:
-        return math.nan
-    quarter = len(progress) // 4
-    seconds = progress[3 * quarter - 1] - progress[quarter - 1]
-    if seconds < MIN_STEADY_SECONDS:
-        return math.nan
-    return float(result["payload_bytes"] / 2 / seconds / MiB)
-
-
 #: Columns of each suite: title, value from a result, number format.
 COLUMNS: dict[str, list[tuple[str, Callable[[Line], float], str]]] = {
+    "stream": [
+        ("MiB/s", lambda r: r["mib_per_second"], ".0f"),
+        ("CPU s/GiB", lambda r: r["cpu_seconds_per_gib"], ".2f"),
+        ("peak memory MiB", lambda r: r["peak_memory_bytes"] / MiB, ".0f"),
+        ("first object s", lambda r: r["first_item_seconds"], ".2f"),
+        ("measured s", lambda r: r["measured_seconds"], ".0f"),
+        ("disk/delivered", lambda r: r["disk_read_bytes"] / r["delivered_bytes"], ".2f"),
+    ],
+    "random": [
+        ("mean ms", lambda r: float(np.mean(r["latencies_ms"])), ".3f"),
+        ("median ms", lambda r: float(np.percentile(r["latencies_ms"], 50)), ".3f"),
+        ("p90 ms", lambda r: float(np.percentile(r["latencies_ms"], 90)), ".3f"),
+        ("reads/s", lambda r: r["operations_per_second"], ".0f"),
+        ("disk/asked", lambda r: r["disk_read_bytes"] / r["requested_bytes"], ".2f"),
+    ],
     "ingest": [
         ("MiB/s", lambda r: r["mib_per_second"], ".0f"),
-        ("objects/s", lambda r: r["objects_per_second"], ".0f"),
-        ("CPU s", lambda r: r["cpu_seconds"], ".1f"),
-        ("peak MiB", lambda r: r["peak_memory_bytes"] / MiB, ".0f"),
+        ("CPU s/GiB", lambda r: r["cpu_seconds"] / (r["payload_bytes"] / 2**30), ".2f"),
+        ("peak memory MiB", lambda r: r["peak_memory_bytes"] / MiB, ".0f"),
         ("files", lambda r: r["files"], ".0f"),
         ("space/payload", lambda r: r["allocated_bytes"] / r["payload_bytes"], ".4f"),
     ],
-    "random": [
-        ("p50 ms", lambda r: r["latency_ms"]["p50"], ".3f"),
-        ("p99 ms", lambda r: r["latency_ms"]["p99"], ".3f"),
-        ("reads/s", lambda r: r["operations_per_second"], ".0f"),
-        ("MiB/s", lambda r: r["mib_per_second"], ".0f"),
-        ("disk/asked", lambda r: r["disk_read_bytes"] / r["requested_bytes"], ".2f"),
-    ],
-    "stream": [
-        ("MiB/s", lambda r: r["mib_per_second"], ".0f"),
-        ("steady MiB/s", _steady_rate, ".0f"),
-        ("first item s", lambda r: r["first_item_seconds"], ".3f"),
-        ("CPU s", lambda r: r["cpu_seconds"], ".1f"),
-        ("peak MiB", lambda r: r["peak_memory_bytes"] / MiB, ".0f"),
-        ("disk/asked", lambda r: r["disk_read_bytes"] / r["payload_bytes"], ".2f"),
-    ],
-    "startup": [
-        ("ms", lambda r: r["seconds"] * 1000, ".2f"),
-        ("of which first read ms", lambda r: r["first_read_seconds"] * 1000, ".2f"),
-    ],
-    "mixing": [
-        ("median distance", lambda r: r["batch_distance"][1], ".3f"),
-        ("p90 distance", lambda r: r["batch_distance"][2], ".3f"),
-        ("median, random order", lambda r: r["ideal_batch_distance"][1], ".3f"),
-    ],
-    "parts": [
-        (f"{part} MiB/s", lambda r, part=part: r["payload_bytes"] / r[part] / MiB, ".0f")
-        for part in ("sha256", "crc32", "write")
-    ],
+    "open": [("ms", lambda r: r["seconds"] * 1000, ".2f")],
 }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path)
-    args = parser.parse_args()
-    lines: list[Line] = []
-    for path in args.results:
-        for text in path.read_text().splitlines():
-            line = json.loads(text)
-            if "environment" in line:
-                machine = line["environment"]
-                print(f"- {path.name}: " + ", ".join(f"{k} {v}" for k, v in machine.items()))
-            else:
-                lines.append(line)
-    failed = [line for line in lines if "error" in line["result"]]
-    for line in failed:
-        print(f"- FAILED: {line['suite']} {line['system']} {line['parameters']}")
+    environments, lines = load(parser.parse_args().results)
+    for environment in environments:
+        print("- " + ", ".join(f"{k} {v}" for k, v in environment.items()))
+    for line in lines:
+        if "error" in line["result"]:
+            print(f"- FAILED: {_case(line)} {name_of(line)}: {line['result']['error']}")
+    short = [line for line in lines if "error" not in line["result"] and too_short(line)]
+    if short:
+        print(f"- {len(short)} streams were too short to measure.")
+    lines = [line for line in lines if line not in short]
     for suite, columns in COLUMNS.items():
-        for dataset in dict.fromkeys(line["dataset"] for line in lines):
-            chosen = [
-                line
-                for line in lines
-                if line["suite"] == suite and line["dataset"] == dataset and line not in failed
-            ]
-            if chosen:
-                _print_table(suite, dataset, columns, chosen)
+        _print_table(suite, columns, lines)
+    _print_calls(lines)
+
+
+def _case(line: Line) -> str:
+    hidden = ("repetition", "warm_up")
+    options = " ".join(f"{k}={v}" for k, v in line["parameters"].items() if k not in hidden)
+    return f"{line['dataset']} {options}"
 
 
 def _print_table(
-    suite: str,
-    dataset: str,
-    columns: list[tuple[str, Callable[[Line], float], str]],
-    lines: list[Line],
+    suite: str, columns: list[tuple[str, Callable[[Line], float], str]], lines: list[Line]
 ) -> None:
-    groups: dict[tuple[str, str, str], list[Line]] = defaultdict(list)
-    varied = _varied_settings(lines)
-    for line in lines:
-        shown = {k: v for k, v in line["parameters"].items() if k != "repetition"}
-        settings = {k: v for k, v in line["settings"].items() if (line["system"], k) in varied}
-        groups[_text(shown), line["system"], _text(settings)].append(line["result"])
-    runs = sorted({len(g) for g in groups.values()})
-    print(f"\n### {suite}: {dataset} x {lines[0]['scale']:g} ({runs} runs)\n")
-    titles = ["case", "system", "settings", *(title for title, _, _ in columns)]
-    print("| " + " | ".join(titles) + " |")
-    print("|" + "---|" * len(titles))
-    for (shown, system, settings), results in sorted(groups.items()):
-        cells = [shown, system, settings]
+    groups = group(lines, suite, lambda line: (_case(line), name_of(line)))
+    if not groups:
+        return
+    print(f"\n### {suite}\n")
+    _print_row(["case", "system", "runs", *(title for title, _, _ in columns)])
+    _print_row(["---"] * (3 + len(columns)))
+    cases = list(dict.fromkeys(_case(line) for line in lines))
+    for case, name in sorted(groups, key=lambda k: (cases.index(k[0]), rank(k[1]))):
+        chosen = groups[case, name]
+        cells = [case, name, str(len(chosen))]
         for _, value, form in columns:
-            values = [value(r) for r in results]
-            if any(math.isnan(v) for v in values):
-                cells.append("-")
-                continue
-            cell = f"{statistics.median(values):{form}}"
-            if len(values) > 1:
-                cell += f" [{min(values):{form}}-{max(values):{form}}]"
-            cells.append(cell)
-        print("| " + " | ".join(cells) + " |")
+            median, low, high = spread([value(line["result"]) for line in chosen])
+            cells.append(f"{median:{form}} [{low:{form}}-{high:{form}}]")
+        _print_row(cells)
 
 
-def _varied_settings(lines: list[Line]) -> set[tuple[str, str]]:
+def _print_calls(lines: list[Line]) -> None:
     """
-    (system, field) pairs that do not have the same value everywhere.
+    System calls per 1,000 random reads. Memory-mapped files are read without any.
     """
-    values: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for line in lines:
-        for field, value in line["settings"].items():
-            values[line["system"], field].add(str(value))
-    return {key for key, seen in values.items() if len(seen) > 1}
+    groups = group(lines, "calls", lambda line: (name_of(line),))
+    if not groups:
+        return
+    print("\n### System calls per 1,000 random reads, including opening the store\n")
+    _print_row(["system", "all", "most frequent"])
+    _print_row(["---"] * 3)
+    for (name,) in sorted(groups, key=lambda k: rank(k[0])):
+        result = groups[name,][0]["result"]
+        per = 1000 / result["objects"]
+        calls = sorted(result["calls"].items(), key=lambda item: -item[1])
+        top = ", ".join(f"{k} {n * per:.0f}" for k, n in calls[:6])
+        _print_row([name, f"{sum(n for _, n in calls) * per:.0f}", top])
 
 
-def _text(values: Line) -> str:
-    return " ".join(f"{k}={v}" for k, v in values.items())
+def _print_row(cells: list[str]) -> None:
+    print("| " + " | ".join(cells) + " |")
 
 
 if __name__ == "__main__":

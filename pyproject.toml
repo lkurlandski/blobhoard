@@ -41,7 +41,7 @@ dev = [
 # which avoids several GB of GPU libraries.
 torch = ["torch>=2.4"]
 # Other storage systems, for performance comparisons; not installed by default.
-benchmarks = ["lmdb>=3.0", "webdataset>=1.0.2"]
+benchmarks = ["lmdb>=3.0", "matplotlib>=3.9", "webdataset>=1.0.2", "wids>=0.1.11"]
 
 [build-system]
 requires = ["uv_build>=0.13.15,<0.14"]

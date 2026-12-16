@@ -1,20 +1,24 @@
 """
-Run benchmarks: `python benchmarks/run.py --root <directory on the disk to measure> ...`.
+The benchmark: `python benchmarks/run.py --root <directory on the disk to measure>`.
 
-A run is a list of cases (suite, system, dataset, parameters). Each repetition visits all cases
-in a new random order, so that a busy period of a shared machine does not hit one system only,
-and every measurement happens in a fresh process. Results are appended to a JSON-lines file: one
-line that describes the machine, then one line per measurement.
+Without further options it measures everything. Datasets differ only in the size of their objects
+(data.py). For each one, every system stores it and is then measured:
 
-Suites:
-    ingest   Store a dataset: time, CPU, memory, files and space. Ends with a flush to disk.
-    random   Whole objects and 4 KiB ranges at random: latency and throughput, cold and warm,
-             with 1, 8 and 64 reader processes.
-    stream   One pass over the dataset, in order and shuffled: in one process and through a
-             data loader with 8 workers. Cold.
-    startup  From opening the store to the first object.
-    mixing   How well a shuffled pass mixes data that was ingested sorted by label.
-    parts    What the steps of an ingest cost on their own: hashing, checksums, plain writing.
+    stream   One shuffled pass through a data loader. All datasets with 8 workers; two of them also
+             with 0, 16 and 32, and in stored order. Cold.
+    random   Whole objects at random, and 4 KiB ranges of one dataset, with 1 and 8 reader
+             processes, cold and warm.
+    calls    System calls of 1,000 random reads, counted by `strace`; not timed.
+    ingest   Storing a fifth of a dataset, with 1 and 8 workers. Ends with a flush to disk.
+    open     From opening a blobhoard store to its first object, for growing numbers of objects.
+
+The speed of a stream is what arrives after the first WARM_UP seconds, divided by the time that
+took. It ends MEASURED seconds later, or when 90% of the dataset has arrived: at the very end, a
+system that reads ahead only hands out what it already holds.
+
+Every measurement is a fresh process. Results are appended to a JSON-lines file: a line that
+describes the machine, then one per measurement. Started again with the same --out, a run continues
+where it stopped.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import argparse
 import ast
 import contextlib
 import dataclasses
+import gc
 import hashlib
 import json
 import multiprocessing
@@ -31,8 +36,8 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-import zlib
 from collections.abc import Callable
 from collections.abc import Iterable
 from multiprocessing.synchronize import Barrier
@@ -43,6 +48,7 @@ from typing import cast
 import numpy as np
 
 import measure
+import synthetic_store
 from data import DATASETS
 from data import Source
 from data import key_of
@@ -55,10 +61,24 @@ from systems import MiB
 from systems import Stored
 from systems import System
 
+WARM_UP = 10.0
+"""Seconds. Every system reached its full speed within 4 s with 32 workers; the rest is margin."""
+MEASURED = 30.0
+END = 0.9
+"""Share of the dataset after which a stream is no longer measured."""
+
+REPETITIONS = 5
+INGEST_REPETITIONS = 3
+INGEST_SCALE = 0.2
 RANGE_SIZE = 4096
-LABELS = 100
-MIXING_BATCH = 256
-PROGRESS_STEPS = 20
+CALLS = 1000
+READING = 60.0
+"""Seconds after which a process stops its random reads, finished or not."""
+DETAILED = ("256k", "2m")
+"""The datasets measured with every number of workers, in stored order, and for ingest."""
+RANGES = "2m"
+"""The dataset that 4 KiB ranges are read from."""
+OPEN_OBJECTS = (10**4, 10**6, 10**8)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -79,9 +99,11 @@ class Case:
 
     def store_path(self, root: Path) -> Path:
         """
-        Where the system's copy of the dataset is kept between suites.
+        Where the system's copy of the dataset is. Settings that only affect reading share one.
         """
-        variant = hashlib.sha256(json.dumps(self.settings, sort_keys=True).encode()).hexdigest()
+        system = self.make_system()
+        stored = {name: getattr(system, name) for name in system.stored}
+        variant = hashlib.sha256(json.dumps(stored, sort_keys=True).encode()).hexdigest()
         name = f"{self.dataset}-{self.scale:g}-{self.system}-{variant[:8]}"
         return root / "stores" / name
 
@@ -100,14 +122,12 @@ def shard_size(source: Source) -> int:
 
 def run_ingest(case: Case, root: Path) -> dict[str, Json]:
     """
-    Store the dataset. A timed store is deleted again: the suites that read use one that is
-    always made the same way (`_ensure_store`), not whatever the last timed ingest left.
+    Store the dataset. A timed store is deleted again, unless `keep` is set.
     """
     source = prepare(case.dataset, root / "sources", scale=case.scale)
     keep = bool(case.parameters.get("keep", False))
-    path = case.store_path(root)
-    if not keep:
-        path = path.with_name(f"{path.name}-timed")
+    final = case.store_path(root)
+    path = final.with_name(f"{final.name}-unfinished")
     remove_store(path, root)
     source.warm()
     measure.flush(root)
@@ -115,67 +135,123 @@ def run_ingest(case: Case, root: Path) -> dict[str, Json]:
     with Cost() as cost:
         case.make_system().ingest(source, path, workers=workers, shard_size=shard_size(source))
         measure.flush(root)
-    result = cost.result | measure.disk_usage(path) | _rates(cost, source)
-    if not keep:
+    result = cost.result | measure.disk_usage(path)
+    if keep:
+        path.rename(final)  # only now, so that an interrupted run leaves no partial store behind
+    else:
         remove_store(path, root)
-    return result
-
-
-def _rates(cost: Cost, source: Source) -> dict[str, Json]:
-    return {
+    return result | {
         "objects": len(source),
         "payload_bytes": source.total_bytes,
         "mib_per_second": source.total_bytes / cost.seconds / MiB,
-        "objects_per_second": len(source) / cost.seconds,
     }
+
+
+def run_stream(case: Case, root: Path) -> dict[str, Json]:
+    source = prepare(case.dataset, root / "sources", scale=case.scale)
+    stored = Stored(case.store_path(root), len(source), source.total_bytes)
+    metadata_dropped = measure.drop_cache(stored.path)
+    system = case.make_system()
+    shuffle = case.parameters["order"] == "shuffled"
+    seed = cast(int, case.parameters["repetition"])
+    workers = cast(int, case.parameters["workers"])
+    warm_up = cast(float, case.parameters["warm_up"])
+
+    # (seconds, bytes, CPU seconds) when the measured part starts and at the latest batch.
+    begin: tuple[float, int, float] | None = None
+    now = total = 0
+    first = 0.0
+    with Cost() as cost:
+        start = time.perf_counter()
+        sizes: Iterable[list[int]]
+        if workers == 0:
+            sizes = ([len(d)] for d in system.iterate(stored, shuffle=shuffle, seed=seed))
+        else:
+            sizes = system.load(stored, len, shuffle=shuffle, seed=seed, workers=workers)
+        batches = iter(sizes)
+        for batch in batches:
+            now = time.perf_counter() - start
+            first = first or now
+            total += sum(batch)
+            if begin is None and now >= warm_up:
+                begin = (now, total, measure.running_cpu_seconds())
+            if now >= warm_up + MEASURED or total >= END * source.total_bytes:
+                break
+        cpu = measure.running_cpu_seconds()
+        del batches, sizes  # stops the workers
+        gc.collect()
+    result: dict[str, Json] = {
+        "first_item_seconds": first,
+        "peak_memory_bytes": cost.result["peak_memory_bytes"],
+        "disk_read_bytes": cost.result["disk_read_bytes"],
+        "delivered_bytes": total,
+        "metadata_dropped": metadata_dropped,
+        "measured_seconds": 0.0,
+    }
+    if begin is not None and now > begin[0]:
+        seconds, delivered = now - begin[0], total - begin[1]
+        result |= {
+            "measured_seconds": seconds,
+            "mib_per_second": delivered / seconds / MiB,
+            "cpu_seconds_per_gib": (cpu - begin[2]) / (delivered / GiB) if delivered else 0.0,
+        }
+    return result
 
 
 def run_random(case: Case, root: Path) -> dict[str, Json]:
     """
-    `readers` processes read distinct random objects; each opens the store before the clock starts.
+    `readers` processes read random objects; each opens the store before the clock starts.
+
+    No object is read in two cold measurements, because a file server may still have it in memory:
+    every repetition of every case has its own part of one random order of the objects.
     """
     source = prepare(case.dataset, root / "sources", scale=case.scale)
     readers = cast(int, case.parameters["readers"])
+    ranges = case.parameters["what"] == "range"
     path = case.store_path(root)
     metadata_dropped = case.parameters["cache"] == "cold" and measure.drop_cache(path)
-    rng = np.random.default_rng(cast(int, case.parameters["repetition"]))
-    operations = min(1000, len(source) // readers)
-    chosen = rng.permutation(len(source))[: operations * readers].reshape(readers, operations)
+
+    kinds = [(w, r) for w in ("whole", "range") for r in (1, 8)]
+    kind = kinds.index((cast(str, case.parameters["what"]), readers))
+    part = cast(int, case.parameters["repetition"]) * len(kinds) + kind
+    operations = min(CALLS, len(source) // (REPETITIONS * len(kinds))) // readers
+    operations = max(1, operations)
+    order = np.random.default_rng(0).permutation(len(source))
+    wanted = np.arange(operations * readers) + part * operations * readers
+    chosen = order.take(wanted, mode="wrap").reshape(readers, operations)
+
+    rng = np.random.default_rng(part)
     context = multiprocessing.get_context("fork")
     barrier = context.Barrier(readers + 1)
-    results = context.SimpleQueue()
-    ranges = case.parameters["what"] == "range"
+    results = [context.SimpleQueue() for _ in chosen]
     sizes = source.objects["size"]
     jobs = []
-    for mine in chosen:
+    for mine, result in zip(chosen, results, strict=True):
         offsets = rng.integers(0, np.maximum(1, sizes[mine] - RANGE_SIZE), endpoint=False)
         work = [(key_of(p), o) for p, o in zip(mine.tolist(), offsets.tolist(), strict=True)]
         jobs.append(
-            context.Process(target=_read_randomly, args=(case, path, work, barrier, results))
+            context.Process(target=_read_randomly, args=(case, path, work, barrier, result))
         )
     for job in jobs:
         job.start()
     barrier.wait()
     start = time.perf_counter()
-    answers = [results.get() for _ in jobs]
+    answers = [result.get() for result in results]
     seconds = time.perf_counter() - start
     for job in jobs:
         job.join()
     if any(job.exitcode != 0 for job in jobs):
         raise RuntimeError("A reader process failed.")
-    latencies = np.concatenate([mine for mine, _ in answers])
-    size = RANGE_SIZE * chosen.size if ranges else int(sizes[chosen].sum())
+    done = [mine[: len(latencies)] for mine, (latencies, _) in zip(chosen, answers, strict=True)]
+    count = sum(map(len, done))
+    size = RANGE_SIZE * count if ranges else sum(int(sizes[mine].sum()) for mine in done)
     return {
         "metadata_dropped": metadata_dropped,
-        "operations": chosen.size,
-        "seconds": seconds,
-        "mib_per_second": size / seconds / MiB,
-        "operations_per_second": chosen.size / seconds,
+        "operations": count,
+        "operations_per_second": count / seconds,
         "requested_bytes": size,
         "disk_read_bytes": sum(read for _, read in answers),
-        "latency_ms": {
-            f"p{p}": float(np.percentile(latencies, p)) * 1000 for p in (10, 50, 90, 99)
-        },
+        "latencies_ms": [round(s * 1000, 4) for mine, _ in answers for s in mine],
     }
 
 
@@ -195,180 +271,117 @@ def _read_randomly(
             reader.get(key)
 
     if case.parameters["cache"] == "warm":
-        for key, offset in work:
+        deadline = time.perf_counter() + READING
+        for done, (key, offset) in enumerate(work, start=1):
             read(key, offset)
+            if time.perf_counter() > deadline:
+                work = work[:done]
+                break
     read_before, _ = measure.disk_bytes()  # leaves out the pass that warms the cache
     barrier.wait()
     latencies = []
+    deadline = time.perf_counter() + READING
     for key, offset in work:
         start = time.perf_counter()
         read(key, offset)
-        latencies.append(time.perf_counter() - start)
+        end = time.perf_counter()
+        latencies.append(end - start)
+        if end > deadline:
+            break
     results.put((latencies, measure.disk_bytes()[0] - read_before))
     reader.close()
 
 
-def run_stream(case: Case, root: Path) -> dict[str, Json]:
+def run_calls(case: Case, root: Path) -> dict[str, Json]:
+    """
+    The work whose system calls `count_calls` counts. Imports and set-up are the same for any
+    number of objects, so a run that reads none shows what to subtract.
+    """
     source = prepare(case.dataset, root / "sources", scale=case.scale)
-    stored = Stored(case.store_path(root), len(source), source.total_bytes)
-    metadata_dropped = measure.drop_cache(stored.path)
-    system = case.make_system()
-    shuffle = case.parameters["order"] == "shuffled"
-    seed = cast(int, case.parameters["repetition"])
-    workers = cast(int, case.parameters["workers"])
-    sizes: Iterable[list[int]]
-    count = total = 0
-    first = 0.0
-    # Seconds until each step of the payload had arrived, for throughput without the start-up.
-    progress: list[Json] = []
-    with Cost() as cost:
-        start = time.perf_counter()
-        if workers == 0:
-            sizes = ([len(d)] for d in system.iterate(stored, shuffle=shuffle, seed=seed))
-        else:
-            sizes = system.load(stored, len, shuffle=shuffle, seed=seed, workers=workers)
-        for batch in sizes:
-            if not count:
-                first = time.perf_counter() - start
-            count += len(batch)
-            total += sum(batch)
-            while len(progress) < total * PROGRESS_STEPS // source.total_bytes:
-                progress.append(time.perf_counter() - start)
-    if (count, total) != (len(source), source.total_bytes):
-        raise RuntimeError(f"Read {count} objects, {total} bytes instead of the whole dataset.")
-    result = cost.result | _rates(cost, source)
-    return result | {
-        "first_item_seconds": first,
-        "progress_seconds": progress,
-        "metadata_dropped": metadata_dropped,
-    }
+    order = np.random.default_rng(0).permutation(len(source)).tolist()
+    count = cast(int, case.parameters["objects"])
+    if count:
+        reader = case.make_system().reader(case.store_path(root))
+        for position in order[:count]:
+            reader.get(key_of(position))
+        reader.close()
+    return {"objects": min(count, len(source))}
 
 
-def run_startup(case: Case, root: Path) -> dict[str, Json]:
-    source = prepare(case.dataset, root / "sources", scale=case.scale)
-    path = case.store_path(root)
+def count_calls(case: Case, root: Path) -> dict[str, Json]:
+    if shutil.which("strace") is None:
+        return {"error": "strace is not installed"}
+    counts = []
+    objects: Json = 0
+    for count in (0, case.parameters["objects"]):
+        variant = dataclasses.replace(case, parameters={**case.parameters, "objects": count})
+        with tempfile.NamedTemporaryFile("r") as table:
+            prefix = ["strace", "-f", "-c", "-U", "name,calls", "-o", table.name]
+            result = _run_process(variant, root, prefix)
+            if "error" in result:
+                return result
+            objects = result["objects"]
+            rows = [line.split() for line in table.read().splitlines()]
+        counts.append({r[0]: int(r[1]) for r in rows if len(r) == 2 and r[1].isdigit()})
+    before, after = counts
+    calls = {k: n - before.get(k, 0) for k, n in after.items() if k != "total"}
+    return {"objects": objects, "calls": {k: n for k, n in calls.items() if n > 0}}
+
+
+def run_open(case: Case, root: Path) -> dict[str, Json]:
+    objects = cast(int, case.parameters["objects"])
+    path = root / "stores" / f"synthetic-{objects}"
+    if not path.exists():
+        unfinished = path.with_name(f"{path.name}-unfinished")
+        remove_store(unfinished, root)
+        unfinished.parent.mkdir(exist_ok=True)
+        synthetic_store.make(unfinished, objects)
+        measure.flush(root)
+        unfinished.rename(path)
     metadata_dropped = False
     if case.parameters["cache"] == "cold":
         metadata_dropped = measure.drop_cache(path)
     else:
-        for file in measure.files_of(path):
-            with file.open("rb") as f:
-                while f.read(16 * MiB):
-                    pass
-    position = random.Random(cast(int, case.parameters["repetition"])).randrange(len(source))
+        synthetic_store.read_one(path, objects, seed=cast(int, case.parameters["repetition"]))
     with Cost() as cost:
-        reader = case.make_system().reader(path)
-        opened = time.perf_counter()
-        reader.get(key_of(position))
-        first = time.perf_counter() - opened
-    reader.close()
-    return cost.result | {"first_read_seconds": first, "metadata_dropped": metadata_dropped}
-
-
-def run_mixing(case: Case, root: Path) -> dict[str, Json]:
-    """
-    Distance between the label distribution of each batch and that of the dataset.
-
-    The input arrives sorted by label, as data often does. With `input` "shuffled" it is put in
-    random order before it is stored, which is what WebDataset's documentation asks for.
-    """
-    source = prepare(case.dataset, root / "sources", scale=case.scale)
-    labels = np.arange(len(source)) * LABELS // len(source)
-    label_of = dict(zip(source.digests(), labels.tolist(), strict=True))
-    given = source.shuffled(seed=0) if case.parameters["input"] == "shuffled" else source
-    path = root / "stores" / f"{case.store_path(root).name}-{case.parameters['input']}"
-    if not path.exists():
-        case.make_system().ingest(given, path, workers=1, shard_size=shard_size(source))
-    seed = cast(int, case.parameters["repetition"])
-    stored = Stored(path, len(source), source.total_bytes)
-    order = np.array(
-        [
-            label_of[hashlib.sha256(data).digest()]
-            for data in case.make_system().iterate(stored, shuffle=True, seed=seed)
-        ]
-    )
-    if len(order) != len(source):
-        raise RuntimeError(f"Read {len(order)} of {len(source)} objects.")
-    ideal = np.random.default_rng(seed).permutation(labels)
-    return {
-        "batch_distance": _label_distance(order),
-        "ideal_batch_distance": _label_distance(ideal),
-    }
-
-
-def _label_distance(order: np.ndarray) -> list[Json]:
-    """
-    10th, 50th and 90th percentile over batches of the total variation distance to uniform labels.
-    """
-    batches = order[: len(order) // MIXING_BATCH * MIXING_BATCH].reshape(-1, MIXING_BATCH)
-    counts = np.stack([np.bincount(b, minlength=LABELS) for b in batches])
-    distance = np.abs(counts / MIXING_BATCH - 1 / LABELS).sum(axis=1) / 2
-    return [float(np.percentile(distance, p)) for p in (10, 50, 90)]
-
-
-def run_parts(case: Case, root: Path) -> dict[str, Json]:
-    source = prepare(case.dataset, root / "sources", scale=case.scale)
-    source.warm()
-
-    def write() -> None:
-        path = root / "stores" / "plain-write"
-        path.parent.mkdir(exist_ok=True)
-        with path.open("wb", buffering=0) as f:
-            for _, data in source.items():
-                f.write(data)
-            os.fsync(f.fileno())
-        path.unlink()
-
-    def over_objects(function: Callable[[memoryview], object]) -> Callable[[], None]:
-        def run() -> None:
-            for _, data in source.items():
-                function(data)
-
-        return run
-
-    work = {"sha256": over_objects(hashlib.sha256), "crc32": over_objects(zlib.crc32)}
-    work["write"] = write
-    result: dict[str, Json] = {}
-    for name, function in work.items():
-        with Cost() as cost:
-            function()
-        result[name] = cost.seconds
-    return result | {"payload_bytes": source.total_bytes}
+        synthetic_store.read_one(path, objects, seed=cast(int, case.parameters["repetition"]))
+    return {"seconds": cost.seconds, "metadata_dropped": metadata_dropped}
 
 
 SUITES = {
-    "ingest": run_ingest,
-    "random": run_random,
     "stream": run_stream,
-    "startup": run_startup,
-    "mixing": run_mixing,
-    "parts": run_parts,
+    "random": run_random,
+    "calls": run_calls,
+    "ingest": run_ingest,
+    "open": run_open,
 }
 
 
-def parameters_of(suite: str, system: System) -> list[dict[str, Json]]:
+def parameters_of(suite: str, name: str, dataset: str, *, exact: bool) -> list[dict[str, Json]]:
     """
-    The parameter combinations a suite measures for `system`.
+    The parameter combinations that a suite measures. `exact` is blobhoard's other way to shuffle,
+    which matters for shuffled streams only.
     """
-    caches = ("cold", "warm")
-    if suite == "ingest":
-        return [{"workers": w} for w in ((1, 8) if system.parallel_ingest else (1,))]
+    detailed = dataset in DETAILED
     if suite == "stream":
-        return [{"order": o, "workers": w} for o in ("stored", "shuffled") for w in (0, 8)]
-    if suite == "mixing":
-        return [{"input": i} for i in ("sorted", "shuffled")]
-    if suite == "parts":
-        return [{}] if system.name == "blobhoard" else []
-    if not system.random_access:
+        chosen = [("shuffled", w) for w in ((0, 8, 16, 32) if detailed else (8,))]
+        if detailed and not exact and name in ("blobhoard", "files", "webdataset"):
+            chosen.append(("stored", 8))
+        return [{"order": o, "workers": w} for o, w in chosen]
+    if exact:
         return []
-    if suite == "startup":
-        return [{"cache": c} for c in caches]
-    return [
-        {"what": w, "cache": c, "readers": r}
-        for w in ("whole", "range")
-        for c in caches
-        for r in (1, 8, 64)
-    ]
+    if suite == "random":
+        return [
+            {"what": w, "cache": c, "readers": r}
+            for w in (("whole", "range") if dataset == RANGES else ("whole",))
+            for c in ("cold", "warm")
+            for r in (1, 8)
+        ]
+    if suite == "calls":
+        return [{"objects": CALLS}] if dataset == RANGES else []
+    if suite == "ingest" and detailed:
+        return [{"workers": w} for w in ((1, 8) if SYSTEMS[name].parallel_ingest else (1,))]
+    return []
 
 
 ################################################################################
@@ -388,14 +401,54 @@ def run_case(case: Case, root: Path) -> dict[str, Json]:
     """
     Measure `case` in a fresh process.
     """
-    command = [sys.executable, __file__, "--root", str(root), "--case"]
-    command.append(json.dumps(dataclasses.asdict(case)))
     load = os.getloadavg()[0]
+    result = count_calls(case, root) if case.suite == "calls" else _run_process(case, root, [])
+    return {"load_before": load} | result
+
+
+def _run_process(case: Case, root: Path, prefix: list[str]) -> dict[str, Json]:
+    command = [*prefix, sys.executable, __file__, "--root", str(root), "--case"]
+    command.append(json.dumps(dataclasses.asdict(case)))
     done = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=False)
-    result: dict[str, Json] = {"load_before": load}
     if done.returncode != 0:
-        return result | {"error": f"exit code {done.returncode}"}
-    return result | cast(dict[str, Json], json.loads(done.stdout.splitlines()[-1]))
+        return {"error": f"exit code {done.returncode}"}
+    return cast(dict[str, Json], json.loads(done.stdout.splitlines()[-1]))
+
+
+class Log:
+    """
+    The results file. Knows which measurements an earlier, interrupted run already made.
+    """
+
+    def __init__(self, path: Path, root: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._done: set[str] = set()
+        if path.exists():
+            for text in path.read_text().splitlines():
+                line = json.loads(text)
+                if "environment" not in line and "error" not in line["result"]:
+                    self._done.add(line["id"])
+        self._file = path.open("a")
+        self._write({"environment": cast(Json, measure.environment(root))})
+
+    def _write(self, line: dict[str, Json]) -> None:
+        self._file.write(json.dumps(line) + "\n")
+        self._file.flush()
+
+    def missing(self, cases: list[Case]) -> list[Case]:
+        return [case for case in cases if self._id(case) not in self._done]
+
+    @staticmethod
+    def _id(case: Case) -> str:
+        return json.dumps(dataclasses.asdict(case), sort_keys=True)
+
+    def measure(self, case: Case, root: Path) -> None:
+        result = run_case(case, root)
+        line = dataclasses.asdict(case) | {"id": self._id(case), "result": result}
+        line["changed"] = cast(Json, case.settings)
+        line["settings"] = cast(Json, dataclasses.asdict(cast(Any, case.make_system())))
+        self._write(line)
+        print(_summary(case, result), flush=True)
 
 
 def main() -> None:
@@ -403,11 +456,15 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--root", type=Path, required=True, help="holds the data; must exist")
-    parser.add_argument("--suite", nargs="+", choices=SUITES, default=["ingest"])
+    parser.add_argument("--suite", nargs="+", choices=SUITES, default=list(SUITES))
     parser.add_argument("--system", nargs="+", choices=SYSTEMS, default=list(SYSTEMS))
-    parser.add_argument("--dataset", nargs="+", choices=DATASETS, default=["large"])
+    parser.add_argument("--dataset", nargs="+", choices=DATASETS, default=list(DATASETS))
     parser.add_argument("--scale", type=float, default=1.0, help="fraction of the objects")
-    parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument("--repetitions", type=int, default=REPETITIONS)
+    parser.add_argument(
+        "--first-repetition", type=int, default=0, help="other seeds than the final runs (trials)"
+    )
+    parser.add_argument("--warm-up", type=float, default=WARM_UP, help="seconds (for trials)")
     parser.add_argument(
         "--set",
         action="append",
@@ -417,7 +474,6 @@ def main() -> None:
     )
     parser.add_argument("--only", action="append", default=[], metavar="PARAMETER=VALUE")
     parser.add_argument("--out", type=Path, help="default: <root>/results/<time>.jsonl")
-    parser.add_argument("--keep", action="store_true", help="keep the stores afterwards")
     parser.add_argument("--case", help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = cast(Path, args.root).resolve(strict=True)
@@ -426,55 +482,62 @@ def main() -> None:
         print(json.dumps(SUITES[case.suite](case, root)))
         return
 
+    log = Log(args.out or root / "results" / time.strftime("%Y%m%d-%H%M%S.jsonl"), root)
     variants = _variants(args.system, args.set)
-    out = args.out or root / "results" / time.strftime("%Y%m%d-%H%M%S.jsonl")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("a") as log:
+    if not args.set and "blobhoard" in args.system:
+        variants.append(("blobhoard", {"shuffle": "exact"}))
+    for dataset in args.dataset:
+        cases = [
+            Case(
+                suite,
+                name,
+                dataset,
+                args.scale * (INGEST_SCALE if suite == "ingest" else 1),
+                settings,
+                p | ({"warm_up": args.warm_up} if suite == "stream" else {}),
+            )
+            for suite in args.suite
+            for name, settings in variants
+            for p in parameters_of(suite, name, dataset, exact=settings == {"shuffle": "exact"})
+            if _selected(p, args.only)
+        ]
+        _run_dataset(cases, args.first_repetition, args.repetitions, root, log)
+        for source in (root / "sources").glob(f"{dataset}-*"):
+            shutil.rmtree(source)
+    if "open" in args.suite and "blobhoard" in args.system:
+        cases = [
+            Case("open", "blobhoard", "synthetic", 1, {}, {"objects": count, "cache": cache})
+            for count in (max(1000, round(n * args.scale)) for n in OPEN_OBJECTS)
+            for cache in ("cold", "warm")
+        ]
+        _run_dataset(cases, args.first_repetition, args.repetitions, root, log)
 
-        def record(line: dict[str, Json]) -> None:
-            log.write(json.dumps(line) + "\n")
-            log.flush()
 
-        record({"environment": cast(Json, measure.environment(root))})
-        for dataset in args.dataset:
-            prepare(dataset, root / "sources", scale=args.scale)
-            cases = [
-                Case(suite, name, dataset, args.scale, settings, parameters)
-                for suite in args.suite
-                for name, settings in variants
-                for parameters in parameters_of(suite, SYSTEMS[name](**settings))
-                if _selected(parameters, args.only)
-            ]
-            _run_dataset(cases, args.repetitions, root, record)
-            if not args.keep:
-                shutil.rmtree(root / "stores", ignore_errors=True)
-    print(f"Results: {out}")
-
-
-def _run_dataset(
-    cases: list[Case], repetitions: int, root: Path, record: Callable[[dict[str, Json]], None]
-) -> None:
+def _run_dataset(cases: list[Case], first: int, repetitions: int, root: Path, log: Log) -> None:
     """
-    All repetitions of `cases`, which share a dataset. Ingests come first, in their own rounds,
-    so that their writes do not disturb the suites that read.
+    All measurements on one dataset, then delete what was stored. Each repetition visits the cases
+    of all systems in a new random order, so that a busy period does not hit one system only.
     """
-    rounds = [
-        [c for c in cases if c.suite == "ingest"],
-        [c for c in cases if c.suite != "ingest"],
-    ]
-    for group in rounds:
-        for repetition in range(repetitions if group else 0):
-            for case in random.sample(group, len(group)):
-                if case.suite in ("random", "stream", "startup"):
-                    _ensure_store(case, root)
-                numbered = dataclasses.replace(
-                    case, parameters={**case.parameters, "repetition": repetition}
-                )
-                result = run_case(numbered, root)
-                line = dataclasses.asdict(numbered) | {"result": result}
-                line["settings"] = cast(Json, dataclasses.asdict(cast(Any, case.make_system())))
-                record(line)
-                print(_summary(numbered, result), flush=True)
+
+    def numbered(suites: Callable[[str], bool], count: int) -> list[Case]:
+        return [
+            dataclasses.replace(
+                case, parameters={**case.parameters, "repetition": first + repetition}
+            )
+            for repetition in range(count)
+            for case in random.sample(cases, len(cases))
+            if suites(case.suite)
+        ]
+
+    for case in log.missing(
+        numbered(lambda s: s == "ingest", min(repetitions, INGEST_REPETITIONS))
+        + numbered(lambda s: s == "calls", 1)
+        + numbered(lambda s: s not in ("ingest", "calls"), repetitions)
+    ):
+        if case.suite not in ("ingest", "open"):
+            _ensure_store(case, root)
+        log.measure(case, root)
+    shutil.rmtree(root / "stores", ignore_errors=True)
 
 
 def _ensure_store(case: Case, root: Path) -> None:
@@ -521,17 +584,13 @@ def _summary(case: Case, result: dict[str, Json]) -> str:
     """
     One line for the terminal.
     """
-    hidden = (
-        "metadata_dropped",
-        "cpu_seconds",
-        "load_before",
-        "objects",
-        "payload_bytes",
-        "requested_bytes",
+    numbers = " ".join(
+        f"{k}={_short(v)}"
+        for k, v in result.items()
+        if not isinstance(v, list) and k not in ("metadata_dropped", "load_before")
     )
-    numbers = " ".join(f"{k}={_short(v)}" for k, v in result.items() if k not in hidden)
     options = " ".join(f"{k}={v}" for k, v in (case.settings | case.parameters).items())
-    return f"{case.suite:8} {case.dataset:14} {case.system:10} {options}: {numbers}"
+    return f"{case.suite:6} {case.dataset:5} {case.system:10} {options}: {numbers}"
 
 
 def _short(value: Json) -> str:
@@ -539,10 +598,6 @@ def _short(value: Json) -> str:
         return f"{value:.4g}"
     if isinstance(value, int) and value > MiB:
         return f"{value / MiB:.0f}M"
-    if isinstance(value, dict):
-        return "/".join(_short(v) for v in value.values())
-    if isinstance(value, list):
-        return "/".join(_short(v) for v in value)
     return str(value)
 
 

@@ -2,10 +2,13 @@
 
 import hashlib
 from collections import Counter
+from pathlib import Path
 from typing import cast
 
 import pytest
 
+import blobhoard
+import synthetic_store
 from data import Source
 from data import key_of
 from data import prepare_spec
@@ -26,7 +29,7 @@ VARIANTS: list[System] = [
     Sqlite(page_size=65536, auto_vacuum="NONE"),
     Blobhoard(compress=True, shuffle="exact", alignment=1),
     Blobhoard(commits=3, optimize=True),
-    WebDataset(write_buffer=8192, shuffle_bytes=1 << 20),
+    WebDataset(write_buffer=8192, shuffle_bytes=1 << 20, open_shards=1, read_buffer=1 << 20),
 ]
 ids = [str(v) for v in VARIANTS]
 
@@ -50,15 +53,10 @@ def stored(
 
 def test_source_matches_its_digests(source: Source) -> None:
     assert [hashlib.sha256(d).digest() for _, d in source.items()] == source.digests()
-    shuffled = source.shuffled(1)
-    assert shuffled.digests() != source.digests()
-    assert [hashlib.sha256(d).digest() for _, d in shuffled.items()] == shuffled.digests()
 
 
 def test_random_reads(source: Source, stored: tuple[System, Stored]) -> None:
     system, store = stored
-    if not system.random_access:
-        pytest.skip("no random access")
     reader = system.reader(store.path)
     for position in range(0, len(source), 7):
         expected = bytes(source.data(position))
@@ -92,3 +90,12 @@ def test_loading_yields_every_object_once(
         store, lambda d: hashlib.sha256(d).digest(), shuffle=shuffle, seed=3, workers=workers
     )
     assert Counter(d for batch in batches for d in batch) == Counter(source.digests())
+
+
+@pytest.mark.parametrize("objects", [1000, 50_000])
+def test_synthetic_store_is_valid(tmp_path: Path, objects: int) -> None:
+    synthetic_store.make(tmp_path / "store", objects)
+    with blobhoard.open(tmp_path / "store") as store:
+        assert len(store) == objects
+        for position in (0, objects // 2, objects - 1):
+            assert store.get(synthetic_store.key(position)) == bytes(synthetic_store.OBJECT_SIZE)

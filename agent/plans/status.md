@@ -196,7 +196,35 @@
     run 49566516876 (`gh run view 49566516876`) never got a runner (GitHub had no macOS capacity;
     seen 2026-12-15), so it has to run again. It tests the `bsdtar` fix, which
     assumes that macOS's `bsdtar` is built without zstd; if it passes, say so in FORMAT.md 5.7.
-- **Milestone 7 (benchmarks): in progress; handoff of 2026-12-15.** Scope: `agent/notes/m7-scope-and-questions.md`.
+- **Milestone 7 (benchmarks): in progress; handoff of 2026-12-16.** Scope: `agent/notes/m7-scope-and-questions.md`.
+  - **Next: run the final benchmark on a fresh server** that nobody else uses, in a session there.
+    The benchmark is defined in `agent/notes/m7-final-plan.md` (#83-#86) and implemented in
+    `benchmarks/`. It is the same on every machine: do not adapt cases, sizes or settings to the
+    hardware. Steps:
+    1. Clone, switch to `dev`, `uv sync --group benchmarks`, install `strace`. Run
+       `(cd benchmarks && uv run --group benchmarks pytest -q .)`. Choose a `<root>` directory on the
+       disk to measure: at most 750 GB are in use at a time.
+    2. As root, in a terminal of its own: `python3 -I benchmarks/metadata_cache.py serve <root>` (see
+       its docstring; start it with sudo). Then `python benchmarks/metadata_cache.py check <root>`.
+       It has never been run as root. Without it, loose files are favoured in cold runs.
+    3. A pass at 1%: `uv run --group benchmarks python benchmarks/run.py --root <root> --scale 0.01
+       --warm-up 0 --repetitions 1`.
+    4. Warm-up check: `agent/notes/m7-warmup.py <root>`. Throughput must stop rising before 10 s.
+       Show the user the table.
+    5. Tuning pilot (section 5 of the plan), with `--set` and `--first-repetition 100`. Show the user
+       the settings; log them as a decision; put them into `systems.py` as defaults.
+    6. Commit, so that the tree is clean. Then `run.py --root <root> --out <file>` without other
+       options runs everything. The same command continues an interrupted run.
+    7. `report.py <file>` and `figures.py --out <directory> <file>`. Cases where another system wins
+       come first. Stop for the user's review.
+    Afterwards the same on the cluster, on a whole node requested for exclusive use and not in an
+    interactive session. Jobs need the user's approval. The storage there is shared, so the spread
+    matters more.
+  - **If the report says streams were too short** (above about 6,900 MiB/s; #84): repeat those cases for
+    all systems with the same `--out` file, for example `run.py --root <root> --out <file> --suite stream
+    --dataset 2m --only workers=32 --warm-up 5`. The report and the figures then use only the new runs.
+    Still too short (above about 10,300): a dataset of 256 GiB (`--scale 2.3`), in a file of its own,
+    because the report does not tell sizes apart.
   - **The user's direction:** priorities are streaming >> random access >> batched writes >>
     single writes. Ingest is measured too (user, later the same day). Short preliminary runs and optimization come
     first (so M7 and M8 overlap), then a long overnight run.
@@ -223,24 +251,13 @@
        (`agent/notes/m7-streaming-cpu.md`). It is kernel time that bare reads with as many readers
        cost too, on this machine; no change to the library. On 21 GB, blobhoard is 7-9% faster
        than loose files (5 runs).
-  - **Harness:** `benchmarks/` (dev-only). `run.py --help` describes the suites; data and
-    results live under `/scratch` in `blobhoard-bench` (sources kept, stores deleted). The
-    preliminary read-only run, about 20 minutes:
-    `uv run --group benchmarks python benchmarks/run.py --root <root> --scale 0.05
-    --dataset large lognormal_100k --suite stream startup random --only readers=1,8
-    --repetitions 3`, then `benchmarks/report.py <results>`. Do not edit `benchmarks/*.py` while
-    a run is going: every measurement starts a fresh process.
-  - **Throughput after a warm-up (done 2026-12-15):** `stream` records when each 5% of the payload
-    arrived, and the report shows "steady MiB/s" over the middle half, for every system alike.
-    Leaving out only the start would count data read ahead before it (up to 31 GB/s on 4 GB). It
-    shows "-" if a window is under 5 s; with 8 workers that needs the full-size datasets.
-  - **Baseline settings:** LMDB and SQLite were tuned by measurement on `large` (values are the
-    field defaults in `systems.py`); WebDataset and loose files are reasoned, not measured. Show
-    the user the final settings before the overnight run, then log them as a decision.
-  - **Open:** `metadata_cache.py` (sudo helper that drops cached inodes) is untested as root: the
-    user runs its `check`. File-operation counts (B5) need `strace` from an administrator or the
-    cluster. Not decided by the user: `wids` for random access to WebDataset; zstd-compressed
-    baselines for the compression comparison. No `benchmarks/README.md` yet.
+    5. **To discuss (#78):** with 32 workers WebDataset streams 3-8% faster than blobhoard on NVMe
+       (`agent/notes/m7-more-workers.md`); with 8 blobhoard leads by 24-68%. Runs of 4 s are too
+       short to tell whether it is only the start-up. The final benchmark
+       measures 16 and 32 workers.
+  - The notes of 2026-12-15 (`agent/notes/m7-*.md`) used an older harness (datasets `large` and
+    `lognormal_100k`, suites `startup`, `mixing` and `parts`); it is in the history at a2473ed.
+  - Do not edit `benchmarks/*.py` while a run is going: every measurement starts a fresh process.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk

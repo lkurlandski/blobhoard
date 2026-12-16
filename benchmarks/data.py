@@ -8,36 +8,42 @@ not the speed of generating or opening the input.
 
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import mmap
 import multiprocessing
 import os
 import sys
+from collections.abc import Callable
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from statistics import NormalDist
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
 
 from synthetic import DatasetSpec
-from synthetic import Fixed
+from synthetic import KiB
+from synthetic import Kind
 from synthetic import MiB
 from synthetic import SyntheticObject
 from synthetic import generate
 
-#: Full-size datasets; `--scale` multiplies the number of objects.
+#: Median object size of each dataset.
 DATASETS = {
-    "lognormal_100k": DatasetSpec(500_000, "lognormal_100k"),
-    "large": DatasetSpec(25_000, "large"),
-    "heavy_tail": DatasetSpec(40_000, "heavy_tail"),
-    # One kind of content each, for compression.
-    "text": DatasetSpec(256, Fixed(16 * MiB), {"text": 1}),
-    "structured": DatasetSpec(256, Fixed(16 * MiB), {"structured": 1}),
-    "random": DatasetSpec(256, Fixed(16 * MiB), {"random": 1}),
+    "32k": 32 * KiB,
+    "256k": 256 * KiB,
+    "2m": 2 * MiB,
+    "16m": 16 * MiB,
+    "128m": 128 * MiB,
 }
+DATASET_BYTES = 120e9
+SPREAD = 0.5
+"""Standard deviation of log(size): 90% of the objects are between 0.44 and 2.3 times the median."""
+
+KINDS: tuple[Kind, ...] = ("random", "structured", "text")
+KIND_SHARES = (0.5, 0.3, 0.2)
 
 OBJECT_DTYPE = np.dtype([("offset", "<i8"), ("size", "<i8"), ("sha256", "V32")])
 GENERATOR_PROCESSES = 16
@@ -77,13 +83,6 @@ class Source:
     def digests(self) -> list[bytes]:
         return [bytes(d) for d in self.objects["sha256"]]
 
-    def shuffled(self, seed: int) -> Source:
-        """
-        The same objects in a random order (keys follow the new positions).
-        """
-        order = np.random.default_rng(seed).permutation(len(self))
-        return Source(self.name, self.objects[order], self.payload)
-
     def warm(self) -> None:
         """
         Read the whole payload, so that an ingest finds its input in memory.
@@ -92,6 +91,22 @@ class Source:
         with self.payload.open("rb", buffering=0) as f:
             while f.readinto(buffer):
                 pass
+
+
+def sizes_of(name: str, scale: float = 1.0) -> np.ndarray:
+    """
+    The object sizes of dataset `name`, in the order the objects are stored.
+
+    Sizes are log-normal. They are the distribution's values at evenly spaced quantiles, in random
+    order, instead of random draws, so a dataset has the intended shape at every scale.
+    """
+    median = DATASETS[name]
+    count = max(8, round(DATASET_BYTES * scale / (median * np.exp(SPREAD**2 / 2))))
+    grid = np.linspace(-6, 6, 20001)
+    levels = [NormalDist().cdf(g) for g in grid]
+    z = np.interp((np.arange(count) + 0.5) / count, levels, grid)
+    sizes = np.round(median * np.exp(SPREAD * z)).astype(np.int64)
+    return np.random.default_rng(0).permutation(sizes)
 
 
 def prepare(name: str, root: Path, *, scale: float = 1.0) -> Source:
@@ -103,20 +118,32 @@ def prepare(name: str, root: Path, *, scale: float = 1.0) -> Source:
         root: The directory that holds the sources.
         scale: Multiplies the number of objects.
     """
-    spec = DATASETS[name]
-    spec = dataclasses.replace(spec, count=max(1, round(spec.count * scale)))
-    return prepare_spec(f"{name}-{spec.count}", spec, root)
+
+    def make() -> list[SyntheticObject]:
+        sizes = sizes_of(name, scale).tolist()
+        rng = np.random.default_rng(1)
+        kinds = rng.choice(len(KINDS), len(sizes), p=KIND_SHARES).tolist()
+        return [
+            SyntheticObject(i, size, KINDS[kind], i)
+            for i, (size, kind) in enumerate(zip(sizes, kinds, strict=True))
+        ]
+
+    return _prepare(f"{name}-{scale:g}", make, root)
 
 
 def prepare_spec(label: str, spec: DatasetSpec, root: Path) -> Source:
     """
     Open the source `label` under `root`, generating it from `spec` first if it is not there.
     """
+    return _prepare(label, lambda: list(generate(spec)), root)
+
+
+def _prepare(label: str, make: Callable[[], list[SyntheticObject]], root: Path) -> Source:
     directory = root / label
     table, payload = directory / "objects.npy", directory / "payload.bin"
     if not table.exists():  # written last, so its presence means the payload is complete
         directory.mkdir(parents=True, exist_ok=True)
-        objects = list(generate(spec))
+        objects = make()
         rows = np.zeros(len(objects), dtype=OBJECT_DTYPE)
         rows["size"] = [o.size for o in objects]
         rows["offset"] = np.cumsum(rows["size"]) - rows["size"]
