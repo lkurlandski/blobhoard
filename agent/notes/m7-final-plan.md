@@ -127,7 +127,6 @@ settings in `systems.py`.
 | SQLite, pages of 4 KiB | streams -2% to +7%, random reads -8% to +1% |
 
 Runs with 32 workers vary: loose files with the same settings gave 4,048 and 5,346 MiB/s on `2m`.
-The report has to say that some of the other systems are faster with `prefetch_factor` 4.
 
 ## 6. Order of work on a new machine
 
