@@ -182,11 +182,15 @@ def read_descriptor(root: Path) -> str:
 class Column:
     """
     A user metadata column.
+
+    Attributes:
+        name: The column name.
+        type: One of COLUMN_TYPES.
+        indexed: The column has an SQL index.
     """
 
     name: str
     type: str
-    """One of COLUMN_TYPES."""
     indexed: bool = False
 
 
@@ -195,6 +199,11 @@ class Stats:
     """
     Exact counts recorded in a manifest (FORMAT.md section 4.1): readers use them instead of
     counting, so writers must keep them exact.
+
+    Attributes:
+        objects: Live objects.
+        records: Live records.
+        stored_bytes: Bytes the live objects occupy in shards.
     """
 
     objects: int = 0
@@ -206,6 +215,19 @@ class Stats:
 class Manifest:
     """
     One snapshot manifest.
+
+    Attributes:
+        store_id: The store's identifier.
+        number: The snapshot number.
+        parent: The snapshot it was made from; None for the first.
+        created: When it was published (RFC 3339, UTC).
+        indexes: Index files, relative to the store root.
+        deleted: The deletion list; None if nothing is deleted.
+        catalogs: Catalog files, oldest first.
+        catalog_sha256: The SHA-256 (hex) of each file in `catalogs`, in the same order.
+        schema: The user columns.
+        stats: Exact counts.
+        message: The message given at commit.
     """
 
     store_id: str
@@ -215,9 +237,7 @@ class Manifest:
     indexes: tuple[str, ...] = ()
     deleted: str | None = None
     catalogs: tuple[str, ...] = ()
-    """Oldest first."""
     catalog_sha256: tuple[str, ...] = ()
-    """The SHA-256 (hex) of each file in `catalogs`, in the same order."""
     schema: tuple[Column, ...] = ()
     stats: Stats = field(default_factory=Stats)
     message: str = ""

@@ -63,6 +63,15 @@ _PADDING_ID = 0xD935
 class SelectionSpec(TypedDict):
     """
     JSON-serializable description of how a selection was made (informative).
+
+    Attributes:
+        store_id: The store's identifier.
+        snapshot: The snapshot the selection was made in.
+        where: The SQL filter; None for none.
+        params: The filter's parameters.
+        keys_digest: SHA-256 of the explicit key list, if one was given (the list itself is not
+            stored).
+        steps: The `split`/`sample`/remap operations applied, in order.
     """
 
     store_id: str
@@ -70,9 +79,7 @@ class SelectionSpec(TypedDict):
     where: str | None
     params: list[MetaValue] | dict[str, MetaValue]
     keys_digest: str | None
-    """SHA-256 of the explicit key list, if one was given (the list itself is not stored)."""
     steps: list[dict[str, object]]
-    """The `split`/`sample`/remap operations applied, in order."""
 
 
 ################################################################################
@@ -85,9 +92,12 @@ class _ColumnData:
     """
     The values of one metadata column for every object of a selection, in row order.
 
-    INTEGER and REAL columns are one array (`values`); TEXT and BLOB columns are byte `offsets`
-    (n + 1 entries) into `data` (UTF-8 for TEXT). `null` marks NULL values and is None when
-    there are none.
+    Attributes:
+        type: The column's SQL type.
+        values: INTEGER and REAL columns: one value per object.
+        offsets: TEXT and BLOB columns: n + 1 byte offsets into `data`.
+        data: TEXT and BLOB columns: the values back to back (UTF-8 for TEXT).
+        null: Marks NULL values; None when there are none.
     """
 
     type: str
@@ -231,8 +241,8 @@ class Selection:
         self._spec = spec
         self._keys = keys
         self._columns: dict[str, _ColumnData] = dict(columns or {})
+        # The saved file this selection was loaded from unchanged: (path, size, mtime_ns).
         self._source: tuple[str, int, int] | None = None
-        """The saved file this selection was loaded from unchanged: (path, size, mtime_ns)."""
 
     @override
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
@@ -787,11 +797,21 @@ def _write_file(path: Path, header: bytes, arrays: Mapping[str, np.ndarray]) -> 
 
 @dataclass(frozen=True, slots=True)
 class _SavedFile:
+    """
+    The contents of a saved selection file.
+
+    Attributes:
+        store_id: The store's identifier.
+        snapshot: The snapshot the selection was saved in.
+        spec: How the selection was made.
+        columns: Materialized column names and their SQL types.
+        arrays: Every array in the file by member name, mapped from the file.
+    """
+
     store_id: str
     snapshot: int
     spec: SelectionSpec
     columns: dict[str, str]
-    """Materialized column names and their SQL types."""
     arrays: dict[str, np.ndarray]
 
 
@@ -881,6 +901,11 @@ def _map_array(path: Path, mapped: mmap.mmap, info: zipfile.ZipInfo) -> np.ndarr
 class _MappedReader:
     """
     A minimal file object over a region of a map, for NumPy's .npy header readers.
+
+    Attributes:
+        mapped: The map.
+        pos: The current position in the map.
+        end: The end of the region.
     """
 
     def __init__(self, mapped: mmap.mmap, start: int, end: int) -> None:

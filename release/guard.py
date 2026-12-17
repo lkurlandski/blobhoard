@@ -54,6 +54,15 @@ SKIP_DIRS = frozenset(
 
 @dataclass(frozen=True)
 class Allow:
+    """
+    One `[[allow]]` entry of the configuration.
+
+    Attributes:
+        path: fnmatch pattern of the file path.
+        text: The line must match this.
+        reason: Why the match is legitimate.
+    """
+
     path: str
     text: re.Pattern[bytes]
     reason: str
@@ -61,6 +70,16 @@ class Allow:
 
 @dataclass(frozen=True)
 class Config:
+    """
+    The guard's configuration.
+
+    Attributes:
+        forbidden_names: Path components that must not appear, lower-cased fnmatch patterns.
+        patterns: Content that must not appear.
+        allow: Legitimate matches of `patterns`.
+        wheel_members, sdist_members: The expected members of the built distributions.
+    """
+
     forbidden_names: tuple[str, ...]
     patterns: tuple[re.Pattern[bytes], ...]
     allow: tuple[Allow, ...]
@@ -88,6 +107,14 @@ class Config:
 
 @dataclass(frozen=True)
 class Finding:
+    """
+    One problem found.
+
+    Attributes:
+        where: The file, member or commit concerned.
+        what: What is wrong.
+    """
+
     where: str
     what: str
 
@@ -97,6 +124,14 @@ class Finding:
 
 
 class Scanner:
+    """
+    Collects findings across files.
+
+    Attributes:
+        config: The configuration.
+        findings: Everything found so far.
+    """
+
     def __init__(self, config: Config) -> None:
         self.config = config
         self.findings: list[Finding] = []

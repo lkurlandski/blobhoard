@@ -51,12 +51,16 @@ RECORD_BLOCK = 1 << 20
 class Findings:
     """
     What verification found.
+
+    Attributes:
+        objects_checked: Objects examined.
+        bytes_checked: Bytes of content read and hashed.
+        problems: (path, message, digest or None) of every problem.
     """
 
     objects_checked: int = 0
     bytes_checked: int = 0
     problems: list[tuple[str, str, bytes | None]] = field(default_factory=list)
-    """(path, message, digest or None)."""
 
     def add(self, path: str, message: str, digest: bytes | None = None) -> None:
         self.problems.append((path, message, digest))
@@ -395,6 +399,11 @@ def _hash_open_shard(
 class RepairPlan:
     """
     The files of a repaired snapshot.
+
+    Attributes:
+        indexes: The index files to keep.
+        deleted: The digests of the deletion list.
+        stats: The recounted statistics.
     """
 
     indexes: list[str]

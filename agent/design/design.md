@@ -2,7 +2,7 @@
 
 **Status: Phase 1 design, revised after three review rounds (2026-12-13). Dev-only until the
 implementation is finished; a simplified public explanation is written before the first
-release.** The on-disk format is specified in [`FORMAT.md`](FORMAT.md); the proposed Python
+release.** The on-disk format is specified in [`FORMAT.md`](../../FORMAT.md); the proposed Python
 API is in [`api/`](api/blobhoard/__init__.pyi). Decision numbers (#n) refer to
 `agent/decisions.md`.
 

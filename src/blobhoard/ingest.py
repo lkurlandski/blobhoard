@@ -350,6 +350,9 @@ class _TarFile:
     `tarfile` takes a damaged or missing header after the first member for the end of the archive,
     which would silently leave out everything behind it. When it reports the end, the last piece
     it read must therefore be the end-of-archive marker.
+
+    Attributes:
+        tell: The file's own `tell`.
     """
 
     def __init__(self, file: BinaryIO) -> None:
@@ -518,6 +521,12 @@ class _Crcs:
     The CRC-32 of source entries, from their shards' central directories. Read only for
     entries that are copied (content the target holds is skipped without any read), from the
     writer's threads, so the few most recent directories are cached under a lock.
+
+    Attributes:
+        root: The source store's root.
+        lock: Guards `directories`.
+        directories: (data offsets, ENTRY_DTYPE records) of the most recently used shards' central
+            directories, by path, least recently used first.
     """
 
     def __init__(self, root: Path) -> None:

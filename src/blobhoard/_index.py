@@ -156,7 +156,7 @@ class ShardRecord:
     """
     One shard as an index describes it.
 
-    Args:
+    Attributes:
         path: Path of the shard relative to the store root, with '/' separators.
         file_size: Size of the shard file.
         locations: LOCATION_DTYPE records of its objects in physical order (the shard field is
@@ -304,6 +304,11 @@ def _count_buckets(counts: np.ndarray, prefixes: np.ndarray, bits: int) -> None:
 class _HashingWriter:
     """
     Writes a file sequentially, hashing every byte, with zero padding up to section offsets.
+
+    Attributes:
+        f: The file.
+        sha: SHA-256 of everything written so far.
+        pos: Bytes written so far.
     """
 
     def __init__(self, f: BinaryIO) -> None:
@@ -420,6 +425,12 @@ def _new_file(path: str | os.PathLike[str]) -> Generator[BinaryIO]:
 class IndexShard:
     """
     One entry of an index's shard table.
+
+    Attributes:
+        path: Path of the shard relative to the store root.
+        file_size: Size of the shard file.
+        first_row: Row of its first object.
+        rows: Number of its objects.
     """
 
     path: str
@@ -455,6 +466,17 @@ class Index:
 
     Args:
         path: The index file.
+
+    Attributes:
+        path: The argument.
+        version: The file's format version, (major, minor).
+        fanout_bits: Bits of the digest prefix that the fanout table covers.
+        fanout: The fanout table: for each prefix value, the number of rows whose prefix is at
+            most that value.
+        lookup: LOOKUP_DTYPE records sorted by digest prefix.
+        locations: LOCATION_DTYPE records, one per row, in physical order.
+        chunks: CHUNK_DTYPE records, in physical order.
+        shards: The shard table.
 
     Raises:
         FormatError: The file is not an index of a supported version.
@@ -731,7 +753,7 @@ class MergeInput:
     """
     One input of `merge_indexes` and what to leave out of it.
 
-    Args:
+    Attributes:
         index: The index file.
         dropped_rows: Rows to leave out (any order, numpy integer array).
         dropped_shards: Shard numbers whose rows are all left out.
@@ -745,6 +767,16 @@ class MergeInput:
 class _Renumbering:
     """
     How the rows and shards of one merge input map to the output.
+
+    Attributes:
+        index: The input's index file.
+        row_base: Output row of the input's first kept row.
+        first: First row of each input shard.
+        rows: Dropped rows, sorted, without those of dropped shards.
+        kept: Rows kept per input shard.
+        out_shard: Output shard number of each input shard; -1 where none is kept.
+        removed_before: Rows removed in the input shards before each one.
+        rows_before_shard: Position in `rows` of each input shard's first dropped row.
     """
 
     def __init__(self, inp: MergeInput, shard_base: int, row_base: int) -> None:

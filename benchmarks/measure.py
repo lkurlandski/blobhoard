@@ -193,6 +193,10 @@ class Cost:
     Peak memory counts anonymous memory of this process and its descendants, sampled while the
     work runs. Resident memory would be misleading: pages of a memory-mapped database count as
     resident although they are the kernel's cache and can be dropped at any time.
+
+    Attributes:
+        seconds: Wall-clock time of the work, set on exit.
+        result: The measurements, filled on exit.
     """
 
     SAMPLE_SECONDS = 0.05

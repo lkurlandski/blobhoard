@@ -1,7 +1,8 @@
 # blobhoard on-disk format, version 1.0 (draft)
 
-**Status: draft, dev-only until implementation is finished.** This document is the contract
-between writers and readers. It will be frozen as format 1.0 with the first release.
+**Status: draft.** This document is the contract between writers and readers: anyone can read
+or write a store from it, without the blobhoard package. It will be frozen as format 1.0 with
+the first release; until then it may still change.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. All integers are
 unsigned and little-endian unless stated otherwise. "Hex digest" means the 64-character
@@ -176,8 +177,8 @@ ZIP64-capable reader can list it and the library can rely on fixed layouts.
   split or spanned archives.
 - `N` MAY be zero. Entry names are unique within a shard.
 - The order of entries is chosen by the writer. Writers SHOULD place objects so that each shard
-  is a uniform random sample of the objects written in the same batch (see the design notes);
-  readers MUST NOT depend on any order.
+  is a uniform random sample of the objects written in the same batch, so that reading any part
+  of a shard in sequence yields well-mixed objects; readers MUST NOT depend on any order.
 
 ### 5.2 Entry name
 

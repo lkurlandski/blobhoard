@@ -7,8 +7,8 @@
 
 src/
 tests/
-docs/
 README.md
+FORMAT.md
 LICENSE
 pyproject.toml
 uv.lock
@@ -16,3 +16,21 @@ uv.lock
 .pre-commit-config.yaml
 .github/workflows/ci.yml
 .github/workflows/publish.yml
+
+# Benchmarks: everything but units.py, a tuning tool for a settled question.
+benchmarks/README.md
+benchmarks/data.py
+benchmarks/figures.py
+benchmarks/measure.py
+benchmarks/metadata_cache.py
+benchmarks/pytest.ini
+benchmarks/report.py
+benchmarks/results.py
+benchmarks/ruff.toml
+benchmarks/run.py
+benchmarks/synthetic_store.py
+benchmarks/systems.py
+benchmarks/test_metadata_cache.py
+benchmarks/test_report.py
+benchmarks/test_systems.py
+benchmarks/ty.toml

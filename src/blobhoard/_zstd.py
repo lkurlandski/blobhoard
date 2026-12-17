@@ -137,6 +137,9 @@ class SeekableCompressor:
     Args:
         frame_size: Original bytes per frame.
         level: zstd compression level.
+
+    Attributes:
+        frame_size, level: The arguments.
     """
 
     def __init__(self, *, frame_size: int = DEFAULT_FRAME_SIZE, level: int = DEFAULT_LEVEL):
@@ -190,14 +193,16 @@ class SeekableCompressor:
 class SeekTable:
     """
     Frame layout of one seekable stream.
+
+    Attributes:
+        frame_size: Original bytes per frame; the last frame may be shorter.
+        size: Total original size.
+        offsets: Start of each frame in the stream, plus the end of the last frame (uint64).
     """
 
     frame_size: int
-    """Original bytes per frame; the last frame may be shorter."""
     size: int
-    """Total original size."""
     offsets: np.ndarray
-    """Start of each frame in the stream, plus the end of the last frame (uint64)."""
 
     @property
     def frames(self) -> int:

@@ -65,6 +65,11 @@ type Decode[T] = Callable[[bytes], T]
 class Stored:
     """
     A dataset stored in some system: where, and what its user knows about it.
+
+    Attributes:
+        path: Where the system keeps it.
+        count: Number of objects.
+        total_bytes: Their total size.
     """
 
     path: Path
@@ -93,13 +98,16 @@ class Reader(Protocol):
 class System(Protocol):
     """
     One storage system with its settings.
+
+    Attributes:
+        name: The name results are recorded under.
+        parallel_ingest: Whether `ingest` can use more than one worker.
+        stored: The settings that change what is stored, not only how it is read.
     """
 
     name: ClassVar[str]
     parallel_ingest: ClassVar[bool]
-    """Whether `ingest` can use more than one worker."""
     stored: ClassVar[tuple[str, ...]]
-    """The settings that change what is stored, not only how it is read."""
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None: ...
     def reader(self, path: Path, *, random: bool = True) -> Reader: ...
@@ -218,6 +226,11 @@ def _file_path(root: str, key: str) -> str:
 class Files:
     """
     One file per object, 1000 to a directory, written by a pool of threads.
+
+    Attributes:
+        read_threads: Threads that read ahead when iterating in one process.
+        prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
+            default.
     """
 
     name: ClassVar[str] = "files"
@@ -226,7 +239,6 @@ class Files:
 
     read_threads: int = 4
     prefetch_factor: int = 2
-    """Batches that each worker of a data loader prepares ahead; 2 is PyTorch's default."""
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         for first in range(0, len(source), 1000):
@@ -300,6 +312,19 @@ class WebDataset:
     Streams read shards from start to end. Shuffling is the library's usual combination: shards in
     random order, then a buffer that items are drawn from at random. Random reads use `wids`, the
     companion package for that.
+
+    Attributes:
+        write_buffer: Buffer size of each shard file being written.
+        shard_divisor: Shards are this many times smaller than asked for. A worker process reads
+            whole shards, so with more of them the work is spread more evenly.
+        shuffle_bytes: Expected content of the shuffle buffer of one process. The library counts
+            items, so this is divided by the mean object size. The default is what blobhoard's
+            default window holds.
+        open_shards: Shards `wids` keeps open; its default of 10 would open one for nearly every
+            random read.
+        read_buffer: Bytes per read of a stream (GOPEN_BUFFER); -1 leaves it to Python.
+        prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
+            default.
     """
 
     name: ClassVar[str] = "webdataset"
@@ -308,19 +333,9 @@ class WebDataset:
 
     write_buffer: int = 1 * MiB
     shard_divisor: int = 2
-    """
-    Shards are this many times smaller than asked for. A worker process reads whole shards, so
-    with more of them the work is spread more evenly.
-    """
     shuffle_bytes: int = 256 * MiB
-    """
-    Expected content of the shuffle buffer of one process. The library counts items, so this is
-    divided by the mean object size. The default is what blobhoard's default window holds.
-    """
     open_shards: int = 128
-    """Shards `wids` keeps open; its default of 10 would open one for nearly every random read."""
     read_buffer: int = -1
-    """Bytes per read of a stream (GOPEN_BUFFER); -1 leaves it to Python."""
     prefetch_factor: int = 2
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
@@ -460,6 +475,16 @@ class _LmdbReader:
 class Lmdb:
     """
     One LMDB environment, loaded in key order without syncing until the end.
+
+    Attributes:
+        engine: The major version of LMDB: 0 (0.9, the binding's default) or 1.
+        writemap: Write through a writable memory map instead of `write` calls.
+        transaction_bytes: Bytes written per transaction during ingest.
+        random_readahead: Keep the kernel's read-ahead on for random reads too (streams always
+            have it).
+        read_threads: Threads that read ahead when iterating in one process.
+        prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
+            default.
     """
 
     name: ClassVar[str] = "lmdb"
@@ -467,13 +492,11 @@ class Lmdb:
     stored: ClassVar[tuple[str, ...]] = ("engine", "writemap", "transaction_bytes")
 
     engine: int = 0
-    """The major version of LMDB: 0 (0.9, the binding's default) or 1."""
     writemap: bool = True
     transaction_bytes: int = 64 * MiB
     random_readahead: bool = True
     read_threads: int = 4
     prefetch_factor: int = 2
-    """Batches that each worker of a data loader prepares ahead; 2 is PyTorch's default."""
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -553,6 +576,13 @@ class _SqliteReader:
 class Sqlite:
     """
     One database with the objects in a blob column, loaded in one transaction.
+
+    Attributes:
+        page_size: The database page size.
+        auto_vacuum: INCREMENTAL keeps a map of pages that also speeds up seeking within a blob.
+        read_threads: Threads that read ahead when iterating in one process.
+        prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
+            default.
     """
 
     name: ClassVar[str] = "sqlite"
@@ -561,10 +591,8 @@ class Sqlite:
 
     page_size: int = 16384
     auto_vacuum: Literal["NONE", "INCREMENTAL"] = "INCREMENTAL"
-    """INCREMENTAL keeps a map of pages that also speeds up seeking within a blob."""
     read_threads: int = 4
     prefetch_factor: int = 2
-    """Batches that each worker of a data loader prepares ahead; 2 is PyTorch's default."""
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -610,6 +638,12 @@ class Sqlite:
 class Blobhoard:
     """
     The library itself, with its defaults.
+
+    Attributes:
+        chunk_size, alignment, compress, frame_size: As in `Store.writer`.
+        commits: Batches the dataset is ingested in, each published on its own.
+        optimize: Whether to end the ingest with `Writer.optimize`.
+        shuffle, window, prefetch_bytes, prefetch_threads, read_size: As in `Store.stream`.
     """
 
     name: ClassVar[str] = "blobhoard"
@@ -628,9 +662,7 @@ class Blobhoard:
     compress: bool = False
     frame_size: int = 2 * MiB
     commits: int = 1
-    """Batches the dataset is ingested in, each published on its own."""
     optimize: bool = False
-    """Whether to end the ingest with `Writer.optimize`."""
     shuffle: Literal["chunks", "exact"] = "chunks"
     window: int = 4
     prefetch_bytes: int = 256 * MiB

@@ -25,6 +25,9 @@ type State = dict[str, tuple[bytes, int]]
 class _Failures:
     """
     Makes the n-th of the following writes, syncs, links and named steps fail, once.
+
+    Attributes:
+        left: Operations to let through before the failure; None for no failure.
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:

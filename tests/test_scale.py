@@ -285,6 +285,12 @@ def test_catalog_at_scale(tmp_path: Path):
 class _SyntheticView:
     """
     The parts of a snapshot view that planning uses, over one synthetic index file.
+
+    Attributes:
+        indexes: The one index file.
+        row_bases: Global row of each index file's first row, and the total.
+        deleted_global_rows: Global rows of deleted objects (none).
+        deleted: Digests of deleted objects (none).
     """
 
     def __init__(self, index: _index.Index) -> None:

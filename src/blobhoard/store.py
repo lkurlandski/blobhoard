@@ -176,38 +176,55 @@ type Ref = str | Digest
 class ObjectInfo:
     """
     Location and size of one stored object, plus the record when looked up by key.
+
+    Attributes:
+        digest: The object's content digest.
+        size: Original size in bytes.
+        stored_size: Bytes occupied in the shard (after compression, without headers).
+        compressed: The object is stored zstd-compressed.
+        key: The key used for the lookup; None when looked up by digest.
+        meta: The record's metadata columns; None when looked up by digest.
     """
 
     digest: Digest
     size: int
-    """Original size in bytes."""
     stored_size: int
-    """Bytes occupied in the shard (after compression, without headers)."""
     compressed: bool
     key: str | None
-    """The key used for the lookup; None when looked up by digest."""
     meta: Mapping[str, MetaValue] | None
-    """The record's metadata columns; None when looked up by digest."""
 
 
 @dataclass(frozen=True, slots=True)
 class RecordInfo:
     """
     One record: a key, the object it names and its metadata (see `Store.records`).
+
+    Attributes:
+        key: The record's key.
+        digest: The digest of the object it names.
+        size: Original size of the object in bytes.
+        meta: Every schema column; None where the record has no value.
     """
 
     key: str
     digest: Digest
     size: int
-    """Original size of the object in bytes."""
     meta: Mapping[str, MetaValue]
-    """Every schema column; None where the record has no value."""
 
 
 @dataclass(frozen=True, slots=True)
 class SnapshotInfo:
     """
     Summary of one snapshot, from its manifest.
+
+    Attributes:
+        number: The snapshot number.
+        parent: The snapshot it was made from; None for the first.
+        created: When it was published (RFC 3339, UTC).
+        objects: Live objects.
+        records: Live records.
+        stored_bytes: Bytes the live objects occupy in shards.
+        message: The message given at commit.
     """
 
     number: int
@@ -223,26 +240,33 @@ class SnapshotInfo:
 class Problem:
     """
     One problem found by `Store.verify`.
+
+    Attributes:
+        path: The file concerned, relative to the store root.
+        message: What is wrong.
+        digest: The object concerned, if the problem is about one.
     """
 
     path: str
-    """The file concerned, relative to the store root."""
     message: str
     digest: Digest | None
-    """The object concerned, if the problem is about one."""
 
 
 @dataclass(frozen=True, slots=True)
 class VerifyReport:
     """
     The result of `Store.verify`.
+
+    Attributes:
+        level: The level that was checked.
+        objects_checked: Objects examined (hashed, at level "full").
+        bytes_checked: Bytes of content read and hashed (level "full" only).
+        problems: Everything found; empty if the store is sound.
     """
 
     level: str
     objects_checked: int
-    """Objects examined (hashed, at level "full")."""
     bytes_checked: int
-    """Bytes of content read and hashed (level "full" only)."""
     problems: list[Problem]
 
     @property
@@ -254,11 +278,15 @@ class VerifyReport:
 class GcReport:
     """
     The result of `Writer.gc`.
+
+    Attributes:
+        snapshots_removed: Numbers of the snapshots removed.
+        files_removed: Files deleted, manifests included.
+        bytes_freed: Bytes of the files deleted.
     """
 
     snapshots_removed: list[int]
     files_removed: int
-    """Files deleted, manifests included."""
     bytes_freed: int
 
 
@@ -1119,6 +1147,10 @@ def _read_into(f: io.RawIOBase | io.BufferedIOBase) -> Iterator[memoryview]:
 class _Slot:
     """
     One open shard of the writer's batch.
+
+    Attributes:
+        writer: The shard being written.
+        relpath: Its path relative to the store root.
     """
 
     def __init__(self, writer: _shard.ShardWriter, relpath: str) -> None:
@@ -1131,13 +1163,18 @@ class _Copy:
     """
     An entry of another store's shard, copied byte for byte (its digest is known, so content
     already stored is skipped without reading it).
+
+    Attributes:
+        shard: The source shard.
+        loc: Where the entry is in it.
+        digest: The entry's digest.
+        crc: The entry's CRC-32 (read from the source's central directory only when copying).
     """
 
     shard: _shard.OpenShard
     loc: _shard.Location
     digest: bytes
     crc: Callable[[], int]
-    """The entry's CRC-32 (read from the source's central directory only when copying)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1146,6 +1183,10 @@ class _Sequential:
     A file that can be read only until the item after it is requested (a member of a tar
     stream). A parallel `put_many` reads it before moving on: into memory if it is at most
     SOURCE_BLOCK bytes, otherwise into its shard on the calling thread.
+
+    Attributes:
+        file: The file, positioned at the member's first byte.
+        size: The member's size in bytes.
     """
 
     file: BinaryIO
@@ -1161,12 +1202,16 @@ type _Item = tuple[str | None, _Content, Mapping[str, MetaValue] | None]
 class _Stored:
     """
     The outcome of writing one object's content.
+
+    Attributes:
+        digest: The content's digest.
+        size: Original size in bytes.
+        slot: The slot it was written to; None if the content was already stored.
     """
 
     digest: bytes
     size: int
     slot: int | None
-    """The slot it was written to; None if the content was already stored."""
 
 
 class Writer:

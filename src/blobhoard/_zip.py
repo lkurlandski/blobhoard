@@ -273,13 +273,18 @@ _HEX_VALUE[np.frombuffer(b"0123456789abcdef", dtype=np.uint8)] = np.arange(16, d
 class Directory:
     """
     The parsed tail of a shard.
+
+    Attributes:
+        alignment: Alignment of entry data, from the shard descriptor.
+        descriptor: The shard descriptor (the archive comment).
+        cd_offset: Offset of the central directory.
+        entries: ENTRY_DTYPE records in directory order, which is also physical order.
     """
 
     alignment: int
     descriptor: dict[str, object]
     cd_offset: int
     entries: np.ndarray
-    """ENTRY_DTYPE records in directory order, which is also physical order."""
 
     @property
     def data_offsets(self) -> np.ndarray:
@@ -419,6 +424,15 @@ def _decode_central(rec: np.ndarray, cd_offset: int) -> np.ndarray:
 class LocalHeader:
     """
     A decoded local file header.
+
+    Attributes:
+        name: The entry name.
+        method: ZIP compression method (0 stored, 93 zstd).
+        crc: CRC-32 of the stored bytes.
+        size: Original size.
+        stored_size: Bytes of entry data.
+        alignment: Alignment recorded in the header's alignment block.
+        header_size: Bytes from the start of the header to the start of the data.
     """
 
     name: bytes
@@ -428,7 +442,6 @@ class LocalHeader:
     stored_size: int
     alignment: int
     header_size: int
-    """Bytes from the start of the header to the start of the data."""
 
 
 def parse_local_header(buf: bytes) -> LocalHeader:

@@ -20,6 +20,9 @@ from blobhoard import Item
 class Tagged(IterableDataset[tuple[int, int]]):
     """
     Worker `w` yields `(w, 0), (w, 1), ...`, `lengths[w]` items in all.
+
+    Attributes:
+        lengths: Items per worker.
     """
 
     def __init__(self, lengths: list[int]) -> None:
@@ -37,6 +40,10 @@ class EpochProbe(IterableDataset[tuple[int, int]]):
     """
     Yields the epoch it sees: a plain attribute and a shared-memory tensor, both set in the main
     process between epochs.
+
+    Attributes:
+        plain: The epoch, as a plain attribute.
+        shared: The epoch, in shared memory.
     """
 
     def __init__(self) -> None:

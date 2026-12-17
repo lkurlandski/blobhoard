@@ -30,15 +30,19 @@ class View:
     Args:
         root: The store root.
         manifest: The snapshot's manifest.
+
+    Attributes:
+        root, manifest: The arguments.
+        damaged: Files that failed to open, with the reason.
+        loaded: The index files in manifest order; None where one is damaged.
+        catalogs: The snapshot's catalog files.
     """
 
     def __init__(self, root: Path, manifest: Manifest) -> None:
         self.root = root
         self.manifest = manifest
         self.damaged: dict[str, str] = {}
-        """Files that failed to open, with the reason."""
         self.loaded: list[_index.Index | None] = []
-        """The index files in manifest order; None where one is damaged."""
         for path in manifest.indexes:
             try:
                 self.loaded.append(_index.Index(root / path))

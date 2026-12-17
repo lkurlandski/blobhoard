@@ -24,6 +24,14 @@ ALLOWLIST = REPO / "release" / "public-paths.txt"
 
 @dataclass(frozen=True)
 class Allowlist:
+    """
+    The paths of the allowlist file.
+
+    Attributes:
+        files: Exact files.
+        dirs: Directories, included recursively (each ending in "/").
+    """
+
     files: frozenset[str]
     dirs: tuple[str, ...]
 

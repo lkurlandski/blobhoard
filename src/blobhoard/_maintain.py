@@ -150,17 +150,22 @@ def _merge_catalogs(
 class _Shard:
     """
     One shard of the snapshot and how much of it is alive.
+
+    Attributes:
+        index: Position of its index file in the snapshot.
+        number: Its number in that index file.
+        path: Its path relative to the store root.
+        file_size: Size of the shard file.
+        live_rows: Objects in it that are not deleted.
+        rewritten_size: The size of the shard if it were rewritten with only its live objects.
     """
 
     index: int
-    """Position of its index file in the snapshot."""
     number: int
-    """Its number in that index file."""
     path: str
     file_size: int
     live_rows: int
     rewritten_size: int
-    """The size of the shard if it were rewritten with only its live objects."""
 
     @property
     def dead_fraction(self) -> float:
@@ -306,6 +311,18 @@ def _remove_created(created: Sequence[Path]) -> None:
 class _Output:
     """
     New shards of one batch, rolled over at `shard_size`, indexed in temporary files.
+
+    Attributes:
+        root, batch, shard_size, chunk_size, alignment: The arguments.
+        created: Every file and directory made, appended to as they are made (the caller removes
+            them if the operation fails).
+        directory: The batch's shard directory.
+        writer: The shard being written; None between shards.
+        relpath: Path of the shard being written, relative to the store root.
+        seq: Sequence number of the next shard.
+        finished: Shards finished since the last temporary index file.
+        finished_rows: Objects in `finished`.
+        temporary: The temporary index files written so far.
     """
 
     def __init__(
@@ -474,6 +491,15 @@ def _crcs(root: Path, shard_path: str, locations: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True, slots=True)
 class GcResult:
+    """
+    What `gc` removed.
+
+    Attributes:
+        snapshots_removed: Numbers of the snapshots removed.
+        files_removed: Files deleted, manifests included.
+        bytes_freed: Bytes of the files deleted.
+    """
+
     snapshots_removed: list[int]
     files_removed: int
     bytes_freed: int

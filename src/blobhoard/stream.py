@@ -85,6 +85,18 @@ type Uneven = Literal["truncate", "repeat", "allow"]
 class StreamState(TypedDict):
     """
     A stream's position, saved with a training checkpoint (see `Stream.state_dict`).
+
+    Attributes:
+        selection: How the selection was made.
+        shuffle: The shuffle mode.
+        window: Units mixed together with `shuffle="chunks"`.
+        seed: The seed of the order.
+        epoch: The epoch the position is in.
+        world_size: Number of ranks.
+        rank: This rank.
+        num_workers: Workers per rank.
+        uneven: How unequal shares of the ranks are handled.
+        consumed: Items yielded by this rank in this epoch (across its workers).
     """
 
     selection: SelectionSpec
@@ -97,7 +109,6 @@ class StreamState(TypedDict):
     num_workers: int
     uneven: str
     consumed: int
-    """Items yielded by this rank in this epoch (across its workers)."""
 
 
 ################################################################################
@@ -174,16 +185,18 @@ def _padded_lengths(lengths: np.ndarray, target: int) -> np.ndarray:
 class _Units:
     """
     The selection's units in physical order: the members of one chunk each.
+
+    Attributes:
+        index: Index file number of each unit.
+        start: Position of the unit's first member in the selection.
+        count: Members per unit (at least 1).
+        length: Bytes the unit's chunk spans.
     """
 
     index: np.ndarray
-    """Index file number of each unit."""
     start: np.ndarray
-    """Position of the unit's first member in the selection."""
     count: np.ndarray
-    """Members per unit (at least 1)."""
     length: np.ndarray
-    """Bytes the unit's chunk spans."""
 
 
 def _units(selection: Selection) -> _Units:
@@ -218,12 +231,14 @@ def _units(selection: Selection) -> _Units:
 class _Plan:
     """
     One epoch's assignment of work to slots.
+
+    Attributes:
+        lengths: Items per slot (slot = rank + world_size * worker).
+        unit_order: For "chunks" and "none": the units, in the order they are dealt.
     """
 
     lengths: np.ndarray
-    """Items per slot (slot = rank + world_size * worker)."""
     unit_order: np.ndarray
-    """For "chunks" and "none": the units, in the order they are dealt."""
 
 
 def _slot(rank: int, worker: int, world_size: int) -> int:
@@ -238,6 +253,11 @@ def _slot(rank: int, worker: int, world_size: int) -> int:
 class Item:
     """
     One object yielded by a `Stream`.
+
+    Attributes:
+        digest: The object's content digest.
+        size: Original size in bytes.
+        columns: The selection's materialized columns (free; see `Selection.save`).
     """
 
     __slots__ = ("_data", "_key", "_loc", "_path", "_store", "_view", "columns", "digest", "size")
@@ -262,7 +282,6 @@ class Item:
         self.digest = digest
         self.size = loc.size
         self.columns = columns
-        """The selection's materialized columns (free; see `Selection.save`)."""
 
     @property
     def key(self) -> str:
@@ -352,22 +371,36 @@ def _item_at(store: Store, selection: Selection, position: int) -> Item:
 class _Request:
     """
     Members of one shard to read together.
+
+    Attributes:
+        index: Index file number of the shard.
+        positions: The members' positions in the selection, in physical order.
+        nbytes: About how many bytes reading it takes (counted against the prefetch budget).
     """
 
     index: int
     positions: np.ndarray
-    """The members' positions in the selection, in physical order."""
     nbytes: int
-    """About how many bytes reading it takes (counted against the prefetch budget)."""
 
 
 @dataclass(slots=True)
 class _Fetched:
+    """
+    The result of a `_Request`.
+
+    Attributes:
+        positions: The members' positions in the selection, in physical order.
+        path: The shard's path relative to the store root.
+        locs: The members' location records.
+        data: Each member's stored bytes; None for objects read when used, and once its item is
+            made.
+        shard: The open shard, held so that objects read when used can still be read.
+    """
+
     positions: np.ndarray
     path: str
     locs: np.ndarray
     data: list[bytes | memoryview | None]
-    """Each member's stored bytes; None for objects read when used, and once its item is made."""
     shard: _shard.OpenShard
 
 
@@ -433,15 +466,13 @@ class Stream(Iterable[Item]):
         self._prefetch_bytes = prefetch_bytes
         self._prefetch_threads = prefetch_threads
         self._read_size = read_size
+        # Rank-level items consumed before the next iteration starts.
         self._consumed = 0
-        """Rank-level items consumed before the next iteration starts."""
+        # Whether the position was loaded and no iteration has started from it yet.
         self._resumed = False
-        """Whether the position was loaded and no iteration has started from it yet."""
+        # For a worker's stream: where its next iteration starts in its own sequence, set by a
+        # consumer that maps its position to workers itself (overrides `_consumed`).
         self._start: int | None = None
-        """
-        For a worker's stream: where its next iteration starts in its own sequence, set by a
-        consumer that maps its position to workers itself (overrides `_consumed`).
-        """
         self._units: _Units | None = None
         self._plan: tuple[int, _Plan] | None = None
 

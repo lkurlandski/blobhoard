@@ -59,6 +59,12 @@ def key_of(position: int) -> str:
 class Source:
     """
     A prepared dataset: `len(source)` objects, each with a key and a read-only view of its bytes.
+
+    Attributes:
+        name: The dataset's name.
+        objects: OBJECT_DTYPE records: where in `payload` each object starts, its size and SHA-256.
+        payload: The file holding every object's bytes.
+        total_bytes: The objects' total size.
     """
 
     def __init__(self, name: str, objects: np.ndarray, payload: Path) -> None:

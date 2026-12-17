@@ -94,13 +94,21 @@ def pread_exact(fd: int, offset: int, size: int) -> bytes:
 class Entry:
     """
     One object written to a shard.
+
+    Attributes:
+        digest: The content digest.
+        method: ZIP compression method (0 stored, 93 zstd).
+        crc: CRC-32 of the stored bytes.
+        size: Original size.
+        stored_size: Bytes of entry data.
+        header_offset: Offset of its local file header.
+        data_offset: Offset of its data.
     """
 
     digest: bytes
     method: int
     crc: int
     size: int
-    """Original size."""
     stored_size: int
     header_offset: int
     data_offset: int
@@ -109,6 +117,9 @@ class Entry:
 class DuplicateError(ValueError):
     """
     The object just written is already in the shard; it was not added.
+
+    Attributes:
+        digest: The object's digest.
     """
 
     def __init__(self, digest: bytes) -> None:
@@ -128,6 +139,10 @@ class ShardWriter:
         alignment: Alignment of entry data, a power of two up to 32 KiB.
         frame_size: Original bytes per zstd frame.
         level: zstd compression level.
+
+    Attributes:
+        path, alignment, frame_size, level: The arguments.
+        entries: The objects written so far, in physical order.
     """
 
     def __init__(
@@ -348,6 +363,12 @@ class ShardWriter:
 class Location:
     """
     Where an object's data is in its shard, as the index records it.
+
+    Attributes:
+        method: ZIP compression method (0 stored, 93 zstd).
+        data_offset: Offset of the entry data.
+        stored_size: Bytes of entry data.
+        size: Original size.
     """
 
     method: int
@@ -459,6 +480,11 @@ class OpenShard:
     """
     A shard opened for reading. The descriptor is closed when the object is garbage collected,
     so whoever holds the object can keep using `fd`.
+
+    Attributes:
+        path: The shard file.
+        fd: Its descriptor.
+        map: A read-only map of the file, made on first use; None until then.
     """
 
     def __init__(self, path: str) -> None:
@@ -482,6 +508,9 @@ class ShardFiles:
 
     Args:
         capacity: Most shards kept open.
+
+    Attributes:
+        capacity: The argument.
     """
 
     def __init__(self, *, capacity: int = 256) -> None:

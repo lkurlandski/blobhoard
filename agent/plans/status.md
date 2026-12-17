@@ -4,7 +4,7 @@
 - **Phase 1 (design): complete pending the user's final look at the revised documents
   (2026-12-13).** Three review rounds (`agent/notes/phase1-review-{1,2,3}.md`); all open
   questions resolved (`agent/notes/phase1-questions-and-risks.md`).
-  - Design (dev-only per #23): `agent/design/design.md`, `agent/design/FORMAT.md`,
+  - Design (dev-only per #23): `agent/design/design.md`, `FORMAT.md` (moved to the top level in M10, #97),
     `agent/design/api/blobhoard/{__init__,torch}.pyi`.
   - Analysis: `agent/notes/phase1-competitive-analysis.md`, `phase1-reevaluation.md`
     (pre-review recommendations; superseded where decisions say so), `phase1-capabilities.md`,
@@ -239,7 +239,7 @@
   - The notes of 2026-12-15 (`agent/notes/m7-*.md`) used an older harness (datasets `large` and
     `lognormal_100k`, suites `startup`, `mixing` and `parts`); it is in the history at a2473ed.
   - Do not edit `benchmarks/*.py` while a run is going: every measurement starts a fresh process.
-- **Milestone 9 (bug hunting and polishing): in progress since 2026-12-17.** Order: writer, crash
+- **Milestone 9 (bug hunting and polishing): pending on the cluster visit only, since 2026-12-17.** Order: writer, crash
   recovery and maintenance first, because bugs there can lose data.
   - Done (2026-12-17), writer: failures the program survives (a full disk) could lose data in three
     ways: an error just after publishing deleted the new snapshot's shards; a shard that could not be
@@ -303,8 +303,9 @@
     the cache holds (256), the cache could close it first: `Bad file descriptor`, or in principle data
     of another shard if the number was reused (not observed). There since Milestone 2. Prefetching in
     streams was not affected. Test: every one of these reads with an eviction before each system call.
-  - **Next session: the cluster visit (user, 2026-12-17). Milestone 9 closes once its steps have run;
-    there is no fourth round.** Run the session on the cluster from a fresh clone of `dev`.
+  - **Pending: the cluster visit (user, 2026-12-17). Milestone 9 closes once its steps have run; there
+    is no fourth round.** The cluster is under maintenance, so Milestone 10 goes first; the user says
+    when the cluster is back. Run the session there from a fresh clone of `dev`.
     - The steps, in order, are under Milestones 7 and 8, "Left for the cluster": test suite, two
       nodes on one store, the final benchmark once ("How to run it on another machine").
     - Rules from the user: approval before submitting any job; nothing intense on the head node (also not
@@ -325,7 +326,29 @@
     3. Cleanup of `ingest`, `cli`, `_maintain` and `torch` (so far read only for bugs), and of
        overly long functions such as `Writer._put_parallel`, only where the result is clearer.
     4. Two nodes on one store: part of the single cluster visit (#90); jobs need the user's approval.
-  - Milestone 10 (documentation) does not start before the user says so.
+- **Milestone 10 (documentation): in progress since 2026-12-17.** Milestone 9 stays pending meanwhile.
+  - Answers (user): README with nearly everything, `benchmarks/README.md`, top-level `FORMAT.md` (#97);
+    allowlist change approved. Class attributes in `Attributes:` blocks (#98): done for src, tests,
+    benchmarks and release.
+  - Done (2026-12-17), waiting for the user's review, not committed: FORMAT.md at the top level;
+    `benchmarks/README.md` with three figures (`benchmarks/figures/*.svg`, from the final result
+    file); README rewritten; `tests/test_docs.py` runs the README's Python examples; a test that a
+    range of a compressed object decompresses only its frames (backs the README's claim);
+    classifier "3 - Alpha"; allowlist changed (#97). Guard clean, all suites pass.
+  - Restructured both READMEs after the cmpool README (user, 2026-12-17): Features, Performance,
+    Install, Quick Start, reference tables, Common Recipes, Core API, How It Works, Limitations
+    (warning and danger zones). Benchmark README: intro and commands, Results with Findings, Tuning,
+    Caveats, All Numbers. Asked: a generative-AI statement and a citation file, as cmpool has.
+  - Open for the user: publish the raw result file (4 MB, 1.1 MB gzipped) so the figures can be
+    rebuilt? Side finding, not pursued: blobhoard makes 2 `getpid` calls per random read (fork checks).
+  - The simplified public explanation of how the system works (#23) goes into the README.
+  - Claims: only measured ones (#73). C1-C14 are in `agent/design/design.md` section 4, the results in
+    `agent/notes/m7-final-results.md`, including the cases where another system wins. They are from the
+    workstation; nothing may be claimed for Lustre or GPFS from them. Leave a place for the cluster's
+    results, and do not call the format final: it is frozen with the first release, after the cluster visit.
+  - Out of date today: `README.md` ("design phase, no usable API yet"), `pyproject.toml` ("Planning").
+  - Boundary: README, FORMAT.md and `benchmarks/` are exported, so no decision numbers or references
+    to `agent/`.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk

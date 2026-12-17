@@ -77,6 +77,9 @@ class Permutation:
     Args:
         n: The size of the domain.
         key: From `derive_key`.
+
+    Attributes:
+        n: The size of the domain.
     """
 
     def __init__(self, n: int, key: int) -> None:

@@ -67,13 +67,18 @@ _COLUMN_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
 class Record:
     """
     One catalog record.
+
+    Attributes:
+        key: The record's key.
+        digest: The digest of the object it names.
+        size: Original size of the object in bytes.
+        meta: Every schema column; NULL (None) where a file lacks the column.
     """
 
     key: str
     digest: bytes
     size: int
     meta: dict[str, MetaValue]
-    """Every schema column; NULL (None) where a file lacks the column."""
 
 
 def check_key(key: object) -> str:
@@ -193,6 +198,9 @@ class WorkingCatalog:
     Args:
         path: The working file to create (under the store's `tmp/`).
         schema: The user columns.
+
+    Attributes:
+        path, schema: The arguments.
     """
 
     def __init__(self, path: Path, schema: Sequence[Column], *, indexes: bool = True) -> None:
@@ -466,6 +474,11 @@ def _record(row: tuple[object, ...], present: Sequence[Column], schema: Sequence
 class _File:
     """
     One published catalog file, opened read-only and immutable.
+
+    Attributes:
+        path: The file.
+        db: Its connection.
+        present: The schema's columns that the file has (older files may lack newer columns).
     """
 
     def __init__(self, path: Path, schema: Sequence[Column]) -> None:
@@ -601,6 +614,9 @@ class Catalogs:
         paths: The snapshot's catalog files, oldest first.
         schema: The snapshot's user columns.
         snapshot: The snapshot's number.
+
+    Attributes:
+        root, paths, schema, snapshot: The arguments.
 
     Methods that read raise `FormatError` if a catalog file is missing or damaged, and
     `SnapshotExpiredError` if it is missing because the snapshot was garbage-collected.

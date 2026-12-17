@@ -84,7 +84,15 @@ OPEN_OBJECTS = (10**4, 10**6, 10**8)
 @dataclasses.dataclass(frozen=True)
 class Case:
     """
-    One thing to measure. `settings` are fields of the system that differ from its defaults.
+    One thing to measure.
+
+    Attributes:
+        suite: The suite it belongs to.
+        system: The system's name.
+        dataset: The dataset's name.
+        scale: The fraction of the dataset used.
+        settings: Fields of the system that differ from its defaults.
+        parameters: The suite's parameters for this case (workers, order, repetition, ...).
     """
 
     suite: str

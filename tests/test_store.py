@@ -43,6 +43,7 @@ from blobhoard import SnapshotExpiredError
 from blobhoard import Store
 from blobhoard import _shard
 from blobhoard import _snapshot
+from blobhoard import _zstd
 from synthetic import MiB
 from synthetic import SyntheticObject
 
@@ -217,6 +218,28 @@ def test_view_of_a_compressed_object_is_refused(store: Store):
         store.view("t")
 
 
+def test_a_range_of_a_compressed_object_decompresses_only_its_frames(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    frame = 64 << 10
+    data = os.urandom(10 * frame + 123)
+    with store.writer(compress=True, frame_size=frame) as w:
+        w.put(data, key="big")
+    store.refresh()
+    decompressed: list[int] = []
+    decompress = _zstd.decompress
+
+    def counting(raw: _zstd.Data, expected: int) -> bytes:
+        decompressed.append(expected)
+        return decompress(raw, expected)
+
+    monkeypatch.setattr(_zstd, "decompress", counting)
+    for offset, frames in [(3 * frame + 100, 1), (5 * frame - 2048, 2), (10 * frame, 1)]:
+        decompressed.clear()
+        assert store.read("big", offset, 4096) == data[offset : offset + 4096]
+        assert len(decompressed) == frames
+
+
 @pytest.mark.parametrize("compress", [False, True])
 def test_every_way_to_read_an_object_reports_a_truncated_shard(store: Store, compress: bool):
     with store.writer() as w:
@@ -242,6 +265,9 @@ def test_every_way_to_read_an_object_reports_a_truncated_shard(store: Store, com
 class _Pipe(io.RawIOBase):
     """
     An unbuffered file that takes at most 1000 bytes per write, as a pipe or a full disk can.
+
+    Attributes:
+        data: Everything written so far.
     """
 
     def __init__(self) -> None:
@@ -964,6 +990,10 @@ def _peak(fn: Callable[[], object]) -> int:
 class _SyntheticFile(io.RawIOBase):
     """
     A synthetic object as a readable file, generated on demand.
+
+    Attributes:
+        obj: The object.
+        pos: The current position.
     """
 
     def __init__(self, obj: SyntheticObject) -> None:

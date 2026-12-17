@@ -108,7 +108,12 @@ def test_archive_scan(config: Config, tmp_path: Path) -> None:
 
 
 class Repo:
-    """A throwaway repository with a dev branch and an unrelated main branch."""
+    """
+    A throwaway repository with a dev branch and an unrelated main branch.
+
+    Attributes:
+        root: The repository's directory.
+    """
 
     def __init__(self, root: Path) -> None:
         self.root = root

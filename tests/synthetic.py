@@ -50,7 +50,14 @@ _BASE_KINDS: tuple[Kind, ...] = ("random", "structured", "text")
 
 @dataclass(frozen=True)
 class LogNormal:
-    """Log-normal sizes with the given median, clipped to ``[minimum, maximum]``."""
+    """
+    Log-normal sizes with the given median, clipped to ``[minimum, maximum]``.
+
+    Attributes:
+        median: Median size in bytes.
+        sigma: Standard deviation of the log of the size.
+        minimum, maximum: The clipping bounds.
+    """
 
     median: int
     sigma: float
@@ -64,7 +71,14 @@ class LogNormal:
 
 @dataclass(frozen=True)
 class Pareto:
-    """Heavy-tailed sizes: ``minimum * Pareto(alpha)``, clipped to ``maximum``."""
+    """
+    Heavy-tailed sizes: ``minimum * Pareto(alpha)``, clipped to ``maximum``.
+
+    Attributes:
+        alpha: The Pareto shape; smaller means a heavier tail.
+        minimum: The smallest size.
+        maximum: The clipping bound.
+    """
 
     alpha: float
     minimum: int
@@ -76,7 +90,12 @@ class Pareto:
 
 @dataclass(frozen=True)
 class Mixture:
-    """Draws each size from one of several distributions, chosen by weight."""
+    """
+    Draws each size from one of several distributions, chosen by weight.
+
+    Attributes:
+        parts: (weight, distribution) pairs.
+    """
 
     parts: tuple[tuple[float, SizeDistribution], ...]
 
@@ -96,7 +115,12 @@ class Mixture:
 
 @dataclass(frozen=True)
 class Fixed:
-    """Every object has exactly ``size`` bytes."""
+    """
+    Every object has exactly ``size`` bytes.
+
+    Attributes:
+        size: The size in bytes.
+    """
 
     size: int
 
@@ -188,7 +212,15 @@ def _block(kind: Kind, content_seed: int, index: int, length: int) -> bytes:
 
 @dataclass(frozen=True)
 class SyntheticObject:
-    """One generated object. Its bytes are produced on demand and never cached."""
+    """
+    One generated object. Its bytes are produced on demand and never cached.
+
+    Attributes:
+        index: Position in its dataset.
+        size: Size in bytes.
+        kind: The kind of content.
+        content_seed: Seed of the content; equal for duplicates.
+    """
 
     index: int
     size: int
@@ -244,9 +276,10 @@ class SyntheticObject:
 
 @dataclass(frozen=True)
 class DatasetSpec:
-    """A reproducible synthetic dataset.
+    """
+    A reproducible synthetic dataset.
 
-    Args:
+    Attributes:
         count: number of objects.
         sizes: a `SizeDistribution` or the name of a preset in `SIZE_PRESETS`.
         kinds: relative weights of content kinds.
