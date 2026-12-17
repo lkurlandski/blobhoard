@@ -248,12 +248,12 @@
     metadata SQLite cannot hold is refused before anything changes; `create` syncs the parent directory.
   - Done (2026-12-17), `verify`/`repair`, streaming resume, CLI: a writer that could not write its lock
     left it behind; `repair` trusted the shard table of a damaged index file and could lose objects;
-    `Stream` repeated data after some resumes (#92 proposed); the CLI showed a traceback when SQLite
+    `Stream` repeated data after some resumes (#92); the CLI showed a traceback when SQLite
     reported a full disk. Random failures are now a test (`tests/test_failures.py`). One damaged byte in
     an index, shard, deletion list or manifest never gave wrong object data unnoticed in about 2,800 trials, and every
     damaged index file was repaired.
-  - **Open question (#93):** catalog files have no checksum, so damaged keys and metadata are not
-    noticed. To be decided before the format is frozen.
+  - Done (2026-12-17): catalog checksums in the manifest (#93). Stores written before need to be written
+    again (only a leftover benchmark store in `/scratch` is affected).
   - Not reviewed yet: `select`, `ingest`, `_zstd`, the PyTorch adapter beyond resume.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.

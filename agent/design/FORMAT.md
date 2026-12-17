@@ -97,6 +97,7 @@ field is a major version. Binary files (index, deletion list) carry their own
   "deleted": "index/20261213T110000Z-77b0d4aa.del",
   "catalogs": ["catalog/20261213T101500Z-3f9a1c2e.sqlite",
                "catalog/20261213T110000Z-77b0d4aa.sqlite"],
+  "catalog_sha256": ["<64 hex digits>", "<64 hex digits>"],
   "schema": [{"name": "label", "type": "INTEGER", "indexed": true},
              {"name": "source", "type": "TEXT", "indexed": false}],
   "stats": {"objects": 1200345, "records": 1200410, "stored_bytes": 412345678901},
@@ -112,6 +113,9 @@ field is a major version. Binary files (index, deletion list) carry their own
   snapshot even though an index still locates them.
 - `catalogs`: the catalog files of this snapshot, **oldest first**. Section 10.3 defines how
   they combine.
+- `catalog_sha256`: the SHA-256 of each file in `catalogs`, as lowercase hex, in the same order.
+  Catalog files are the only copy of the keys and metadata. Verification MUST check it; readers
+  SHOULD NOT check it when opening, because that reads the whole file.
 - `schema`: the user metadata columns, in order (section 10.2). Authoritative over the schema
   recorded in individual catalog files.
 - `stats`: exact counts for this snapshot. `objects` is the number of objects (defined below),

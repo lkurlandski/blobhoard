@@ -14,6 +14,7 @@ writes a compact file with its b-trees in order.
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import itertools
 import json
@@ -44,6 +45,7 @@ __all__ = [
     "check_column_name",
     "check_key",
     "check_value",
+    "checksum",
     "merge",
     "open_file",
 ]
@@ -377,6 +379,14 @@ class WorkingCatalog:
         """
         self._db.close()
         self.path.unlink(missing_ok=True)
+
+
+def checksum(path: Path) -> str:
+    """
+    The SHA-256 of a catalog file, as recorded in manifests.
+    """
+    with path.open("rb", buffering=0) as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def merge(

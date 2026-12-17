@@ -54,6 +54,7 @@ COLUMN_TYPES = ("INTEGER", "REAL", "TEXT", "BLOB")
 
 _SNAPSHOT_NAME = re.compile(r"([0-9]{10})\.json")
 _STORE_ID = re.compile(r"[0-9a-f]{32}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # NOTE: crash-safety tests set this to a function that kills the process at a named step of
 # the commit protocol, then check that the store still opens at a consistent snapshot.
@@ -212,6 +213,8 @@ class Manifest:
     deleted: str | None = None
     catalogs: tuple[str, ...] = ()
     """Oldest first."""
+    catalog_sha256: tuple[str, ...] = ()
+    """The SHA-256 (hex) of each file in `catalogs`, in the same order."""
     schema: tuple[Column, ...] = ()
     stats: Stats = field(default_factory=Stats)
     message: str = ""
@@ -227,6 +230,7 @@ class Manifest:
             "indexes": list(self.indexes),
             "deleted": self.deleted,
             "catalogs": list(self.catalogs),
+            "catalog_sha256": list(self.catalog_sha256),
             "schema": [{"name": c.name, "type": c.type, "indexed": c.indexed} for c in self.schema],
             "stats": {
                 "objects": self.stats.objects,
@@ -279,6 +283,7 @@ def read_manifest(root: Path, number: int, store_id: str) -> Manifest:
     try:
         indexes = _paths(data.get("indexes"), ".idx")
         catalogs = _paths(data.get("catalogs"), ".sqlite")
+        catalog_sha256 = _checksums(data.get("catalog_sha256"), len(catalogs))
         deleted = data.get("deleted")
         if deleted is not None:
             (deleted,) = _paths([deleted], ".del")
@@ -303,6 +308,7 @@ def read_manifest(root: Path, number: int, store_id: str) -> Manifest:
         indexes=indexes,
         deleted=deleted,
         catalogs=catalogs,
+        catalog_sha256=catalog_sha256,
         schema=schema,
         stats=Stats(**counts),
         message=message if isinstance(message, str) else "",
@@ -320,6 +326,15 @@ def _paths(value: object, suffix: str) -> tuple[str, ...]:
         if not path.endswith(suffix):
             raise ValueError(f"{path!r} does not end with {suffix}")
     return paths
+
+
+def _checksums(value: object, count: int) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise TypeError("catalog_sha256 must be a list")
+    checksums = tuple(c for c in value if isinstance(c, str) and _SHA256.fullmatch(c))
+    if not len(checksums) == len(value) == count:
+        raise ValueError(f"catalog_sha256 must hold one SHA-256 in hex per catalog, got {value!r}")
+    return checksums
 
 
 def _schema(value: object) -> tuple[Column, ...]:

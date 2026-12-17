@@ -16,6 +16,7 @@ import blobhoard
 from blobhoard import _index
 from blobhoard import _snapshot
 from blobhoard._catalog import WorkingCatalog
+from blobhoard._catalog import checksum
 
 OBJECT_SIZE = 100_000
 SLOT = OBJECT_SIZE + 4096
@@ -57,6 +58,7 @@ def make(path: Path, objects: int) -> None:
             created=_snapshot.utc_now(),
             indexes=("index/synthetic.idx",),
             catalogs=("catalog/synthetic.sqlite",),
+            catalog_sha256=(checksum(path / "catalog/synthetic.sqlite"),),
             stats=_snapshot.Stats(objects, objects, objects * OBJECT_SIZE),
         ),
     )

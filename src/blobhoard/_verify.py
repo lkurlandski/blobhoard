@@ -8,8 +8,9 @@ Verification has three levels, each including the previous one:
   the deletion list names only located digests; the object and byte counts of the manifest are
   right. Reads every index file once.
 - structure: every shard's central directory agrees with the index rows that point into it;
-  catalog files pass SQLite's `quick_check`; every record references an object, every object is
-  referenced by a record, and the manifest's record count is right. Reads every catalog once.
+  catalog files match their checksums and pass SQLite's `quick_check`; every record references
+  an object, every object is referenced by a record, and the manifest's record count is right.
+  Reads every catalog.
 - full: every object is read and hashed, and every local header is checked.
 
 Memory is bounded by blocks of about a million rows, plus one byte per object.
@@ -201,9 +202,12 @@ def _check_counts(
 
 def _check_catalog_files(view: View, found: Findings, *, thorough: bool) -> bool:
     ok = True
-    for path in view.manifest.catalogs:
+    manifest = view.manifest
+    for path, sha256 in zip(manifest.catalogs, manifest.catalog_sha256, strict=True):
         try:
-            f = _catalog.open_file(view.root / path, view.manifest.schema)
+            if thorough:
+                _check_catalog_checksum(view, path, sha256)
+            f = _catalog.open_file(view.root / path, manifest.schema)
         except (FormatError, OSError) as e:
             found.add(path, str(e))
             ok = False
@@ -220,6 +224,15 @@ def _check_catalog_files(view: View, found: Findings, *, thorough: bool) -> bool
         finally:
             f.db.close()
     return ok
+
+
+def _check_catalog_checksum(view: View, path: str, sha256: str) -> None:
+    """
+    Raises:
+        FormatError: The catalog file changed since it was written.
+    """
+    if _catalog.checksum(view.root / path) != sha256:
+        raise FormatError(f"{path} does not match its checksum in the manifest.")
 
 
 def _check_directories(
@@ -450,13 +463,17 @@ def _referenced_digests(view: View) -> tuple[np.ndarray, int]:
     """
     (distinct digests referenced by a record as a sorted S32 array, number of records).
     """
+    manifest = view.manifest
     try:
+        # A damaged digest would make a live object look unreferenced, so check before reading.
+        for path, sha256 in zip(manifest.catalogs, manifest.catalog_sha256, strict=True):
+            _check_catalog_checksum(view, path, sha256)
         parts = []
         records = 0
         for count, digests in _record_blocks(view):
             records += count
             parts.append(digests)
-    except (FormatError, sqlite3.DatabaseError) as e:
+    except (FormatError, OSError, sqlite3.DatabaseError) as e:
         raise FormatError(
             f"A catalog file of {view.root} is damaged ({e}). Keys exist only in catalog files, "
             f"so they cannot be rebuilt; restore the file from a backup or an older snapshot."

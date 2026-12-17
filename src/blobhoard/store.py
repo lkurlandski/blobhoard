@@ -449,9 +449,9 @@ class Store:
                 files and the deletion list pass their checksums and structural checks, and
                 the manifest's object and byte counts are right; reads every index file.
                 "structure": also compares every shard's central directory with the index,
-                checks catalog files with SQLite, checks that every record references an
-                object and every object is referenced, and the record count; reads every
-                catalog file. "full": also reads and hashes every object.
+                checks catalog files against their checksums and with SQLite, checks that every
+                record references an object and every object is referenced, and the record count;
+                reads every catalog file. "full": also reads and hashes every object.
             jobs: Threads that hash objects at level "full", one shard at a time each.
         """
         found = _verify.verify(self._view, level, jobs=jobs)
@@ -1834,6 +1834,7 @@ class Writer:
             indexes=tuple(path for path, _ in indexes),
             deleted=deleted_path,
             catalogs=tuple(catalogs),
+            catalog_sha256=self._catalog_checksums(catalogs),
             schema=tuple(self._schema),
             stats=Stats(
                 objects=sum(len(index) for _, index in indexes) - len(deleted),
@@ -1907,6 +1908,15 @@ class Writer:
             self._working.discard()
         _snapshot.fault("catalog-written")
         return catalogs, deleted_keys
+
+    def _catalog_checksums(self, catalogs: Sequence[str]) -> tuple[str, ...]:
+        """
+        The checksum of each catalog file: those of the base snapshot are known, new files are
+        read (just written, so from memory).
+        """
+        base = self._base.manifest
+        known = dict(zip(base.catalogs, base.catalog_sha256, strict=True))
+        return tuple(known.get(p) or _catalog.checksum(self._root / p) for p in catalogs)
 
     def _publish(self, manifest: Manifest) -> None:
         """
@@ -2011,6 +2021,7 @@ class Writer:
             indexes=tuple(indexes),
             deleted=None,
             catalogs=tuple(catalogs),
+            catalog_sha256=self._catalog_checksums(catalogs),
             message="reshuffle" if reshuffle else "optimize",
         )
         self._publish(manifest)

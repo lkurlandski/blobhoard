@@ -16,6 +16,7 @@ from blobhoard import Digest
 from blobhoard import FormatError
 from blobhoard import Store
 from blobhoard import VerifyReport
+from blobhoard import _catalog
 
 
 def _content(i: int) -> bytes:
@@ -165,7 +166,7 @@ def test_lost_index_file_is_rebuilt_from_the_shards(store: Store):
 
 
 def test_repair_finds_shards_whose_path_in_the_index_is_damaged(store: Store):
-    path = next(iter(sorted(_root(store).glob("index/*.idx"))))
+    path = _root(store) / store._view.manifest.indexes[0]
     data = path.read_bytes()
     at = data.index(b"/000000.zip")
     path.write_bytes(data[:at] + b"/000009.zip" + data[at + 11 :])
@@ -223,6 +224,8 @@ def test_records_and_objects_must_reference_each_other(store: Store):
     db.execute("UPDATE records SET digest = ? WHERE key = 'k1'", (b"\1" * 32,))
     db.commit()
     db.close()
+    checksums = store._view.manifest.catalog_sha256[:-1]
+    _rewrite_manifest(store, catalog_sha256=[*checksums, _catalog.checksum(catalog)])
     report = blobhoard.open(store.path).verify("structure")
     messages = _messages(report)
     assert "not an object" in messages
@@ -237,6 +240,20 @@ def test_damaged_catalog_is_reported_and_not_guessed(store: Store):
     store = blobhoard.open(store.path)
     assert catalog.relative_to(_root(store)).as_posix() in _messages(store.verify("quick"))
     with store.writer() as w, pytest.raises(FormatError, match="catalog"):
+        w.repair()
+
+
+@pytest.mark.parametrize("old", [b"key-alpha", b"source-a"])
+def test_a_changed_key_or_value_is_found_by_structure(tmp_path: Path, old: bytes):
+    store = blobhoard.create(tmp_path / "t", schema={"source": str})
+    with store.writer() as w:
+        w.put(b"data", key="key-alpha", meta={"source": "source-a"})
+    (catalog,) = _root(store).glob("catalog/*")
+    catalog.write_bytes(catalog.read_bytes().replace(old, old[:-1] + b"z"))
+    store = blobhoard.open(store.path)
+    assert store.verify("quick").ok
+    assert "does not match its checksum" in _messages(store.verify("structure"))
+    with store.writer() as w, pytest.raises(FormatError, match="checksum"):
         w.repair()
 
 
