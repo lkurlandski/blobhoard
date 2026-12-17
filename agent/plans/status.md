@@ -255,9 +255,25 @@
   - Done (2026-12-17): catalog checksums in the manifest (#93). Stores written before need to be written
     again (only a leftover benchmark store in `/scratch` is affected).
   - Done (2026-12-17): `ingest`, `select`, `_zstd`, PyTorch adapter reviewed. Damaged and truncated tar
-    files could lose or change objects silently (#94 proposed). `Selection.sample` took a NumPy float32
+    files could lose or change objects silently (#94). `Selection.sample` took a NumPy float32
     for a count of 0.
-  - Every module has been read once. Left: the two-node test on the cluster (see above), slow tests.
+  - **Next session (user, 2026-12-17): another round of code cleanup, bug hunting and test expansion.**
+    Milestone 10 (documentation) does not start before the user says so. What is known:
+    - **Read in the first round:** `_snapshot`, `_maintain`, `_verify`, `_zstd`, `ingest`, `select`, `stream`,
+      `torch`, `cli` and the writer in `store`. **Not read, or only in part:** `_index` (writing, merging,
+      lookups), `_zip`, `_view`, `_random`, the queries and merges of `_catalog`, the readers in `_shard`, and
+      the reading half of `store` (`ObjectReader`, `view`, `copy_to`, shard cache).
+    - The round also injected failures (`tests/test_failures.py`),
+      single-byte damage and damaged tar files. The last two are scripts only, not in git:
+      `agent/scratch/fuzz_flip_bytes.py <dir> <seconds> <seed>`, `agent/scratch/fuzz_damaged_tars.py <dir>`.
+    - It looked for bugs, not for code to simplify: no cleanup has been done.
+    - Known and not fixed: reading a key or value damaged into invalid UTF-8 raises
+      `UnicodeDecodeError` instead of `FormatError` (seen once); a NaN in a float column is stored as NULL without notice;
+      merging index or catalog files does not check the checksums of its inputs, so damage in a
+      catalog gets a new, valid checksum.
+    - Not run since these changes: the index and catalog scale tests
+      (`tests/test_scale.py --run-slow`, about an hour, 80 GB).
+    - Two nodes on one store: never tested (cluster, see above).
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
