@@ -280,8 +280,10 @@ def test_records_match_a_model(
             assert [(r.key, r.digest, r.size, dict(r.meta)) for r in found] == want
 
 
-def test_catalog_queries_of_a_collected_snapshot_say_it_expired(store: Store):
+def test_catalog_queries_of_a_collected_snapshot_say_it_expired(store: Store, tmp_path: Path):
     digest = store.stat("k000").digest
+    everything = store.all()
+    items = list(store.stream(everything))
     with store.writer() as w:
         w.delete("k001")
         w.optimize()
@@ -294,6 +296,11 @@ def test_catalog_queries_of_a_collected_snapshot_say_it_expired(store: Store):
         old.select("label = 1")
     with pytest.raises(SnapshotExpiredError):
         old.keys(digest)
+    (item, *_) = items
+    with pytest.raises(SnapshotExpiredError):
+        _ = item.key
+    with pytest.raises(SnapshotExpiredError):
+        everything.save(tmp_path / "x.sel", columns=["label"])
 
 
 def test_a_damaged_catalog_page_is_a_format_error(tmp_path: Path):

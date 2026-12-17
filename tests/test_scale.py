@@ -254,7 +254,7 @@ def test_catalog_at_scale(tmp_path: Path):
         tombstones=False,
     )
     merge_seconds = time.perf_counter() - started
-    catalogs = _catalog.Catalogs(root, ["m.sqlite"], SCHEMA)
+    catalogs = _catalog.Catalogs(root, ["m.sqlite"], SCHEMA, 1)
     rng = random.Random(1)
     keys = [f"key/{rng.randrange(rows):012d}" for _ in range(10_000)]
     started = time.perf_counter()

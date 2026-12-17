@@ -18,6 +18,7 @@ from blobhoard import _catalog
 from blobhoard._catalog import Catalogs
 from blobhoard._catalog import Record
 from blobhoard._catalog import WorkingCatalog
+from blobhoard._errors import FormatError
 from blobhoard._snapshot import Column
 
 SCHEMA = [Column("label", "INTEGER", indexed=True), Column("source", "TEXT")]
@@ -64,6 +65,8 @@ def test_invalid_column_names_are_refused(name: str):
         ("INTEGER", 3, 3),
         ("INTEGER", True, 1),
         ("REAL", 2, 2.0),
+        ("REAL", float("nan"), None),
+        ("REAL", float("-inf"), float("-inf")),
         ("TEXT", "a", "a"),
         ("BLOB", bytearray(b"ab"), b"ab"),
         ("TEXT", None, None),
@@ -126,14 +129,14 @@ def test_newest_file_wins(tmp_path: Path):
     w2.delete("b", in_base=True)
     p2 = _publish(tmp_path, "2.sqlite", w2)
 
-    catalogs = Catalogs(tmp_path, [p1, p2], SCHEMA)
+    catalogs = Catalogs(tmp_path, [p1, p2], SCHEMA, 1)
     assert catalogs.lookup("a") == _record("a", "new", label=2)
     assert catalogs.lookup("b") is None
     assert catalogs.lookup("c") == _record("c", "c")
     assert catalogs.lookup("zzz") is None
     assert catalogs.keys_for(_digest("old")) == []
     assert catalogs.keys_for(_digest("new")) == ["a"]
-    assert len(catalogs) == 2
+    assert len(list(catalogs.iter_live())) == 2
 
 
 def test_column_added_later_is_null_in_older_files(tmp_path: Path):
@@ -146,7 +149,7 @@ def test_column_added_later_is_null_in_older_files(tmp_path: Path):
     w2.put(Record("b", _digest("b"), 1, {"label": None, "source": None, "extra": 1.5}))
     p2 = _publish(tmp_path, "2.sqlite", w2)
 
-    catalogs = Catalogs(tmp_path, [p1, p2], schema)
+    catalogs = Catalogs(tmp_path, [p1, p2], schema, 1)
     record = catalogs.lookup("a")
     assert record is not None
     assert record.meta == {"label": None, "source": None, "extra": None}
@@ -155,10 +158,27 @@ def test_column_added_later_is_null_in_older_files(tmp_path: Path):
     assert record.meta["extra"] == 1.5
 
 
+def test_text_damaged_into_invalid_utf8_is_a_format_error(tmp_path: Path):
+    w = WorkingCatalog(tmp_path / "w", SCHEMA)
+    w.put(_record("key-one", "one", source="some-source"))
+    path = tmp_path / _publish(tmp_path, "c.sqlite", w)
+    data = path.read_bytes()
+    for text, read in {
+        b"some-source": lambda c: c.lookup("key-one"),
+        b"key-one": lambda c: c.keys_for(_digest("one")),
+        b"key-on": lambda c: list(c.query(None, (), columns=["source"])),
+    }.items():
+        path.write_bytes(data.replace(text, b"\xff" + text[1:]))
+        catalogs = Catalogs(tmp_path, ["c.sqlite"], SCHEMA, 1)
+        with pytest.raises(FormatError, match="damaged"):
+            read(catalogs)
+        catalogs.close()
+
+
 def test_catalogs_reopen_after_close(tmp_path: Path):
     w = WorkingCatalog(tmp_path / "w", SCHEMA)
     w.put(_record("a"))
-    catalogs = Catalogs(tmp_path, [_publish(tmp_path, "1.sqlite", w)], SCHEMA)
+    catalogs = Catalogs(tmp_path, [_publish(tmp_path, "1.sqlite", w)], SCHEMA, 1)
     assert catalogs.lookup("a") is not None
     catalogs.close()
     assert catalogs.lookup("a") is not None
@@ -181,7 +201,7 @@ def test_combined_files_match_a_dict_model(commits: list[list[tuple[str, str, in
         model: dict[str, Record] = {}
         paths = []
         for number, ops in enumerate(commits):
-            base = Catalogs(root, paths, SCHEMA)
+            base = Catalogs(root, paths, SCHEMA, 1)
             working = WorkingCatalog(root / f"w{number}", SCHEMA)
             for op, key, value in ops:
                 if op == "put":
@@ -193,10 +213,10 @@ def test_combined_files_match_a_dict_model(commits: list[list[tuple[str, str, in
                     del model[key]
             base.close()
             paths.append(_publish(root, f"{number}.sqlite", working))
-        catalogs = Catalogs(root, paths, SCHEMA)
+        catalogs = Catalogs(root, paths, SCHEMA, 1)
         for key in "abcdef":
             assert catalogs.lookup(key) == model.get(key)
-        assert len(catalogs) == len(model)
+        assert list(catalogs.iter_live()) == sorted((k, r.digest) for k, r in model.items())
         for value in range(4):
             expected = sorted(k for k, r in model.items() if r.digest == _digest(str(value)))
             assert catalogs.keys_for(_digest(str(value))) == expected
@@ -212,7 +232,7 @@ def test_merging_a_run_of_newest_files_keeps_the_meaning(
         model: dict[str, Record] = {}
         paths = []
         for number, ops in enumerate(commits):
-            base = Catalogs(root, paths, SCHEMA)
+            base = Catalogs(root, paths, SCHEMA, 1)
             working = WorkingCatalog(root / f"w{number}", SCHEMA)
             for op, key, value in ops:
                 if op == "put":
@@ -233,10 +253,9 @@ def test_merging_a_run_of_newest_files_keeps_the_meaning(
             tombstones=start > 0,
         )
         assert not (root / "merge-work").exists()
-        catalogs = Catalogs(root, [*paths[:start], "merged.sqlite"], SCHEMA)
+        catalogs = Catalogs(root, [*paths[:start], "merged.sqlite"], SCHEMA, 1)
         for key in "abcdef":
             assert catalogs.lookup(key) == model.get(key)
-        assert len(catalogs) == len(model)
         assert list(catalogs.iter_live()) == sorted((k, r.digest) for k, r in model.items())
         if start == 0:
             db = sqlite3.connect(root / "merged.sqlite")
@@ -256,7 +275,7 @@ def test_merge_fills_columns_missing_from_older_files_with_null(tmp_path: Path):
         work=tmp_path / "w",
         tombstones=False,
     )
-    catalogs = Catalogs(tmp_path, ["m.sqlite"], SCHEMA)
+    catalogs = Catalogs(tmp_path, ["m.sqlite"], SCHEMA, 1)
     record = catalogs.lookup("a")
     assert record is not None
     assert record.meta == {"label": 1, "source": None}

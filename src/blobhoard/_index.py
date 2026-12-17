@@ -19,12 +19,14 @@ part of the snapshot.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import hashlib
 import math
 import mmap
 import os
 import struct
+from collections.abc import Buffer
 from collections.abc import Callable
 from collections.abc import Generator
 from collections.abc import Iterable
@@ -49,6 +51,7 @@ __all__ = [
     "check_path",
     "check_unique",
     "contains_digest",
+    "decode_location",
     "merge_indexes",
     "read_deletions",
     "rebuild_index",
@@ -425,6 +428,25 @@ class IndexShard:
     rows: int
 
 
+def decode_location(record: Buffer, start: int = 0) -> tuple[int, _shard.Location]:
+    """
+    The shard number and location in the LOCATION_DTYPE record at `start` of a buffer.
+
+    Raises:
+        FormatError: The record uses flags or a method this version does not know.
+    """
+    shard, method, flags, data_offset, stored_size, size = map(
+        int, _LOCATION.unpack_from(record, start + 32)
+    )
+    if flags != 0 or method not in (_zip.METHOD_STORED, _zip.METHOD_ZSTD):
+        raise FormatError(
+            f"An index record uses method {method} and flags {flags}, which this version of "
+            f"blobhoard does not support. The index is damaged (run verify), or blobhoard must be "
+            f"upgraded."
+        )
+    return shard, _shard.Location(method, data_offset, stored_size, size)
+
+
 class Index:
     """
     A memory-mapped index file. Thread-safe for reading.
@@ -553,7 +575,8 @@ class Index:
             bucket = (prefixes >> np.uint64(64 - bits)).astype(np.int64)
         else:
             bucket = np.zeros(len(prefixes), dtype=np.int64)
-        fanout = self.fanout.astype(np.int64)
+        # Clipped, so that a damaged table leads to digests not found, as in `find`.
+        fanout = np.minimum(self.fanout, np.uint64(n)).astype(np.int64)
         lo = np.where(bucket > 0, fanout[np.maximum(bucket - 1, 0)], 0)
         hi = fanout[bucket]
         column = self.lookup["prefix"]
@@ -573,11 +596,13 @@ class Index:
             pending, p = pending[inside], p[inside]
             same = column[p] == prefixes[pending]
             pending, p = pending[same], p[same]
-            candidate = self.lookup["row"][p].astype(np.int64)
+            candidate = self.lookup["row"][p]
+            if (candidate >= n).any():
+                raise FormatError(f"{self.path} is damaged: it has rows out of range (run verify).")
             match = (_digest_columns(self.locations["digest"][candidate]) == wanted[pending]).all(
                 axis=1
             )
-            rows[pending[match]] = candidate[match]
+            rows[pending[match]] = candidate[match].astype(np.int64)
             pending = pending[~match]
             pos[pending] += 1
         return rows
@@ -607,14 +632,10 @@ class Index:
         if not 0 <= row < len(self):
             raise IndexError(f"{self.path} has no row {row}.")
         start = self._location_offset + LOCATION_DTYPE.itemsize * row
-        shard, method, flags, data_offset, stored_size, size = map(
-            int, _LOCATION.unpack_from(self._map, start + 32)
-        )
-        if flags != 0 or method not in (_zip.METHOD_STORED, _zip.METHOD_ZSTD):
-            raise FormatError(f"{self.path}: row {row} uses an unknown method or flags.")
+        shard, loc = decode_location(self._map, start)
         if shard >= len(self.shards):
             raise FormatError(f"{self.path}: row {row} names shard {shard}, which is not listed.")
-        return self.shards[shard], _shard.Location(method, data_offset, stored_size, size)
+        return self.shards[shard], loc
 
     def verify(self) -> None:
         """
@@ -1032,13 +1053,10 @@ def contains_digest(digests: np.ndarray, digest: bytes) -> bool:
     """
     Whether a sorted V32 array (such as a deletion list) holds `digest`; a binary search.
     """
-    if not len(digests):
-        return False
-    prefixes = _digest_columns(digests)[:, 0]
-    prefix = np.uint64(int.from_bytes(digest[:8], "big"))
-    lo = int(np.searchsorted(prefixes, prefix, side="left"))
-    hi = int(np.searchsorted(prefixes, prefix, side="right"))
-    return any(bytes(digests[i]) == digest for i in range(lo, hi))
+    # NOTE: not np.searchsorted: it copies the whole big-endian column on every call, which takes
+    # milliseconds for a million digests, and every random read asks here.
+    i = bisect.bisect_left(digests, digest, key=bytes)
+    return i < len(digests) and bytes(digests[i]) == digest
 
 
 def read_deletions(path: str | os.PathLike[str]) -> np.ndarray:

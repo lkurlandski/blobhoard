@@ -330,6 +330,21 @@ def test_unknown_row_flags_raise_format_error(tmp_path: Path, index_bytes: bytes
         patched.location(0)
 
 
+def test_lookup_rows_out_of_range_raise_format_error(tmp_path: Path, index_bytes: bytes):
+    (tmp_path / "good.idx").write_bytes(index_bytes)
+    good = _index.Index(tmp_path / "good.idx")
+    data = bytearray(index_bytes)
+    for i in range(len(good)):
+        at = good._lookup_offset + i * _index.LOOKUP_DTYPE.itemsize + 8
+        data[at : at + 8] = (1 << 40).to_bytes(8, "little")
+    (tmp_path / "bad.idx").write_bytes(bytes(data))
+    bad = _index.Index(tmp_path / "bad.idx")
+    digests = np.array(good.locations["digest"])
+    with pytest.raises(FormatError, match="out of range"):
+        bad.find_many(digests)
+    assert bad.find(bytes(digests[0])) is None
+
+
 def test_location_of_a_row_outside_the_index_is_refused(tmp_path: Path, index_bytes: bytes):
     index = _index.Index(_write_bytes(tmp_path, index_bytes))
     for row in (-1, len(index)):
@@ -354,6 +369,18 @@ def test_deletion_list_round_trips_sorted_and_unique(digests: list[bytes]):
         path = Path(tmp, "a.del")
         _index.write_deletions(path, digests)
         assert [bytes(d) for d in _index.read_deletions(path)] == sorted(set(digests))
+
+
+@given(
+    digests=st.lists(st.binary(min_size=32, max_size=32), max_size=50, unique=True),
+    others=st.lists(st.binary(min_size=32, max_size=32), max_size=10),
+)
+def test_contains_digest_agrees_with_a_set(digests: list[bytes], others: list[bytes]):
+    # Digests that share the first 8 bytes, or end in zero bytes, must be told apart.
+    near = [d[:8] + bytes(24) for d in digests[:5]] + [d[:31] + b"\0" for d in digests[:5]]
+    array = np.frombuffer(b"".join(sorted(digests)), dtype="V32")
+    for digest in [*digests, *others, *near]:
+        assert _index.contains_digest(array, digest) == (digest in digests)
 
 
 def test_corrupt_deletion_list_raises_format_error(tmp_path: Path):

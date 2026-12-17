@@ -254,10 +254,11 @@ def _check_directories(
             pos = np.searchsorted(offsets, loc["data_offset"])
             ok = pos < len(offsets)
             ok[ok] = offsets[pos[ok]] == loc["data_offset"][ok]
-            match = directory.entries[np.minimum(pos, max(len(offsets) - 1, 0))]
-            if len(offsets):
-                for name in ("digest", "method", "stored_size", "size"):
-                    ok &= match[name] == loc[name]
+            match = directory.entries[pos[ok]]
+            same = np.ones(len(match), dtype=bool)
+            for name in ("digest", "method", "stored_size", "size"):
+                same &= match[name] == loc[name][ok]
+            ok[ok] = same
             for row in np.flatnonzero(~ok).tolist():
                 found.add(
                     shard.path,
@@ -370,9 +371,9 @@ def _hash_open_shard(
         if row in dead:
             continue
         digest = bytes(index.locations[row]["digest"])
-        _, loc = index.location(row)
         sha = hashlib.sha256()
         try:
+            _, loc = index.location(row)
             for piece in _shard.iter_object(fd, loc):
                 sha.update(piece)
         except FormatError as e:
@@ -399,7 +400,6 @@ class RepairPlan:
     indexes: list[str]
     deleted: np.ndarray
     stats: Stats
-    created: list[Path]
 
 
 def plan_repair(view: View, *, chunk_size: int) -> RepairPlan | None:
@@ -430,12 +430,10 @@ def plan_repair(view: View, *, chunk_size: int) -> RepairPlan | None:
         except FormatError:
             broken.append(index)
 
-    created: list[Path] = []
     indexes = [path for path, _ in healthy]
     if broken:
         relpath = _rebuild(root, healthy, broken, referenced, chunk_size=chunk_size)
         if relpath is not None:
-            created.append(root / relpath)
             indexes.append(relpath)
     final = [_index.Index(root / path) for path in indexes]
     deleted_parts = []
@@ -456,7 +454,7 @@ def plan_repair(view: View, *, chunk_size: int) -> RepairPlan | None:
         and stats == view.manifest.stats
     ):
         return None
-    return RepairPlan(indexes, deleted, stats, created)
+    return RepairPlan(indexes, deleted, stats)
 
 
 def _referenced_digests(view: View) -> tuple[np.ndarray, int]:

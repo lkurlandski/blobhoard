@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import mmap
 import os
-import threading
 import zlib
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -26,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
+from blobhoard import _fork
 from blobhoard import _zip
 from blobhoard import _zstd
 from blobhoard._errors import FormatError
@@ -218,19 +218,7 @@ class ShardWriter:
             header_offset=header_offset,
             data_offset=data_offset,
         )
-        header = _zip.local_header(
-            digest.hex().encode(),
-            method=method,
-            crc=entry.crc,
-            size=entry.size,
-            stored_size=entry.stored_size,
-            header_offset=header_offset,
-            alignment=self.alignment,
-        )
-        write_all(fd, header, header_offset)
-        self.entries.append(entry)
-        self._digests.add(digest)
-        self._end = pos
+        self._append(fd, entry)
         return entry
 
     def copy(self, fd: int, loc: Location, *, digest: bytes, crc: int) -> Entry:
@@ -268,20 +256,26 @@ class ShardWriter:
             header_offset=header_offset,
             data_offset=data_offset,
         )
+        self._append(out, entry)
+        return entry
+
+    def _append(self, fd: int, entry: Entry) -> None:
+        """
+        Add an entry whose data is written, by writing its header.
+        """
         header = _zip.local_header(
-            digest.hex().encode(),
-            method=loc.method,
-            crc=crc,
-            size=loc.size,
-            stored_size=loc.stored_size,
-            header_offset=header_offset,
+            entry.digest.hex().encode(),
+            method=entry.method,
+            crc=entry.crc,
+            size=entry.size,
+            stored_size=entry.stored_size,
+            header_offset=entry.header_offset,
             alignment=self.alignment,
         )
-        write_all(out, header, header_offset)
+        write_all(fd, header, entry.header_offset)
         self.entries.append(entry)
-        self._digests.add(digest)
-        self._end = data_offset + loc.stored_size
-        return entry
+        self._digests.add(entry.digest)
+        self._end = entry.data_offset + entry.stored_size
 
     def rollback(self) -> Entry:
         """
@@ -488,7 +482,7 @@ class ShardFiles:
         if capacity < 1:
             raise ValueError(f"capacity must be at least 1, got {capacity}.")
         self.capacity = capacity
-        self._lock = threading.Lock()
+        self._lock = _fork.new_lock()
         self._pid = os.getpid()
         self._shards: OrderedDict[str, OpenShard] = OrderedDict()
 

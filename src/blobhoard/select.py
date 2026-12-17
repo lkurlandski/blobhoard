@@ -253,6 +253,20 @@ class Selection:
     def snapshot(self) -> int:
         return self._view.manifest.number
 
+    def _check_store(self, store: Store) -> None:
+        """
+        Raises:
+            ValueError: The selection is of another store or snapshot than `store` reads.
+        """
+        if self._view.manifest.store_id != store.store_id:
+            raise ValueError("The selection was made from another store.")
+        if self.snapshot != store.snapshot:
+            raise ValueError(
+                f"The selection is of snapshot {self.snapshot}, but the store is at snapshot "
+                f"{store.snapshot}. Open the store with snapshot={self.snapshot}, or load the "
+                f"saved selection with remap=True."
+            )
+
     def _member_rows(self) -> np.ndarray:
         """
         The global rows of the members, strictly increasing (int64 or a read-only map).
@@ -271,14 +285,7 @@ class Selection:
         """
         if self._rows is not None:
             return np.asarray(self._rows[positions], dtype=np.int64)
-        deleted = self._view.deleted_global_rows
-        positions = np.asarray(positions, dtype=np.int64)
-        if not len(deleted):
-            return positions
-        # Live rows before deleted[j]: deleted[j] - j. A member's row is its position plus the
-        # number of deleted rows before it.
-        live_before = deleted - np.arange(len(deleted), dtype=np.int64)
-        return positions + np.searchsorted(live_before, positions, side="right")
+        return self._view.live_rows(np.asarray(positions, dtype=np.int64))
 
     def __len__(self) -> int:
         if self._rows is None:
@@ -688,13 +695,10 @@ def _run_select(
         parts.append(found)
         digests.clear()
 
-    try:
-        for _, digest, _ in view.catalogs.query(where, params, keys=key_list):
-            digests.append(digest)
-            if len(digests) == BLOCK:
-                flush()
-    except FileNotFoundError as e:
-        raise store._missing_catalog(view, e) from None
+    for _, digest, _ in view.catalogs.query(where, params, keys=key_list):
+        digests.append(digest)
+        if len(digests) == BLOCK:
+            flush()
     if digests:
         flush()
     rows = np.unique(np.concatenate([np.zeros(0, np.int64), *parts]))

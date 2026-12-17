@@ -23,9 +23,11 @@ from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
 
+from blobhoard._errors import BlobhoardError
 from blobhoard._errors import ConcurrentCommitError
 from blobhoard._errors import FormatError
 from blobhoard._errors import LockedError
+from blobhoard._errors import SnapshotExpiredError
 from blobhoard._index import check_path
 
 __all__ = [
@@ -37,6 +39,7 @@ __all__ = [
     "fault",
     "fsync_dir",
     "list_snapshots",
+    "missing_file",
     "new_batch_id",
     "publish",
     "read_descriptor",
@@ -244,6 +247,21 @@ class Manifest:
 
 def snapshot_path(root: Path, number: int) -> Path:
     return root / SNAPSHOTS / f"{number:010d}.json"
+
+
+def missing_file(root: Path, number: int, path: str) -> BlobhoardError:
+    """
+    The error to raise when `path`, a file of snapshot `number`, does not exist.
+    """
+    if not snapshot_path(root, number).exists():
+        return SnapshotExpiredError(
+            f"Snapshot {number} of {root} was garbage-collected; reopen the store or call "
+            f"refresh()."
+        )
+    return FormatError(
+        f"{path}, a file of snapshot {number} of {root}, is missing; the store is inconsistent "
+        f"(run verify)."
+    )
 
 
 def list_snapshots(root: Path) -> list[int]:

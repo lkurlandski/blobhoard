@@ -18,11 +18,11 @@ import hashlib
 import heapq
 import itertools
 import json
+import math
 import os
 import re
 import sqlite3
 import sys
-import threading
 import urllib.parse
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Literal
 from typing import cast
 
+from blobhoard import _fork
+from blobhoard import _snapshot
 from blobhoard._errors import FormatError
 from blobhoard._snapshot import FORMAT_VERSION
 from blobhoard._snapshot import Column
@@ -127,7 +129,8 @@ def check_value(column: Column, value: object) -> MetaValue:
                 raise ValueError(f"Column {column.name!r} holds 64-bit integers, got {value}.")
             return int(value)
         case "REAL" if isinstance(value, (int, float)):
-            return float(value)
+            number = float(value)
+            return None if math.isnan(number) else number  # SQLite has no NaN
         case "TEXT" if isinstance(value, str):
             try:
                 value.encode()
@@ -146,8 +149,32 @@ def check_value(column: Column, value: object) -> MetaValue:
 
 
 def _connect_uri(path: Path, params: Mapping[str, str]) -> sqlite3.Connection:
-    uri = f"file:{urllib.parse.quote(str(path))}?{urllib.parse.urlencode(params)}"
-    return sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
+    return sqlite3.connect(
+        _uri(path, params), uri=True, isolation_level=None, check_same_thread=False
+    )
+
+
+def _damage(path: Path, e: Exception) -> FormatError | None:
+    """
+    The error to raise if `e`, raised while reading a catalog file, means that the file is
+    damaged; None if it means something else, such as a mistake in a user's SQL.
+    """
+    # SQLite reports a damaged file as a plain DatabaseError (the errors of a query are of its
+    # subclasses), and text that is not UTF-8, which is never written, as an OperationalError or a
+    # UnicodeDecodeError.
+    if (
+        type(e) is sqlite3.DatabaseError
+        or isinstance(e, UnicodeDecodeError)
+        or "Could not decode to UTF-8" in str(e)
+    ):
+        return FormatError(f"{path} is damaged: {e}")
+    return None
+
+
+def _uri(path: Path, params: Mapping[str, str]) -> str:
+    # NOTE: as_uri writes "file:///path". In "file:/path", SQLite takes the first component of a
+    # path that starts with two slashes for a host name.
+    return f"{path.absolute().as_uri()}?{urllib.parse.urlencode(params)}"
 
 
 def _quote(name: str) -> str:
@@ -269,21 +296,12 @@ class WorkingCatalog:
             return False
         return None
 
-    def mentions(self, key: str) -> bool:
-        return self.lookup(key) is not None
-
     def keys_for(self, digest: bytes) -> list[str]:
         """
         Pending keys whose record has `digest`.
         """
         rows = self._db.execute("SELECT key FROM records WHERE digest = ?", (digest,))
         return [k for (k,) in rows]
-
-    def digests(self) -> list[bytes]:
-        """
-        Distinct digests of the pending records.
-        """
-        return [d for (d,) in self._db.execute("SELECT DISTINCT digest FROM records")]
 
     def counts(self) -> tuple[int, int]:
         """
@@ -309,8 +327,7 @@ class WorkingCatalog:
         """
         db = self._db
         db.execute("COMMIT")
-        uri = f"file:{urllib.parse.quote(str(path))}?mode=ro&immutable=1"
-        db.execute("ATTACH DATABASE ? AS src", (uri,))
+        db.execute("ATTACH DATABASE ? AS src", (_uri(path, {"mode": "ro", "immutable": "1"}),))
         try:
             try:
                 present = {row[1] for row in db.execute("PRAGMA src.table_info(records)")}
@@ -361,10 +378,9 @@ class WorkingCatalog:
         ]
         db.executemany("INSERT OR REPLACE INTO blobhoard_info VALUES (?, ?)", info)
         db.execute("COMMIT")
-        target = f"file:{urllib.parse.quote(str(path))}?vfs=unix-none"
         if path.exists():
             raise FileExistsError(f"{path} exists.")
-        db.execute("VACUUM INTO ?", (target,))
+        db.execute("VACUUM INTO ?", (_uri(path, {"vfs": "unix-none"}),))
         db.close()
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         try:
@@ -431,9 +447,13 @@ def _select(schema: Sequence[Column], where: str) -> str:
 
 def _record(row: tuple[object, ...], present: Sequence[Column], schema: Sequence[Column]) -> Record:
     key, digest, size, *values = row
-    assert isinstance(key, str)
-    assert isinstance(digest, bytes)
-    assert isinstance(size, int)
+    if not (
+        isinstance(key, str)
+        and isinstance(digest, bytes)
+        and len(digest) == 32
+        and isinstance(size, int)
+    ):
+        raise FormatError(f"The catalog record of key {key!r} is damaged.")
     found = {c.name: v for c, v in zip(present, values, strict=True)}
     meta: dict[str, MetaValue] = {}
     for c in schema:
@@ -457,7 +477,7 @@ class _File:
         try:
             present = {row[1] for row in self.db.execute("PRAGMA table_info(records)")}
             self.db.execute("SELECT 1 FROM deleted_keys LIMIT 1")
-        except sqlite3.DatabaseError as e:
+        except (sqlite3.DatabaseError, UnicodeDecodeError) as e:
             self.db.close()
             raise FormatError(f"{path} is not a valid catalog file: {e}") from None
         if not {"key", "digest", "size"} <= present:
@@ -467,33 +487,22 @@ class _File:
         self._by_key = _select(self.present, "key = ?")
 
     def lookup(self, key: str, schema: Sequence[Column]) -> Record | Literal[False] | None:
-        row = self.db.execute(self._by_key, (key,)).fetchone()
-        if row is not None:
-            return _record(row, self.present, schema)
-        if self.db.execute("SELECT 1 FROM deleted_keys WHERE key = ?", (key,)).fetchone():
-            return False
+        try:
+            row = self.db.execute(self._by_key, (key,)).fetchone()
+            if row is not None:
+                return _record(row, self.present, schema)
+            if self.db.execute("SELECT 1 FROM deleted_keys WHERE key = ?", (key,)).fetchone():
+                return False
+        except (sqlite3.Error, UnicodeDecodeError) as e:
+            raise _damage(self.path, e) or e from None
         return None
 
     def keys_for(self, digest: bytes) -> list[str]:
-        rows = self.db.execute("SELECT key FROM records WHERE digest = ?", (digest,))
-        return [k for (k,) in rows]
-
-    def iter_mentions(self, rank: int) -> Iterator[tuple[str, int, bool]]:
-        """
-        (key, -rank, alive) for every key the file mentions, in key order.
-        """
-        records = self.db.execute("SELECT key FROM records ORDER BY key")
-        deleted = self.db.execute("SELECT key FROM deleted_keys ORDER BY key")
-        yield from heapq.merge(
-            _tagged(records, rank, alive=True), _tagged(deleted, rank, alive=False)
-        )
-
-
-def _tagged(
-    rows: Iterable[tuple[object]], rank: int, *, alive: bool
-) -> Iterator[tuple[str, int, bool]]:
-    for (key,) in rows:
-        yield str(key), -rank, alive
+        try:
+            rows = self.db.execute("SELECT key FROM records WHERE digest = ?", (digest,))
+            return [k for (k,) in rows]
+        except (sqlite3.Error, UnicodeDecodeError) as e:
+            raise _damage(self.path, e) or e from None
 
 
 def open_file(path: Path, schema: Sequence[Column]) -> _File:
@@ -591,18 +600,44 @@ class Catalogs:
         root: The store root.
         paths: The snapshot's catalog files, oldest first.
         schema: The snapshot's user columns.
+        snapshot: The snapshot's number.
+
+    Methods that read raise `FormatError` if a catalog file is missing or damaged, and
+    `SnapshotExpiredError` if it is missing because the snapshot was garbage-collected.
     """
 
-    def __init__(self, root: Path, paths: Sequence[str], schema: Sequence[Column]) -> None:
+    def __init__(
+        self, root: Path, paths: Sequence[str], schema: Sequence[Column], snapshot: int
+    ) -> None:
         self.root = root
         self.paths = list(paths)
         self.schema = list(schema)
-        self._lock = threading.Lock()
+        self.snapshot = snapshot
+        self._lock = _fork.new_lock()
         self._pid = os.getpid()
         self._files: list[_File] | None = None
-        self._count: int | None = None
+
+    def _connect(self) -> list[_File]:
+        """
+        Every catalog file, on new connections (the caller closes them).
+        """
+        files: list[_File] = []
+        try:
+            for path in self.paths:
+                try:
+                    files.append(_File(self.root / path, self.schema))
+                except FileNotFoundError:
+                    raise _snapshot.missing_file(self.root, self.snapshot, path) from None
+        except BaseException:
+            for f in files:
+                f.db.close()
+            raise
+        return files
 
     def _open(self) -> list[_File]:
+        """
+        The connections that `lookup` and `keys_for` share.
+        """
         with self._lock:
             if self._files is None or self._pid != os.getpid():
                 # NOTE: a child of fork closes its copies of the parent's connections without
@@ -611,7 +646,8 @@ class Catalogs:
                 for f in self._files or ():
                     f.db.close()
                 self._pid = os.getpid()
-                self._files = [_File(self.root / p, self.schema) for p in self.paths]
+                self._files = None
+                self._files = self._connect()
             return self._files
 
     def lookup(self, key: str) -> Record | None:
@@ -652,11 +688,8 @@ class Catalogs:
 
         Streams over separate connections, so memory does not depend on the number of records
         and other users of this object are not blocked.
-
-        Raises:
-            FormatError: A catalog file is not valid.
         """
-        files = [_File(self.root / p, self.schema) for p in self.paths]
+        files = self._connect()
         try:
             streams = []
             for rank, f in enumerate(files):
@@ -704,7 +737,6 @@ class Catalogs:
 
         Raises:
             ValueError: The fragment is not valid SQL for this schema.
-            FormatError: A catalog file is not valid.
         """
         names = [c.name for c in self.schema]
         for name in columns:
@@ -714,9 +746,8 @@ class Catalogs:
         # NOTE: ordered results read all files at once, and looking up one file's keys in another
         # reuses the temporary key table that a query restricted to `keys` is still reading.
         assert wanted is None or not ordered
-        files: list[_File] = []
+        files = self._connect()
         try:
-            files.extend(_File(self.root / p, self.schema) for p in self.paths)
             parts = [
                 self._query_file(
                     f,
@@ -777,12 +808,10 @@ class Catalogs:
             try:
                 cursor = cursor or f.db.execute(sql, params)
                 batch = cursor.fetchmany(QUERY_BATCH)
-            except sqlite3.Error as e:
-                # SQLite reports a damaged file as a plain DatabaseError; errors in the fragment
-                # (some appear only when a row is evaluated) are of its subclasses.
-                if type(e) is sqlite3.DatabaseError:
-                    raise FormatError(f"{f.path} is damaged: {e}") from None
-                raise ValueError(f"Invalid selection {where!r}: {e}") from None
+            except (sqlite3.Error, UnicodeDecodeError) as e:
+                # Some errors in the fragment appear only when a row is evaluated.
+                invalid = ValueError(f"Invalid selection {where!r}: {e}")
+                raise _damage(f.path, e) or invalid from None
             if not batch:
                 return
             hidden: set[str] = set()
@@ -791,29 +820,10 @@ class Catalogs:
                 for g in newer:
                     hidden |= _mentioned(g.db, batch_keys)
             for key, digest, *values in batch:
+                if not (isinstance(digest, bytes) and len(digest) == 32):
+                    raise FormatError(f"{f.path} is damaged: key {key!r} has no valid digest.")
                 if key not in hidden:
-                    yield str(key), bytes(digest), cast("tuple[MetaValue, ...]", tuple(values))
-
-    def __len__(self) -> int:
-        """
-        The number of keys. With several files this reads every key once (then cached).
-        """
-        if self._count is not None:
-            return self._count
-        files = self._open()
-        with self._lock:
-            if len(files) == 1:
-                (count,) = files[0].db.execute("SELECT count(*) FROM records").fetchone()
-            else:
-                count = 0
-                last = None
-                streams = [f.iter_mentions(rank) for rank, f in enumerate(files)]
-                for key, _, alive in heapq.merge(*streams):
-                    if key != last:
-                        count += alive
-                        last = key
-            self._count = int(count)
-        return self._count
+                    yield str(key), digest, cast("tuple[MetaValue, ...]", tuple(values))
 
     def close(self) -> None:
         """

@@ -23,7 +23,9 @@ from collections.abc import Buffer
 from collections.abc import Callable
 from collections.abc import Iterator
 from pathlib import Path
+from typing import IO
 from typing import Literal
+from typing import cast
 from typing import override
 
 import numpy as np
@@ -83,6 +85,22 @@ def test_create_refuses_an_invalid_schema(
 ):
     with pytest.raises(ValueError, match=r"[Cc]olumn|indexed"):
         blobhoard.create(tmp_path / "s", schema=schema, indexed=indexed)  # ty: ignore[invalid-argument-type] - invalid on purpose
+
+
+@pytest.mark.parametrize("name", ["a b", "100%41", "a?b#c", "\udcff"])
+def test_a_store_works_at_any_path(tmp_path: Path, name: str):
+    if sys.platform == "darwin" and name == "\udcff":
+        pytest.skip("file names are UTF-8 on macOS")
+    # A path that starts with two slashes is the same as with one (on Linux and macOS).
+    root = f"/{tmp_path}/{name}"
+    store = blobhoard.create(root)
+    for i in range(3):  # the later commits merge catalog files
+        with store.writer() as w:
+            w.put(b"%d" % i, key=f"k{i}")
+    store.refresh()
+    assert [store.get(f"k{i}") for i in range(3)] == [b"0", b"1", b"2"]
+    assert len(store.select("key > 'k0'")) == 2
+    assert store.verify("full").problems == []
 
 
 def test_open_refuses_a_directory_that_is_not_a_store(tmp_path: Path):
@@ -199,6 +217,57 @@ def test_view_of_a_compressed_object_is_refused(store: Store):
         store.view("t")
 
 
+@pytest.mark.parametrize("compress", [False, True])
+def test_every_way_to_read_an_object_reports_a_truncated_shard(store: Store, compress: bool):
+    with store.writer() as w:
+        w.put(os.urandom(50_000), key="k", compress=compress)
+    store.refresh()
+    (shard,) = _files(store, "shards")
+    os.truncate(shard, 20_000)
+    reads: list[Callable[[], object]] = [
+        lambda: store.get("k"),
+        lambda: store.read("k", 49_000, 10),
+        lambda: store.readinto("k", bytearray(50_000)),
+        lambda: store.open("k").read(),
+        lambda: store.copy_to("k", io.BytesIO()),
+        lambda: [item.read() for item in store.stream()],
+    ]
+    if not compress:
+        reads.append(lambda: store.view("k"))
+    for read in reads:
+        with pytest.raises(FormatError):
+            read()
+
+
+class _Pipe(io.RawIOBase):
+    """
+    An unbuffered file that takes at most 1000 bytes per write, as a pipe or a full disk can.
+    """
+
+    def __init__(self) -> None:
+        self.data = b""
+
+    @override
+    def writable(self) -> bool:
+        return True
+
+    @override
+    def write(self, b: Buffer, /) -> int:
+        taken = bytes(memoryview(b)[:1000])
+        self.data += taken
+        return len(taken)
+
+
+@pytest.mark.parametrize("compress", [False, True])
+def test_copy_to_a_file_that_takes_partial_writes(store: Store, compress: bool):
+    with store.writer(frame_size=FRAME) as w:
+        w.put(TEXT, key="t", compress=compress)
+    store.refresh()
+    pipe = _Pipe()
+    assert store.copy_to("t", cast("IO[bytes]", pipe)) == len(TEXT)
+    assert pipe.data == TEXT
+
+
 def test_copy_to_a_path(store: Store, tmp_path: Path):
     with store.writer(compress=True, frame_size=FRAME) as w:
         w.put(TEXT, key="t")
@@ -217,6 +286,12 @@ def test_put_accepts_paths_and_file_objects(store: Store, tmp_path: Path):
     store.refresh()
     assert store.get("path") == TEXT
     assert store.get("file") == TEXT[:100]
+
+
+@pytest.mark.parametrize("shape", [(0,), (0, 3), (2, 0)])
+def test_put_accepts_empty_arrays_of_any_shape(store: Store, shape: tuple[int, ...]):
+    with store.writer() as w:
+        assert w.put(np.zeros(shape)) == Digest.of(b"")
 
 
 def test_verify_reads_detects_corruption(store: Store):
@@ -711,7 +786,7 @@ def _recount(store: Store) -> tuple[int, int, int]:
             if bytes(digest) not in deleted:
                 objects += 1
                 stored += int(size)
-    return objects, len(view.catalogs), stored
+    return objects, len(list(view.catalogs.iter_live())), stored
 
 
 _store_ops = st.lists(

@@ -5,6 +5,7 @@ right path, and repair rebuilds what can be derived from the shards and catalogs
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -17,6 +18,7 @@ from blobhoard import FormatError
 from blobhoard import Store
 from blobhoard import VerifyReport
 from blobhoard import _catalog
+from blobhoard import _shard
 
 
 def _content(i: int) -> bytes:
@@ -128,6 +130,30 @@ def test_central_directory_mismatch_is_found_by_structure(store: Store):
     assert store.verify("quick").ok
     report = store.verify("structure")
     assert any(p.path == shard.path and "disagrees" in p.message for p in report.problems)
+
+
+def test_a_shard_replaced_by_an_empty_one_is_reported(store: Store):
+    shard = store._view.indexes[0].shards[0]
+    path = _root(store) / shard.path
+    path.unlink()
+    _shard.ShardWriter(path).finish()
+    for level in ("quick", "structure", "full"):
+        assert shard.path in {p.path for p in store.verify(level).problems}
+
+
+def test_an_index_row_with_unknown_flags_is_reported(store: Store):
+    index = store._view.indexes[0]
+    data = bytearray(index.path.read_bytes())
+    data[index._location_offset + 64 + 38] = 1  # the second row; the first is deleted
+    data[-32:] = hashlib.sha256(data[:-32]).digest()
+    index.path.write_bytes(bytes(data))
+    store = blobhoard.open(store.path)
+    report = store.verify("full")
+    digest = bytes(index.locations[1]["digest"])
+    assert [p.digest for p in report.problems] == [Digest(digest)]
+    assert "flags 1" in report.problems[0].message
+    with pytest.raises(FormatError, match="flags 1"):
+        [item.read() for item in store.stream()]
 
 
 def test_flipped_index_byte_is_found_and_repaired(store: Store):

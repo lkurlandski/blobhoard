@@ -362,14 +362,7 @@ class MapDataset[T](Dataset[T]):
         self, store: Store, selection: Selection | None = None, *, decode: Callable[[Item], T]
     ) -> None:
         selection = store.all() if selection is None else selection
-        if selection._view.manifest.store_id != store.store_id:
-            raise ValueError("The selection was made from another store.")
-        if selection.snapshot != store.snapshot:
-            raise ValueError(
-                f"The selection is of snapshot {selection.snapshot}, but the store is at "
-                f"snapshot {store.snapshot}. Open the store with snapshot={selection.snapshot}, "
-                f"or load the saved selection with remap=True."
-            )
+        selection._check_store(store)
         self._store = store
         self._selection = selection
         self._decode = decode

@@ -51,9 +51,10 @@ class View:
                 self._deleted = _index.read_deletions(root / manifest.deleted)
             except (FormatError, OSError) as e:
                 self.damaged[manifest.deleted] = str(e)
-        self.catalogs = _catalog.Catalogs(root, manifest.catalogs, manifest.schema)
+        self.catalogs = _catalog.Catalogs(root, manifest.catalogs, manifest.schema, manifest.number)
         self._bases: np.ndarray | None = None
         self._deleted_rows: np.ndarray | None = None
+        self._live_before: np.ndarray | None = None
 
     @classmethod
     def load(cls, root: Path, store_id: str, number: int | None) -> View:
@@ -169,6 +170,20 @@ class View:
             parts = [self.deleted_rows(index) + bases[i] for i, index in enumerate(self.indexes)]
             self._deleted_rows = np.sort(np.concatenate([np.zeros(0, np.int64), *parts]))
         return self._deleted_rows
+
+    def live_rows(self, positions: np.ndarray) -> np.ndarray:
+        """
+        The global rows of the objects at `positions` (int64) among the objects of the snapshot in
+        physical order, without listing every row.
+        """
+        deleted = self.deleted_global_rows
+        if not len(deleted):
+            return positions
+        if self._live_before is None:
+            # Kept, because random reads ask for one position at a time.
+            self._live_before = deleted - np.arange(len(deleted), dtype=np.int64)
+        # An object's row is its position plus the number of deleted rows before it.
+        return positions + np.searchsorted(self._live_before, positions, side="right")
 
     def rows_of(self, digests: np.ndarray) -> np.ndarray:
         """

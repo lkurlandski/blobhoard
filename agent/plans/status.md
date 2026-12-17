@@ -257,23 +257,30 @@
   - Done (2026-12-17): `ingest`, `select`, `_zstd`, PyTorch adapter reviewed. Damaged and truncated tar
     files could lose or change objects silently (#94). `Selection.sample` took a NumPy float32
     for a count of 0.
-  - **Next session (user, 2026-12-17): another round of code cleanup, bug hunting and test expansion.**
-    Milestone 10 (documentation) does not start before the user says so. What is known:
-    - **Read in the first round:** `_snapshot`, `_maintain`, `_verify`, `_zstd`, `ingest`, `select`, `stream`,
-      `torch`, `cli` and the writer in `store`. **Not read, or only in part:** `_index` (writing, merging,
-      lookups), `_zip`, `_view`, `_random`, the queries and merges of `_catalog`, the readers in `_shard`, and
-      the reading half of `store` (`ObjectReader`, `view`, `copy_to`, shard cache).
-    - The round also injected failures (`tests/test_failures.py`),
-      single-byte damage and damaged tar files. The last two are scripts only, not in git:
-      `agent/scratch/fuzz_flip_bytes.py <dir> <seconds> <seed>`, `agent/scratch/fuzz_damaged_tars.py <dir>`.
-    - It looked for bugs, not for code to simplify: no cleanup has been done.
-    - Known and not fixed: reading a key or value damaged into invalid UTF-8 raises
-      `UnicodeDecodeError` instead of `FormatError` (seen once); a NaN in a float column is stored as NULL without notice;
-      merging index or catalog files does not check the checksums of its inputs, so damage in a
-      catalog gets a new, valid checksum.
-    - Not run since these changes: the index and catalog scale tests
-      (`tests/test_scale.py --run-slow`, about an hour, 80 GB).
+  - Done (2026-12-17), second round: read what the first left out (`_index`, `_zip`, `_view`, `_random`,
+    `_catalog`, the readers in `_shard`, the reading half of `store`). All fixed, with tests:
+    - A child forked while another thread read by key blocked for ever (#95).
+    - With a deletion list, every random read copied or recomputed an array as long as the list. With
+      100,000 deleted objects, warm: `get` 267 -> 18 us, `MapDataset` 106 -> 9 us,
+      `shuffle="exact"` 414 -> 171 us per item (one run each).
+    - `view` of an object in a truncated shard returned fewer bytes without an error.
+    - `copy_to` an unbuffered file or pipe that takes part of a write lost the rest.
+    - A store at a path starting with `//` could be created but not used.
+    - `verify` raised instead of reporting for a shard replaced by an empty one and for index rows with
+      unknown flags; streams ignored such flags.
+    - Damaged text in a catalog, and index rows out of range, raise `FormatError`. `Item.key`, `Item.meta`
+      and `Selection.save` raise `SnapshotExpiredError` after `gc`, as other reads do.
+    - `put` of an empty array with several dimensions failed.
+    - Cleanup: code used only by tests removed (`Catalogs.__len__` and others); one place each for missing
+      files, decoding locations, writing entry headers, checking a selection's store, building columns.
+    - New: `tests/test_concurrency.py` (readers against a writer that commits, reshuffles and collects).
+    - Run: 3.12, 3.13, 3.14; the slow tests with `BLOBHOARD_SCALE_ROWS=2e7` (not at 10^9).
+    - Known and not changed: a NaN in a float column is stored as NULL (now documented at `put`); merging
+      index or catalog files does not check its inputs (#93); opening does not verify index files, so
+      a damaged one can give wrong data unless `verify` or `verify_reads` is used; a damaged chunk
+      table can raise `IndexError` in a stream.
     - Two nodes on one store: never tested (cluster, see above).
+  - Milestone 10 (documentation) does not start before the user says so.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk

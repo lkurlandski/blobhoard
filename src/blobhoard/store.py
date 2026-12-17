@@ -43,6 +43,7 @@ from typing import override
 import numpy as np
 
 from blobhoard import _catalog
+from blobhoard import _fork
 from blobhoard import _index
 from blobhoard import _maintain
 from blobhoard import _shard
@@ -52,10 +53,8 @@ from blobhoard import _zip
 from blobhoard import _zstd
 from blobhoard._catalog import MetaValue
 from blobhoard._catalog import Record
-from blobhoard._errors import BlobhoardError
 from blobhoard._errors import FormatError
 from blobhoard._errors import IntegrityError
-from blobhoard._errors import SnapshotExpiredError
 from blobhoard._snapshot import Column
 from blobhoard._snapshot import Manifest
 from blobhoard._snapshot import Stats
@@ -292,10 +291,7 @@ def create(
     schema = dict(schema or {})
     columns = []
     for name, type_ in schema.items():
-        _catalog.check_column_name(name)
-        if type_ not in _SQL_TYPES:
-            raise ValueError(f"Column {name!r} has type {type_!r}; use int, float, str or bytes.")
-        columns.append(Column(name, _SQL_TYPES[type_], name in indexed))
+        columns.append(_column(name, type_, indexed=name in indexed))
     unknown = set(indexed) - set(schema)
     if unknown:
         raise ValueError(f"indexed names columns not in the schema: {sorted(unknown)}.")
@@ -321,6 +317,13 @@ def create(
     with contextlib.suppress(PermissionError):  # a parent that may be written but not listed
         _snapshot.fsync_dir(root.parent)
     return Store(root)
+
+
+def _column(name: str, type_: ColumnType, *, indexed: bool) -> Column:
+    _catalog.check_column_name(name)
+    if type_ not in _SQL_TYPES:
+        raise ValueError(f"Column {name!r} has type {type_!r}; use int, float, str or bytes.")
+    return Column(name, _SQL_TYPES[type_], indexed)
 
 
 def open(  # noqa: A001 - mirrors builtins.open on purpose, as tarfile.open and zipfile do
@@ -372,7 +375,7 @@ class Store:
         self._store_id = _snapshot.read_descriptor(self._root)
         self._verify_reads = verify_reads
         self._view = View.load(self._root, self._store_id, snapshot)
-        self._lock = threading.Lock()
+        self._lock = _fork.new_lock()
         self._tables: OrderedDict[tuple[str, int], _zstd.SeekTable] = OrderedDict()
 
     @override
@@ -552,29 +555,13 @@ class Store:
             TypeError: `ref` is neither a str nor a Digest.
         """
         if isinstance(ref, str):
-            record = self._lookup(view, ref)
+            record = view.catalogs.lookup(ref)
             if record is None:
                 raise KeyError(ref)
             return record.digest, record
         if isinstance(ref, Digest):
             return bytes(ref), None
         raise TypeError(f"A ref is a key (str) or a Digest, got {type(ref).__name__}.")
-
-    def _lookup(self, view: View, key: str) -> Record | None:
-        try:
-            return view.catalogs.lookup(key)
-        except FileNotFoundError as e:
-            raise self._missing_catalog(view, e) from None
-
-    def _missing_catalog(self, view: View, e: FileNotFoundError) -> BlobhoardError:
-        """
-        The error to raise when a catalog file of `view` is gone.
-        """
-        try:
-            self._check_expired(view)
-        except SnapshotExpiredError as expired:
-            return expired
-        return FormatError(f"{e} The store is inconsistent (run verify).")
 
     def _locate(self, ref: Ref) -> tuple[View, bytes, Record | None, str, _shard.Location]:
         view = self._view
@@ -593,17 +580,7 @@ class Store:
         try:
             return _SHARDS.open(view.file(path))
         except FileNotFoundError:
-            self._check_expired(view)
-            raise FormatError(
-                f"Shard {path} of snapshot {view.manifest.number} is missing."
-            ) from None
-
-    def _check_expired(self, view: View) -> None:
-        if not _snapshot.snapshot_path(view.root, view.manifest.number).exists():
-            raise SnapshotExpiredError(
-                f"Snapshot {view.manifest.number} of {view.root} was garbage-collected; reopen "
-                f"the store or call refresh()."
-            )
+            raise _snapshot.missing_file(view.root, view.manifest.number, path) from None
 
     def _seek_table(self, fd: int, path: str, loc: _shard.Location) -> _zstd.SeekTable:
         cache_key = (path, loc.data_offset)
@@ -628,7 +605,7 @@ class Store:
     def __contains__(self, ref: object, /) -> bool:
         view = self._view
         if isinstance(ref, str):
-            return self._lookup(view, ref) is not None
+            return view.catalogs.lookup(ref) is not None
         if isinstance(ref, Digest):
             return view.locate(bytes(ref)) is not None
         return False
@@ -657,7 +634,7 @@ class Store:
         Raises:
             KeyError: The snapshot has no such key.
         """
-        record = self._lookup(self._view, key)
+        record = self._view.catalogs.lookup(key)
         if record is None:
             raise KeyError(key)
         return dict(record.meta)
@@ -666,11 +643,7 @@ class Store:
         """
         All keys whose content is `digest` (more than one after deduplication), sorted.
         """
-        view = self._view
-        try:
-            return view.catalogs.keys_for(bytes(digest))
-        except FileNotFoundError as e:
-            raise self._missing_catalog(view, e) from None
+        return self._view.catalogs.keys_for(bytes(digest))
 
     def records(
         self,
@@ -714,15 +687,11 @@ class Store:
         prefix: str | None,
     ) -> Iterator[RecordInfo]:
         names = [c.name for c in view.manifest.schema]
-        try:
-            for key, digest, (size, *values) in view.catalogs.query(
-                where, params, prefix=prefix, columns=("size", *names), ordered=True
-            ):
-                assert isinstance(size, int)
-                meta = dict(zip(names, values, strict=True))
-                yield RecordInfo(key, Digest(digest), size, meta)
-        except FileNotFoundError as e:
-            raise self._missing_catalog(view, e) from None
+        for key, digest, (size, *values) in view.catalogs.query(
+            where, params, prefix=prefix, columns=("size", *names), ordered=True
+        ):
+            assert isinstance(size, int)
+            yield RecordInfo(key, Digest(digest), size, dict(zip(names, values, strict=True)))
 
     ############################################################################
     # Selection and streaming
@@ -910,8 +879,11 @@ class Store:
                 f"use get, read or open."
             )
         self._open_shard(view, path)  # reports a missing shard clearly
-        mapped = _SHARDS.map(view.file(path))
-        return memoryview(mapped)[loc.data_offset : loc.data_offset + loc.size]
+        mapped = memoryview(_SHARDS.map(view.file(path)))
+        end = loc.data_offset + loc.size
+        if end > len(mapped):
+            raise FormatError(f"Shard {path} is truncated: object {digest.hex()} ends at {end}.")
+        return mapped[loc.data_offset : end]
 
     def open(self, ref: Ref, /) -> ObjectReader:
         """
@@ -945,7 +917,7 @@ class Store:
             else contextlib.nullcontext(dest) as out
         ):
             for piece in _shard.iter_object(fd, loc):
-                out.write(piece)
+                _write_fully(out, piece)
                 if sha is not None:
                     sha.update(piece)
                 written += len(piece)
@@ -967,6 +939,21 @@ def _preadinto(fd: int, out: memoryview, offset: int) -> None:
         if not n:
             raise FormatError(f"Unexpected end of shard reading at offset {offset + got}.")
         got += n
+
+
+def _write_fully(out: IO[bytes], piece: bytes) -> None:
+    """
+    Write all of `piece`: an unbuffered file or pipe may take only a part of it at a time.
+    """
+    if not isinstance(out, io.RawIOBase):
+        out.write(piece)
+        return
+    view = memoryview(piece)
+    while view:
+        n = out.write(view)
+        if n is None:
+            raise BlockingIOError("The destination is non-blocking and cannot take more data now.")
+        view = view[n:]
 
 
 def _reopen(path: str, snapshot: int, verify_reads: bool) -> Store:
@@ -1093,7 +1080,9 @@ def _chunks(source: Source) -> Iterator[bytes | memoryview]:
         with Path(source).open("rb", buffering=0) as f:
             yield from _read_into(f)
     elif isinstance(source, Buffer):
-        yield memoryview(source)
+        view = memoryview(source)
+        if view.nbytes:  # an empty array of several dimensions cannot be cast to bytes
+            yield view
     elif isinstance(source, (io.RawIOBase, io.BufferedIOBase)):
         yield from _read_into(source)
     elif hasattr(source, "read"):
@@ -1367,7 +1356,8 @@ class Writer:
             source: Bytes-like data, a readable binary file, or a path (`os.PathLike`). Read
                 once, in pieces, so objects larger than memory are fine.
             key: The record's key; the hex digest by default.
-            meta: Values of schema columns; columns not given are NULL.
+            meta: Values of schema columns; columns not given are NULL, and so is a float NaN
+                (SQLite has none).
             compress: Overrides the writer's `compress` for this object.
 
         Returns:
@@ -1582,7 +1572,8 @@ class Writer:
         `optimize` reclaims its space.
 
         Args:
-            items: The objects.
+            items: The objects. With `threads` above 1, a source is read up to `2 * threads` items
+                after it was given, so do not reuse or change its buffer meanwhile.
             skip_existing_keys: Skip keys that already exist without reading their source,
                 which makes re-running an interrupted ingest cheap.
             threads: Threads that write objects; 1 writes them one after another on the
@@ -1746,12 +1737,9 @@ class Writer:
                 bytes.
         """
         self._require_open()
-        _catalog.check_column_name(name)
+        column = _column(name, type_, indexed=indexed)
         if any(c.name == name for c in self._schema):
             raise ValueError(f"Column {name!r} already exists.")
-        if type_ not in _SQL_TYPES:
-            raise ValueError(f"Column {name!r} has type {type_!r}; use int, float, str or bytes.")
-        column = Column(name, _SQL_TYPES[type_], indexed)
         with self._must_succeed():
             self._working.add_column(column)
         self._schema.append(column)

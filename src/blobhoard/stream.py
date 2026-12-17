@@ -48,11 +48,13 @@ from typing import override
 
 import numpy as np
 
+from blobhoard import _index
 from blobhoard import _random
 from blobhoard import _shard
 from blobhoard import _zip
 from blobhoard import _zstd
 from blobhoard._catalog import MetaValue
+from blobhoard._errors import FormatError
 from blobhoard._errors import IntegrityError
 from blobhoard.select import Selection
 from blobhoard.select import SelectionSpec
@@ -332,20 +334,15 @@ def _item_at(store: Store, selection: Selection, position: int) -> Item:
     row = int(selection._rows_at(np.array([position], dtype=np.int64))[0])
     i = int(np.searchsorted(view.row_bases, row, side="right")) - 1
     index = view.indexes[i]
-    rec = index.locations[row - int(view.row_bases[i])]
-    loc = _shard.Location(
-        method=int(rec["method"]),
-        data_offset=int(rec["data_offset"]),
-        stored_size=int(rec["stored_size"]),
-        size=int(rec["size"]),
-    )
+    row -= int(view.row_bases[i])
+    shard, loc = index.location(row)
     columns = {name: c.get(position) for name, c in selection._columns.items()}
     return Item(
         store,
         view,
-        path=index.shards[int(rec["shard"])].path,
+        path=shard.path,
         loc=loc,
-        digest=Digest(bytes(rec["digest"])),
+        digest=Digest(bytes(index.locations[row]["digest"])),
         data=None,
         columns=columns,
     )
@@ -421,14 +418,7 @@ class Stream(Iterable[Item]):
             raise ValueError(f"prefetch_threads must be at least 1, got {prefetch_threads}.")
         if read_size is not None and read_size < 1:
             raise ValueError(f"read_size must be at least 1 or None, got {read_size}.")
-        if selection._view.manifest.store_id != store.store_id:
-            raise ValueError("The selection was made from another store.")
-        if selection.snapshot != store.snapshot:
-            raise ValueError(
-                f"The selection is of snapshot {selection.snapshot}, but the store is at "
-                f"snapshot {store.snapshot}. Open the store with snapshot={selection.snapshot}, "
-                f"or load the saved selection with remap=True."
-            )
+        selection._check_store(store)
         self._store = store
         self._selection = selection
         self._shuffle: Shuffle = shuffle
@@ -760,9 +750,10 @@ class Stream(Iterable[Item]):
         index = view.indexes[request.index]
         local = self._selection._rows_at(request.positions) - view.row_bases[request.index]
         locs = index.locations[local]
-        shard_numbers = np.unique(locs["shard"])
-        assert len(shard_numbers) == 1, "a unit never spans shards"
-        path = index.shards[int(shard_numbers[0])].path
+        number = int(locs["shard"][0])
+        if number >= len(index.shards) or (locs["shard"] != number).any():
+            raise FormatError(f"{index.path} is damaged: a chunk spans shards (run verify).")
+        path = index.shards[number].path
         shard = self._store._open_shard(view, path)
         starts = locs["data_offset"].astype(np.int64)
         ends = starts + locs["stored_size"].astype(np.int64)
@@ -808,12 +799,7 @@ class Stream(Iterable[Item]):
         """
         data, fetched.data[member] = fetched.data[member], None
         rec = fetched.locs[member]
-        loc = _shard.Location(
-            method=int(rec["method"]),
-            data_offset=int(rec["data_offset"]),
-            stored_size=int(rec["stored_size"]),
-            size=int(rec["size"]),
-        )
+        _, loc = _index.decode_location(rec)
         selection = self._selection
         columns: dict[str, MetaValue] = {}
         if selection._columns:
