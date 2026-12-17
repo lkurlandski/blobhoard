@@ -877,12 +877,18 @@ def _add_maintenance(commands: _Commands) -> None:
         "gc",
         _gc,
         "delete old snapshots and unused files",
-        "Delete snapshots that are neither among the newest nor recent, and every file no "
-        "remaining snapshot uses. This cannot be undone, and jobs still reading a deleted "
-        "snapshot fail.",
+        "Delete snapshots that are not among the newest and were replaced long ago, and every "
+        "file no remaining snapshot uses. This cannot be undone, and jobs still reading a "
+        "deleted snapshot fail.",
     )
     p.add_argument("--keep-snapshots", type=int, default=2, metavar="N", help="default: 2")
-    p.add_argument("--keep-hours", type=float, default=24.0, metavar="H", help="default: 24")
+    p.add_argument(
+        "--keep-hours",
+        type=float,
+        default=24.0,
+        metavar="H",
+        help="also keep snapshots that were the newest less than H hours ago (default: 24)",
+    )
     _writes(p)
 
 

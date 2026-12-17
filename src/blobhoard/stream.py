@@ -270,10 +270,10 @@ class Item:
         A name of the object: its smallest key (looked up in the catalog on first access).
         """
         if self._key is None:
-            keys = self._view.catalogs.keys_for(bytes(self.digest))
-            if not keys:
+            record = next(self._view.catalogs.records_for(bytes(self.digest)), None)
+            if record is None:
                 raise KeyError(f"No key names object {self.digest.hex()}.")
-            self._key = keys[0]
+            self._key = record.key
         return self._key
 
     @property

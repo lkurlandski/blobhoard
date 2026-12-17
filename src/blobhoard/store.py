@@ -1648,6 +1648,8 @@ class Writer:
             future, key, meta, values = pending.popleft()
             if key is not None:
                 in_flight[key] -= 1
+                if not in_flight[key]:
+                    del in_flight[key]  # or every key of the call would stay in memory
             recording = True
             stored = future.result()
             self._record(stored, key, meta, values)
@@ -1659,21 +1661,19 @@ class Writer:
         with ThreadPoolExecutor(threads, thread_name_prefix="blobhoard-put") as pool:
             try:
                 for key, source, meta in items:
+                    taken = False
                     if key is not None:
                         _catalog.check_key(key)
-                        existing = self._current(key)
-                        if skip_existing_keys and (existing is not None or in_flight[key] > 0):
-                            continue
-                        count += 1
                         # An earlier item of this call with the same key always ends with a
-                        # record, so "skip" applies to it as if it had been recorded already.
-                        if self._on_conflict == "skip" and (
-                            existing is not None or in_flight[key] > 0
-                        ):
-                            continue
+                        # record, so the key counts as taken before that is set.
+                        taken = key in in_flight or self._current(key) is not None
+                    if taken and skip_existing_keys:
+                        continue
+                    count += 1
+                    if taken and self._on_conflict == "skip":
+                        continue
+                    if key is not None:
                         in_flight[key] += 1
-                    else:
-                        count += 1
                     values = self._meta(meta)
                     number = self._rng.randrange(self._open_shards)
                     future = self._submit(pool, number, source)
@@ -1773,7 +1773,10 @@ class Writer:
         """
         if self._working.keys_for(digest):
             return True
-        return any(self._working.lookup(k) is None for k in self._base.catalogs.keys_for(digest))
+        return any(
+            self._working.lookup(record.key) is None
+            for record in self._base.catalogs.records_for(digest)
+        )
 
     def commit(self, message: str | None = None) -> int:
         """
@@ -2022,10 +2025,12 @@ class Writer:
         uses (shards replaced by `optimize`, files of crashed writers, merged-away index and
         catalog files).
 
-        A snapshot is kept if it is among the newest `keep_snapshots` *or* younger than
-        `keep_for_seconds`, so readers that opened it recently keep working. A reader whose
-        snapshot was removed gets `SnapshotExpiredError` and can reopen the store. Do not run
-        `gc` while a job that must see one fixed snapshot for longer than that is reading.
+        A snapshot is kept if it is among the newest `keep_snapshots` *or* was still the newest
+        less than `keep_for_seconds` ago, so readers that opened it recently keep working,
+        however old it is. Space freed by `optimize` is therefore reclaimed only by a `gc` that
+        runs at least that much later. A reader whose snapshot was removed gets
+        `SnapshotExpiredError` and can reopen the store. Do not run `gc` while a job that must see
+        one fixed snapshot for longer than that is reading.
 
         Raises:
             FormatError: A retained snapshot cannot be read; nothing was deleted.

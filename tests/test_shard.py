@@ -185,6 +185,25 @@ def test_truncated_shard_raises_format_error(tmp_path: Path):
             _shard.read_object(f.fileno(), _location(entry))
 
 
+def test_reads_that_come_in_pieces_are_joined_without_a_second_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Linux returns at most 2 GiB per read, so larger objects always arrive in pieces.
+    data = os.urandom(16 * MiB + 5)
+    path = tmp_path / "f"
+    path.write_bytes(data)
+    pread = os.pread
+    monkeypatch.setattr(os, "pread", lambda fd, n, offset: pread(fd, min(n, MiB), offset))
+    with path.open("rb") as f:
+        tracemalloc.start()
+        assert _shard.pread_exact(f.fileno(), 0, len(data)) == data
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        with pytest.raises(FormatError, match="Unexpected end of file"):
+            _shard.pread_exact(f.fileno(), 1, len(data))
+    assert peak < 1.5 * len(data)
+
+
 def test_corrupt_local_header_is_detected(tmp_path: Path):
     path = tmp_path / "s.zip"
     _write(path, [b"a", b"b"])

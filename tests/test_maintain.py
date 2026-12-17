@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import tracemalloc
 from pathlib import Path
 
@@ -284,6 +285,37 @@ def test_gc_keeps_recent_snapshots(store: Store):
         report = w.gc(keep_snapshots=1)  # all are younger than a day
     assert report.snapshots_removed == []
     assert blobhoard.open(store.path, snapshot=2).get("k0") == _content(0)
+
+
+def test_gc_keeps_an_old_snapshot_that_was_replaced_only_now(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    # A job that reads the newest snapshot of a store nobody changed for days must survive a
+    # writer that commits, optimizes and collects garbage.
+    hours_ago = 0.0
+
+    def utc_now() -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours_ago * 3600))
+
+    monkeypatch.setattr("blobhoard._snapshot.utc_now", utc_now)
+    hours_ago = 240
+    with store.writer() as w:
+        w.put(_content(1), key="a")  # snapshot 2
+    reader = blobhoard.open(store.path)
+    hours_ago = 0
+    with store.writer(on_conflict="replace") as w:
+        w.put(_content(2), key="a")
+        w.optimize(reshuffle=True)
+        report = w.gc()
+    assert report.snapshots_removed == [1]  # replaced 10 days ago
+    assert reader.snapshot == 2
+    assert reader.get("a") == _content(1)
+
+    tomorrow = time.time() + 25 * 3600
+    with store.writer() as w:
+        monkeypatch.setattr("time.time", lambda: tomorrow)
+        report = w.gc()
+    assert report.snapshots_removed == [2]
 
 
 def test_gc_removes_garbage_of_a_crashed_writer_but_not_pending_work(store: Store):

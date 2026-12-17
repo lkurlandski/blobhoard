@@ -331,6 +331,7 @@ class _Output:
         self.relpath = ""
         self.seq = 0
         self.finished: list[_index.ShardRecord] = []
+        self.finished_rows = 0
         self.temporary: list[Path] = []
 
     def copy(self, fd: int, loc: _shard.Location, *, digest: bytes, crc: int) -> None:
@@ -350,7 +351,8 @@ class _Output:
         size = writer.finish()
         self.writer = None
         self.finished.append(_index.ShardRecord.from_entries(self.relpath, size, writer.entries))
-        if sum(len(r.locations) for r in self.finished) >= TEMP_INDEX_ROWS:
+        self.finished_rows += len(writer.entries)
+        if self.finished_rows >= TEMP_INDEX_ROWS:
             self._flush()
 
     def _flush(self) -> None:
@@ -359,6 +361,7 @@ class _Output:
         _index.write_index(path, self.finished, chunk_size=self.chunk_size)
         self.temporary.append(path)
         self.finished.clear()
+        self.finished_rows = 0
 
     def close(self) -> list[Path]:
         """
@@ -407,9 +410,11 @@ def _rewrite(
     for s in shards:
         index = indexes[s.index]
         shard = index.shards[s.number]
-        rows = np.setdiff1d(
-            np.arange(shard.first_row, shard.first_row + shard.rows), deleted_rows[s.index]
-        )
+        a, b = shard.first_row, shard.first_row + shard.rows
+        deleted = deleted_rows[s.index]
+        # Only this shard's part: an index can have many shards and many deleted rows.
+        lo, hi = np.searchsorted(deleted, [a, b])
+        rows = np.setdiff1d(np.arange(a, b), deleted[lo:hi], assume_unique=True)
         crcs.append(_crcs(root, shard.path, index.locations[rows]))
         sources.append(np.stack([np.full(len(rows), s.index), rows], axis=1))
     items = np.concatenate(sources)
@@ -500,7 +505,7 @@ def gc(
         root: The store root.
         store_id: The store's id.
         keep_snapshots: Keep at least this many of the newest snapshots (at least 1).
-        keep_for_seconds: Also keep snapshots younger than this.
+        keep_for_seconds: Also keep snapshots that were the newest within this time.
         protect: Files and directories that must survive (a writer's work in progress).
 
     Raises:
@@ -525,10 +530,14 @@ def _retention(
 ) -> tuple[list[_snapshot.Manifest], list[int]]:
     """
     (manifests kept, numbers removed) under the retention policy.
+
+    What counts is how long ago a snapshot was replaced, not how old it is: until then readers
+    opened it, however long ago it was created.
     """
     now = time.time()
     keep: list[_snapshot.Manifest] = []
     remove = []
+    replaced = 0.0  # seconds since the next newer snapshot was created
     for rank, number in enumerate(reversed(_snapshot.list_snapshots(root))):
         try:
             manifest = _snapshot.read_manifest(root, number, store_id)
@@ -536,11 +545,13 @@ def _retention(
             if rank < keep_snapshots:
                 raise
             remove.append(number)  # unreadable and not among the newest: nobody can use it
+            replaced = _age(root, None, number, now)
             continue
-        if rank < keep_snapshots or _age(root, manifest, number, now) < keep_for_seconds:
+        if rank < keep_snapshots or replaced < keep_for_seconds:
             keep.append(manifest)
         else:
             remove.append(number)
+        replaced = _age(root, manifest, number, now)
     return keep, remove
 
 

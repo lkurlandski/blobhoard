@@ -5,6 +5,7 @@ writer commits, rewrites shards and deletes old files, and `fork` while other th
 
 from __future__ import annotations
 
+import gc
 import os
 import random
 import signal
@@ -180,3 +181,22 @@ def test_fork_waits_for_a_lock_and_releases_it_on_both_sides():
     thread.join()
     assert lock.acquire(timeout=1)
     lock.release()
+
+
+@needs_fork
+@pytest.mark.filterwarnings("ignore:.*multi-threaded.*fork:DeprecationWarning")
+def test_garbage_collection_during_a_fork_does_not_block(store: Store):
+    # Other modules' fork handlers run while the locks are held, and can set off a collection
+    # that finds an abandoned store.
+    def collect_while_locked() -> bool:
+        gc.disable()
+        abandoned = [blobhoard.open(store.path)]
+        assert abandoned[0].get("k1") == _content(1, 0)
+        abandoned.append(abandoned)  # a cycle, so only the garbage collector frees it
+        del abandoned
+        _fork._before_fork()
+        freed = gc.collect()
+        _fork._after_fork()
+        return freed > 0
+
+    assert _exit_status_of_child(collect_while_locked) == 0

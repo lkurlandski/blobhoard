@@ -328,8 +328,8 @@ Milestone 4 working tree): all objects 0.02 s / 19 MB peak; a 10^7-object select
 - **Deletes** add deleted keys to the commit's catalog file; objects left without records go to
   the snapshot's deletion list until a merge of index files leaves them out (#37); their bytes
   stay as dead space until `optimize` rewrites a shard with at least 10% dead bytes (#38).
-- **Garbage collection** removes snapshots beyond a retention policy (newest 2, or younger than
-  24 hours) and every file no retained snapshot references. A reader whose snapshot was removed
+- **Garbage collection** removes snapshots beyond a retention policy (newest 2, or replaced by a
+  newer one less than 24 hours ago; #96) and every file no retained snapshot references. A reader whose snapshot was removed
   gets `SnapshotExpiredError` and reopens.
 
 ### 5.8 Read path

@@ -15,6 +15,7 @@ Readers never parse ZIP structures on the read path: given a location from the i
 from __future__ import annotations
 
 import hashlib
+import io
 import mmap
 import os
 import zlib
@@ -71,12 +72,17 @@ def pread_exact(fd: int, offset: int, size: int) -> bytes:
         FormatError: The file ends first.
     """
     data = os.pread(fd, size, offset)
-    while len(data) < size:
-        more = os.pread(fd, size - len(data), offset + len(data))
-        if not more:
-            raise FormatError(f"Unexpected end of file reading {size} bytes at offset {offset}.")
-        data += more
-    return data
+    if len(data) == size:
+        return data
+    # NOTE: Linux reads at most 2 GiB at a time. Joining the pieces with `+` would copy everything
+    # read so far for each one; a BytesIO grows in place and hands out its buffer without a copy.
+    out = io.BytesIO()
+    while data:
+        out.write(data)
+        data = os.pread(fd, size - out.tell(), offset + out.tell())
+    if out.tell() != size:
+        raise FormatError(f"Unexpected end of file reading {size} bytes at offset {offset}.")
+    return out.getvalue()
 
 
 ################################################################################

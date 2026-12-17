@@ -668,19 +668,18 @@ class Catalogs:
         """
         return [record.key for record in self.records_for(digest)]
 
-    def records_for(self, digest: bytes) -> list[Record]:
+    def records_for(self, digest: bytes) -> Iterator[Record]:
         """
-        Every record (newest wins) with `digest`, sorted by key.
+        Every record (newest wins) with `digest`, sorted by key. Each costs a lookup, made when it
+        is asked for: an object such as an empty file can have very many keys.
         """
         files = self._open()
-        records = []
         with self._lock:
             candidates = {k for f in files for k in f.keys_for(digest)}
         for key in sorted(candidates):
             record = self.lookup(key)
             if record is not None and record.digest == digest:
-                records.append(record)
-        return records
+                yield record
 
     def iter_live(self) -> Iterator[tuple[str, bytes]]:
         """
@@ -835,4 +834,7 @@ class Catalogs:
             self._files = None
 
     def __del__(self) -> None:
-        self.close()
+        # NOTE: without the lock, which nobody else can hold any more. A garbage collection while
+        # the process forks may run this after `_fork` took the lock, and would wait for ever.
+        for f in self._files or ():
+            f.db.close()

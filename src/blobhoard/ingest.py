@@ -491,7 +491,7 @@ def _store_records(
             for row in (rows[part] - view.row_bases[i]).tolist():
                 shard, loc = index.location(row)
                 digest = bytes(index.locations[row]["digest"])
-                records = view.catalogs.records_for(digest)
+                records = list(view.catalogs.records_for(digest))
                 if not records:
                     continue  # unreachable in a consistent store: live objects have records
                 content: _Content = _Copy(

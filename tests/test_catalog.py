@@ -223,6 +223,26 @@ def test_combined_files_match_a_dict_model(commits: list[list[tuple[str, str, in
         catalogs.close()
 
 
+def test_the_first_record_of_an_object_with_many_keys_costs_one_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    working = WorkingCatalog(tmp_path / "w", SCHEMA)
+    for i in range(50):
+        working.put(_record(f"k{i:02d}", "same"))
+    catalogs = Catalogs(tmp_path, [_publish(tmp_path, "a.sqlite", working)], SCHEMA, 1)
+    looked_up = []
+    lookup = Catalogs.lookup
+
+    def count(self: Catalogs, key: str) -> Record | None:
+        looked_up.append(key)
+        return lookup(self, key)
+
+    monkeypatch.setattr(Catalogs, "lookup", count)
+    assert next(catalogs.records_for(_digest("same"))).key == "k00"
+    assert looked_up == ["k00"]
+    catalogs.close()
+
+
 @given(commits=_ops, data=st.data())
 def test_merging_a_run_of_newest_files_keeps_the_meaning(
     commits: list[list[tuple[str, str, int]]], data: st.DataObject

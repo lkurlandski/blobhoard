@@ -280,6 +280,46 @@
       a damaged one can give wrong data unless `verify` or `verify_reads` is used; a damaged chunk
       table can raise `IndexError` in a stream.
     - Two nodes on one store: never tested (cluster, see above).
+  - Done (2026-12-17), third round, items 1-3 of the list below. Fixed, each with a test unless noted:
+    - `gc` deleted the snapshot that running jobs read if the store had not changed for a day (#96,
+      accepted).
+    - `optimize` took time quadratic in the number of shards in stores with many deletions: 22,223
+      shards, 200,000 deleted objects: 142 -> 22 s; twice that: 45 s (no test; one run each).
+    - `get` of objects above 2 GiB copied everything read so far for each further 2 GiB: 12 GiB object,
+      warm: peak 24 -> 14 GiB, 0.8 -> 1.9 GiB/s (`readinto`: 3.5).
+    - A garbage collection during `fork` that freed an abandoned store blocked for ever (shown by
+      forcing the collection; never seen in practice).
+    - `Item.key`, and a commit after deleting one of an object's keys, looked up every key of the object:
+      100,000 keys, 400 -> 55 ms. Parallel `put_many` kept every key of the call in memory (no test).
+    - Found sound: random reads, streaming and commits with 50% deleted (400,000 objects) and after 1,000
+      commits; `DataLoader` with fork and spawn, persistent workers, about 20 resumes per epoch, a
+      writer that commits, optimizes and runs `gc` meanwhile, loaders started inside a running stream.
+    - Known and not changed: a commit costs about 0.6 us per entry of the deletion list (130 ms at
+      200,000); `optimize` empties the list.
+    - Cleanup: conditions in `Writer._put_parallel` simplified; `cli`, `ingest`, `torch` and the rest of
+      `_maintain` read again and left as they are.
+  - **Next session: the cluster visit (user, 2026-12-17). Milestone 9 closes once its steps have run;
+    there is no fourth round.** Run the session on the cluster from a fresh clone of `dev`.
+    - The steps, in order, are under Milestones 7 and 8, "Left for the cluster": test suite, two
+      nodes on one store, the final benchmark once ("How to run it on another machine").
+    - Rules from the user: approval before submitting any job; nothing intense on the head node (also not
+      the test suite); no host names, logins or other users' names in this repository, which is public.
+    - First find out, with light read-only commands: the file system, the scheduler, quotas, node limits.
+    - Two nodes: there is no script yet. Put the store on the shared file system and check at least: a
+      second writer is refused while the other node holds the lock; with the lock broken, only one commit
+      of the same snapshot number wins; a commit is visible after `refresh` on the other node and reads
+      back correctly; a reader survives `optimize` and the default `gc` run on the other node.
+  - **Third round as agreed (user, 2026-12-17).** Targeted, not another read-through: every
+    module has been read once, and the two serious bugs of the second round needed unusual
+    conditions (threads plus `fork`; a store with many deletions), not closer reading.
+    1. Speed in unusual stores: reads, streaming and commits with many deletions, many small commits,
+       many keys per object, very large and tiny objects. Look for cost per read or per item that grows
+       with the store; the benchmarks use clean stores and cannot show it.
+    2. Realistic training: `DataLoader` with fork and spawn, persistent workers, resuming in mid-epoch,
+       also while a writer commits and runs `gc`.
+    3. Cleanup of `ingest`, `cli`, `_maintain` and `torch` (so far read only for bugs), and of
+       overly long functions such as `Writer._put_parallel`, only where the result is clearer.
+    4. Two nodes on one store: part of the single cluster visit (#90); jobs need the user's approval.
   - Milestone 10 (documentation) does not start before the user says so.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
