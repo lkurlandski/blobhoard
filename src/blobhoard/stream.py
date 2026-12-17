@@ -301,8 +301,8 @@ class Item:
                 bytes(raw) if loc.method == _zip.METHOD_STORED else _zstd.decompress(raw, loc.size)
             )
         else:
-            fd = self._store._open_shard(self._view, self._path).fd
-            data = _shard.read_object(fd, loc)
+            shard = self._store._open_shard(self._view, self._path)
+            data = _shard.read_object(shard.fd, loc)
         if self._store._verify_reads and hashlib.sha256(data).digest() != bytes(self.digest):
             raise IntegrityError(
                 f"Object {self.digest.hex()} in {self._path} does not match its digest."

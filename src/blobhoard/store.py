@@ -577,6 +577,10 @@ class Store:
         return view, digest, record, *found
 
     def _open_shard(self, view: View, path: str) -> _shard.OpenShard:
+        """
+        A shard of `view` from the cache. Keep the result in a variable until the last read: the
+        cache may drop the shard at any time, and it is closed when nothing refers to it.
+        """
         try:
             return _SHARDS.open(view.file(path))
         except FileNotFoundError:
@@ -820,7 +824,8 @@ class Store:
             IntegrityError: With verify_reads, the content does not match its digest.
         """
         view, digest, _, path, loc = self._locate(ref)
-        data = _shard.read_object(self._open_shard(view, path).fd, loc)
+        shard = self._open_shard(view, path)
+        data = _shard.read_object(shard.fd, loc)
         if self._verify_reads and hashlib.sha256(data).digest() != digest:
             raise IntegrityError(f"Object {digest.hex()} in {path} does not match its digest.")
         return data
@@ -835,11 +840,11 @@ class Store:
         if offset < 0 or size < 0:
             raise ValueError(f"offset and size must be non-negative, got {offset} and {size}.")
         view, _, _, path, loc = self._locate(ref)
-        fd = self._open_shard(view, path).fd
+        shard = self._open_shard(view, path)
         table = None
         if loc.method == _zip.METHOD_ZSTD and offset < loc.size and size:
-            table = self._seek_table(fd, path, loc)
-        return _shard.read_range(fd, loc, offset, offset + size, table=table)
+            table = self._seek_table(shard.fd, path, loc)
+        return _shard.read_range(shard.fd, loc, offset, offset + size, table=table)
 
     def readinto(self, ref: Ref, buffer: Buffer, /, offset: int = 0) -> int:
         """
@@ -852,14 +857,14 @@ class Store:
         if offset < 0:
             raise ValueError(f"offset must be non-negative, got {offset}.")
         view, _, _, path, loc = self._locate(ref)
-        fd = self._open_shard(view, path).fd
+        shard = self._open_shard(view, path)
         with memoryview(buffer) as mv, mv.cast("B") as out:
             n = max(0, min(len(out), loc.size - offset))
             if loc.method == _zip.METHOD_STORED:
-                _preadinto(fd, out[:n], loc.data_offset + offset)
+                _preadinto(shard.fd, out[:n], loc.data_offset + offset)
             elif n:
-                table = self._seek_table(fd, path, loc)
-                out[:n] = _shard.read_range(fd, loc, offset, offset + n, table=table)
+                table = self._seek_table(shard.fd, path, loc)
+                out[:n] = _shard.read_range(shard.fd, loc, offset, offset + n, table=table)
         return n
 
     def view(self, ref: Ref, /) -> memoryview:
@@ -908,7 +913,7 @@ class Store:
                 destination then holds the bad content).
         """
         view, digest, _, path, loc = self._locate(ref)
-        fd = self._open_shard(view, path).fd
+        shard = self._open_shard(view, path)
         sha = hashlib.sha256() if self._verify_reads else None
         written = 0
         with (
@@ -916,7 +921,7 @@ class Store:
             if isinstance(dest, (str, os.PathLike))
             else contextlib.nullcontext(dest) as out
         ):
-            for piece in _shard.iter_object(fd, loc):
+            for piece in _shard.iter_object(shard.fd, loc):
                 _write_fully(out, piece)
                 if sha is not None:
                     sha.update(piece)

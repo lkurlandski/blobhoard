@@ -298,6 +298,11 @@
       200,000); `optimize` empties the list.
     - Cleanup: conditions in `Writer._put_parallel` simplified; `cli`, `ingest`, `torch` and the rest of
       `_maintain` read again and left as they are.
+  - Done (2026-12-17), found by the macOS CI run of 8ce37a7: `get`, `read`, `readinto`, `copy_to` and
+    `Item.read` did not keep the shard open while reading it. With several threads and more shards than
+    the cache holds (256), the cache could close it first: `Bad file descriptor`, or in principle data
+    of another shard if the number was reused (not observed). There since Milestone 2. Prefetching in
+    streams was not affected. Test: every one of these reads with an eviction before each system call.
   - **Next session: the cluster visit (user, 2026-12-17). Milestone 9 closes once its steps have run;
     there is no fourth round.** Run the session on the cluster from a fresh clone of `dev`.
     - The steps, in order, are under Milestones 7 and 8, "Left for the cluster": test suite, two

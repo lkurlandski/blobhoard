@@ -6,6 +6,7 @@ writer commits, rewrites shards and deletes old files, and `fork` while other th
 from __future__ import annotations
 
 import gc
+import io
 import os
 import random
 import signal
@@ -24,6 +25,7 @@ from blobhoard import Store
 from blobhoard import _fork
 from blobhoard import _shard
 from blobhoard import store as store_module
+from blobhoard.stream import _item_at
 
 KEYS = 60
 
@@ -200,3 +202,73 @@ def test_garbage_collection_during_a_fork_does_not_block(store: Store):
         return freed > 0
 
     assert _exit_status_of_child(collect_while_locked) == 0
+
+
+################################################################################
+# Shards leaving the cache while they are read
+################################################################################
+
+
+def _read_to_file(store: Store, key: str) -> bytes:
+    out = io.BytesIO()
+    store.copy_to(key, out)
+    return out.getvalue()
+
+
+def _read_into(store: Store, key: str) -> bytes:
+    buffer = bytearray(store.stat(key).size)
+    assert store.readinto(key, buffer) == len(buffer)
+    return bytes(buffer)
+
+
+def _read_item(store: Store, key: str) -> bytes:
+    (position,) = [i for i, d in enumerate(store.all()) if store.keys(d) == [key]]
+    return _item_at(store, store.all(), position).read()
+
+
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda store, key: store.get(key),
+        lambda store, key: store.read(key, 0, 1 << 20),
+        lambda store, key: store.open(key).read(),
+        _read_into,
+        _read_to_file,
+        _read_item,
+    ],
+    ids=["get", "read", "open", "readinto", "copy_to", "item"],
+)
+def test_a_shard_stays_open_while_it_is_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read: Callable[[Store, str], bytes],
+    compress: bool,
+):
+    # Other threads can push the shard out of the cache between any two steps of a read. If that
+    # closed it, its descriptor number could already belong to another shard.
+    store = blobhoard.create(tmp_path / "s")
+    with store.writer(expected_bytes=1, shard_size=1, frame_size=4096, compress=compress) as w:
+        for i in range(4):
+            w.put(b"%d" % i * 10_000, key=f"k{i}")
+    store.refresh()
+    cache = _shard.ShardFiles(capacity=1)
+    monkeypatch.setattr(store_module, "_SHARDS", cache)
+    others = [store._view.file(s.path) for s in store._view.indexes[0].shards[1:]]
+    pread, preadv = os.pread, os.preadv
+
+    def evict() -> None:
+        for path in others:
+            cache.open(path)
+
+    def evict_and_pread(fd: int, size: int, offset: int) -> bytes:
+        evict()
+        return pread(fd, size, offset)
+
+    def evict_and_preadv(fd: int, buffers: list[memoryview], offset: int) -> int:
+        evict()
+        return preadv(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "pread", evict_and_pread)
+    monkeypatch.setattr(os, "preadv", evict_and_preadv)
+    assert read(store, "k0") == b"0" * 10_000
