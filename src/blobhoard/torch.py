@@ -96,8 +96,8 @@ class StreamDataset[T](IterableDataset[T]):
         decode: Turns each `Item` into a training sample; it runs in the worker.
         batch_size: The loader's `batch_size` (None when the loader does not batch).
         num_workers: The loader's `num_workers`.
-        shuffle, seed, uneven, window, prefetch_bytes: As in `Store.stream`;
-            `prefetch_bytes` is per worker.
+        shuffle, seed, uneven, window, prefetch_bytes, prefetch_threads, read_size: As in
+            `Store.stream`; `prefetch_bytes` and `prefetch_threads` are per worker.
 
     Raises:
         ValueError: Invalid arguments (see also `Store.stream`).
@@ -116,6 +116,8 @@ class StreamDataset[T](IterableDataset[T]):
         uneven: Literal["truncate", "repeat", "allow"] = "truncate",
         window: int = 4,
         prefetch_bytes: int = 256 << 20,
+        prefetch_threads: int = 4,
+        read_size: int | None = None,
     ) -> None:
         if batch_size is not None and batch_size < 1:
             raise ValueError(f"batch_size must be at least 1 or None, got {batch_size}.")
@@ -138,6 +140,8 @@ class StreamDataset[T](IterableDataset[T]):
         self._uneven: Literal["truncate", "repeat", "allow"] = uneven
         self._window = window
         self._prefetch_bytes = prefetch_bytes
+        self._prefetch_threads = prefetch_threads
+        self._read_size = read_size
         self._rank: int | None = rank
         self._world_size: int | None = world_size
         self._shared = torch.zeros(_APPLIED + max(1, num_workers), dtype=torch.int64)
@@ -160,6 +164,8 @@ class StreamDataset[T](IterableDataset[T]):
             uneven=self._uneven,
             window=self._window,
             prefetch_bytes=self._prefetch_bytes,
+            prefetch_threads=self._prefetch_threads,
+            read_size=self._read_size,
         )
 
     def _get_rank_stream(self) -> Stream:

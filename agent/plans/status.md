@@ -196,8 +196,25 @@
     run 49566516876 (`gh run view 49566516876`) never got a runner (GitHub had no macOS capacity;
     seen 2026-12-15), so it has to run again. It tests the `bsdtar` fix, which
     assumes that macOS's `bsdtar` is built without zstd; if it passes, say so in FORMAT.md 5.7.
-- **Milestone 7 (benchmarks): in progress; handoff of 2026-12-16.** Scope: `agent/notes/m7-scope-and-questions.md`.
-  - **Next: run the final benchmark on a fresh server** that nobody else uses, in a session there.
+- **Milestone 7 (benchmarks): in progress; updated 2026-12-17.** Scope: `agent/notes/m7-scope-and-questions.md`.
+  - **Final benchmark run on the workstation, 2026-12-16** (complete, no errors):
+    `agent/notes/m7-final-results.md`. Reviewed on 2026-12-17: the
+    reasons for the losses to WebDataset (32 workers) and at ingest are in the same note;
+    `read_size` and `prefetch_threads` added (#88), no claim of ingest parity (#89).
+  - **Next (handoff of 2026-12-17):** the cluster was under maintenance that day; check that it is back.
+    Every job needs the user's approval: look around with light read-only commands, then show the job script.
+    1. `read_size` None against 128 KiB on the parallel filesystem, which decides its default (#88):
+       `run.py --suite stream --system blobhoard --set blobhoard.read_size=None,131072`. Include few
+       workers (0 and 8): small reads are slower without workers on NVMe, and the hints of #80 mattered
+       with 0 and 1 workers on CephFS.
+    2. Settle the default with the user, before the full benchmark, so that it measures the final library.
+    3. The full benchmark there, on a whole node for exclusive use (steps below). Still open from ingest:
+       flushing shards in parallel at commit, dropped without a clear gain (#82).
+    4. If the default changes, the workstation's blobhoard streams are out of date: repeat the streams of
+       all systems there when the machine is quiet.
+    5. Then close Milestone 7: results against the claims of design.md section 4 (C2 for 10^8 objects, #86;
+       C4 with 32 workers), and the user's review.
+  - **How to run it on another machine:**
     The benchmark is defined in `agent/notes/m7-final-plan.md` (#83-#86) and implemented in
     `benchmarks/`. It is the same on every machine: do not adapt cases, sizes or settings to the
     hardware. Steps:
@@ -253,10 +270,9 @@
        (`agent/notes/m7-streaming-cpu.md`). It is kernel time that bare reads with as many readers
        cost too, on this machine; no change to the library. On 21 GB, blobhoard is 7-9% faster
        than loose files (5 runs).
-    5. **To discuss (#78):** with 32 workers WebDataset streams 3-8% faster than blobhoard on NVMe
-       (`agent/notes/m7-more-workers.md`); with 8 blobhoard leads by 24-68%. Runs of 4 s are too
-       short to tell whether it is only the start-up. The final benchmark
-       measures 16 and 32 workers.
+    5. WebDataset's lead with 32 workers: explained on 2026-12-17 by the size of the disk requests
+       (`agent/notes/m7-final-results.md`); `read_size` (#88) closes it with 2 MiB objects and halves it
+       with 256 KiB.
   - The notes of 2026-12-15 (`agent/notes/m7-*.md`) used an older harness (datasets `large` and
     `lognormal_100k`, suites `startup`, `mixing` and `parts`); it is in the history at a2473ed.
   - Do not edit `benchmarks/*.py` while a run is going: every measurement starts a fresh process.

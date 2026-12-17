@@ -275,8 +275,8 @@ The idea is to **shuffle the read plan, not the data**, over a randomly laid-out
 4. *Partition and balance.* Per-rank counts are equalized (truncate by default, or repeat a
    rank's own items) so collective operations never hang. Units are dealt whole, so ranks
    differ by about one unit before balancing; truncation drops at most that.
-5. *Read.* Each worker prefetches upcoming units with 4 threads, bounded by `prefetch_bytes`
-   (256 MiB). A unit of small objects is one request, and its objects are slices of that buffer;
+5. *Read.* Each worker prefetches upcoming units with `prefetch_threads` threads (4), bounded by
+   `prefetch_bytes` (256 MiB). `read_size` cuts the reads below into smaller ones (default: not, #88). A unit of small objects is one request, and its objects are slices of that buffer;
    objects of 1 MiB or more on average are read one after another into a buffer each, which
    saves a copy and is freed with its item (#79). The kernel is told about each run of them first
    (`posix_fadvise`), so that a network file system fetches the next ones during each read (#80, #81). Objects stored in more than

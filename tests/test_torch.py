@@ -220,6 +220,13 @@ def test_an_epoch_takes_the_workers_streams_in_loader_order(
     assert ds.steps_per_epoch() == len(batches)
 
 
+def test_reading_options_reach_the_stream(store: Store):
+    ds = StreamDataset(store, decode=digest_hex, prefetch_threads=2, read_size=1000)
+    stream = ds._make_stream(None)
+    assert (stream._prefetch_threads, stream._read_size) == (2, 1000)
+    assert list(ds) == list(StreamDataset(store, decode=digest_hex))
+
+
 def test_steps_per_epoch_counts_partial_batches_that_len_loader_misses(store: Store):
     ds = StreamDataset(store, decode=digest_hex, seed=5, batch_size=7, num_workers=3)
     for epoch in range(3):

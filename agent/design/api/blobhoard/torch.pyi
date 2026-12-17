@@ -61,6 +61,8 @@ class StreamDataset[T](IterableDataset[T]):
         uneven: Literal["truncate", "repeat", "allow"] = "truncate",
         window: int = 4,
         prefetch_bytes: int = 256 << 20,
+        prefetch_threads: int = 4,
+        read_size: int | None = None,
     ) -> None: ...
     @override
     def __iter__(self) -> Iterator[T]: ...

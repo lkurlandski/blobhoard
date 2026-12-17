@@ -772,6 +772,8 @@ class Store:
         uneven: Literal["truncate", "repeat", "allow"] = "truncate",
         window: int = 4,
         prefetch_bytes: int = 256 << 20,
+        prefetch_threads: int = 4,
+        read_size: int | None = None,
     ) -> Stream:
         """
         Iterate over a selection (default: every object), partitioned and shuffled.
@@ -797,6 +799,14 @@ class Store:
         the object size (objects above 64 MiB are read only when used). A larger `window` mixes
         more objects from more shards at a cost of one chunk of memory per step.
 
+        Speed: these depend on the disk or file system, and never change the items or their order.
+        `prefetch_threads` is the number of reads a worker has in flight. More can help on network
+        file systems; fewer save CPU time when many workers already keep the disk busy.
+        `read_size` is the most bytes asked for in one read (None: a whole chunk, or a whole
+        object if objects average 1 MiB or more). If streaming with several workers is slow,
+        uneven or heavy on CPU time, try `128 << 10`; without workers that can be slower. Objects
+        above 64 MiB are always read whole.
+
         `uneven` decides what happens when ranks get different counts: `"truncate"` cuts every
         rank to the smallest count (safe for collective operations), `"repeat"` pads ranks by
         repeating their own items, `"allow"` does neither.
@@ -819,6 +829,8 @@ class Store:
             uneven=uneven,
             window=window,
             prefetch_bytes=prefetch_bytes,
+            prefetch_threads=prefetch_threads,
+            read_size=read_size,
         )
 
     ############################################################################

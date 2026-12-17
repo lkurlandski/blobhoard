@@ -634,6 +634,8 @@ class Blobhoard:
     shuffle: Literal["chunks", "exact"] = "chunks"
     window: int = 4
     prefetch_bytes: int = 256 * MiB
+    prefetch_threads: int = 4
+    read_size: int | None = None
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -667,6 +669,8 @@ class Blobhoard:
                 seed=seed,
                 window=self.window,
                 prefetch_bytes=self.prefetch_bytes,
+                prefetch_threads=self.prefetch_threads,
+                read_size=self.read_size,
             ):
                 yield item.read()
 
@@ -682,6 +686,8 @@ class Blobhoard:
             seed=seed,
             window=self.window,
             prefetch_bytes=self.prefetch_bytes,
+            prefetch_threads=self.prefetch_threads,
+            read_size=self.read_size,
         )
         loader = DataLoader(
             dataset, batch_size=stored.batch_size, num_workers=workers, collate_fn=list

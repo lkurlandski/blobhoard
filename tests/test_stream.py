@@ -411,6 +411,35 @@ def test_units_of_large_objects_are_read_one_by_one(store: Store, monkeypatch: p
         assert all(i.read() is i._data for i in stored)  # no copy
 
 
+@pytest.mark.parametrize("alone", [1, stream_module.ALONE])
+def test_read_size_limits_each_read_and_changes_nothing_else(
+    store: Store, monkeypatch: pytest.MonkeyPatch, alone: int
+):
+    monkeypatch.setattr(stream_module, "ALONE", alone)
+    reads: list[int] = []
+    original = stream_module._shard.pread_exact
+
+    def counting(fd: int, offset: int, size: int) -> bytes:
+        reads.append(size)
+        return original(fd, offset, size)
+
+    expected = _expected(store)
+    for shuffle in MODES:
+        usual = _digests(store.stream(shuffle=shuffle))
+        with monkeypatch.context() as patch:
+            patch.setattr(stream_module._shard, "pread_exact", counting)
+            items = list(store.stream(shuffle=shuffle, read_size=1000, prefetch_threads=2))
+        assert max(reads) == 1000
+        assert _digests(items) == usual
+        assert {i.digest: i.read() for i in items} == expected
+
+
+@pytest.mark.parametrize("arguments", [{"read_size": 0}, {"prefetch_threads": 0}])
+def test_reading_options_must_be_positive(store: Store, arguments: dict[str, int]):
+    with pytest.raises(ValueError, match=f"{next(iter(arguments))} must be at least 1"):
+        store.stream(**arguments)  # ty: ignore[invalid-argument-type] - one int option at a time
+
+
 def test_members_read_one_by_one_are_announced_first(store: Store, monkeypatch: pytest.MonkeyPatch):
     calls: list[tuple[str, int, int]] = []
     read = stream_module._shard.pread_exact
@@ -424,13 +453,12 @@ def test_members_read_one_by_one_are_announced_first(store: Store, monkeypatch: 
 
     monkeypatch.setattr(stream_module, "_announce", announce)
     monkeypatch.setattr(stream_module._shard, "pread_exact", counting)
-    monkeypatch.setattr(stream_module, "PREFETCH_THREADS", 1)  # one unit at a time
     sel = store.select("label = 0").sample(30, seed=1)  # sparse: the gaps must not be announced
-    list(store.stream(sel))
+    list(store.stream(sel, prefetch_threads=1))  # one unit at a time
     assert {what for what, _, _ in calls} == {"read"}  # small objects: nothing to announce
     calls.clear()
     monkeypatch.setattr(stream_module, "ALONE", 1)
-    list(store.stream(sel))
+    list(store.stream(sel, prefetch_threads=1))
     announced = [(o, n) for what, o, n in calls if what == "announce"]
     assert announced == [(o, n) for what, o, n in calls if what == "read"]
     assert len(announced) == len(sel)

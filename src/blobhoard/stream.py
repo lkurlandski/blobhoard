@@ -12,10 +12,11 @@ batch. The planner works on **units**, the selected objects of one chunk:
    objects instead, one read per object; `shuffle="none"` keeps physical order.
 2. *Balance.* Ranks yield equal counts by default (`uneven="truncate"`), so collective
    operations never wait on a rank that ran out.
-3. *Read.* A few threads prefetch upcoming units within `prefetch_bytes`. A unit of small
+3. *Read.* `prefetch_threads` threads read upcoming units within `prefetch_bytes`. A unit of small
    objects is read with one request (plus one per gap above 1 MiB in sparse units) and its items
    are slices of that buffer; objects of 1 MiB or more on average are read one after another,
    after telling the kernel about all of them, so it can fetch the next ones meanwhile.
+   `read_size` cuts these reads into smaller ones.
    Objects larger than 64 MiB are never prefetched: they are read when used.
 4. *Resume.* The order is a pure function of (selection, shuffle, window, seed, epoch, rank,
    world_size, num_workers, uneven). The state is that plus the number of items the rank
@@ -70,7 +71,6 @@ GAP = 1 << 20
 LARGE = 64 << 20
 # The members of a unit are read one by one if they are at least this large on average.
 ALONE = 1 << 20
-PREFETCH_THREADS = 4
 # Requests queued at most, whatever their size (objects read when used count 0 bytes).
 MAX_PENDING = 64
 # Rows handled at once when counting a selection's rows per chunk.
@@ -399,6 +399,8 @@ class Stream(Iterable[Item]):
         uneven: Uneven,
         window: int,
         prefetch_bytes: int,
+        prefetch_threads: int,
+        read_size: int | None,
     ) -> None:
         if shuffle not in ("chunks", "exact", "none"):
             raise ValueError(f"shuffle must be 'chunks', 'exact' or 'none', got {shuffle!r}.")
@@ -415,6 +417,10 @@ class Stream(Iterable[Item]):
             raise ValueError(f"Need 0 <= worker < num_workers, got {worker} of {num_workers}.")
         if window < 1 or prefetch_bytes < 0:
             raise ValueError("window must be at least 1 and prefetch_bytes non-negative.")
+        if prefetch_threads < 1:
+            raise ValueError(f"prefetch_threads must be at least 1, got {prefetch_threads}.")
+        if read_size is not None and read_size < 1:
+            raise ValueError(f"read_size must be at least 1 or None, got {read_size}.")
         if selection._view.manifest.store_id != store.store_id:
             raise ValueError("The selection was made from another store.")
         if selection.snapshot != store.snapshot:
@@ -435,6 +441,8 @@ class Stream(Iterable[Item]):
         self._uneven: Uneven = uneven
         self._window = window
         self._prefetch_bytes = prefetch_bytes
+        self._prefetch_threads = prefetch_threads
+        self._read_size = read_size
         self._consumed = 0
         """Rank-level items consumed before the next iteration starts."""
         self._start: int | None = None
@@ -632,7 +640,9 @@ class Stream(Iterable[Item]):
         if own == 0:
             return
         budget = self._prefetch_bytes if budget is None else budget
-        with ThreadPoolExecutor(PREFETCH_THREADS, thread_name_prefix="blobhoard-prefetch") as pool:
+        with ThreadPoolExecutor(
+            self._prefetch_threads, thread_name_prefix="blobhoard-prefetch"
+        ) as pool:
             produced = skip
             while produced < length:
                 # Repeating starts the worker's sequence again; positions past its own length
@@ -762,7 +772,12 @@ class Stream(Iterable[Item]):
             if not run:
                 return
             first, last = int(starts[run[0]]), int(ends[run[-1]])
-            buffer = _shard.pread_exact(shard.fd, first, last - first)
+            step = self._read_size or max(1, last - first)
+            # Joining a single piece returns it without a copy.
+            buffer = b"".join(
+                _shard.pread_exact(shard.fd, at, min(step, last - at))
+                for at in range(first, last, step)
+            )
             if len(run) == 1:
                 data[run[0]] = buffer
             else:

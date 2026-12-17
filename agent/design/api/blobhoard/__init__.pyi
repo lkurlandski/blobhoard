@@ -248,6 +248,8 @@ class Store:
         uneven: Literal["truncate", "repeat", "allow"] = "truncate",
         window: int = 4,
         prefetch_bytes: int = 256 << 20,
+        prefetch_threads: int = 4,
+        read_size: int | None = None,
     ) -> Stream:
         """Iterate over a selection (default: all records), partitioned and shuffled.
 
@@ -270,6 +272,9 @@ class Store:
         ``prefetch_bytes`` (about 512 MiB at the defaults; a larger ``window`` mixes more);
         objects stored in more than 64 MiB are read only when used, so memory does not grow
         with object size.
+
+        ``prefetch_threads`` (reads in flight per worker) and ``read_size`` (most bytes per read;
+        None: whole chunks or objects) tune the speed and never change the items or their order.
 
         ``uneven`` decides what happens when the selection doesn't divide evenly between ranks:
         ``"truncate"`` drops the excess so every rank yields the same count (safe for
