@@ -189,29 +189,20 @@
   - Tests: `tests/test_cli.py` (83), 7 new in `test_select.py`. The program is also run as a
     process: pipes, closed pipes, a pseudo-terminal, SIGTERM/SIGINT during an ingest.
   - Not done: no progress output during long ingests.
+  - CI on macOS passes (run 49662207585, 2026-12-15).
   - First CI run of the library (ec975f2) failed; fixed in ec02cd2: the CLI could leave the lock
     behind when a signal arrived while a writing command started, PyTorch's warning about more
     workers than CPUs, ty needs Python 3.12 in CI, and a `bsdtar` that cannot read zstd entries.
-    At ec02cd2 the guard, lint, build and Linux 3.12-3.14 pass. **To check: the macOS job** of CI
-    run 49566516876 (`gh run view 49566516876`) never got a runner (GitHub had no macOS capacity;
-    seen 2026-12-15), so it has to run again. It tests the `bsdtar` fix, which
-    assumes that macOS's `bsdtar` is built without zstd; if it passes, say so in FORMAT.md 5.7.
-- **Milestone 7 (benchmarks): in progress; updated 2026-12-17.** Scope: `agent/notes/m7-scope-and-questions.md`.
-  - **Final benchmark run on the workstation, 2026-12-16** (complete, no errors):
-    `agent/notes/m7-final-results.md`. Reviewed on 2026-12-17: the
-    reasons for the losses to WebDataset (32 workers) and at ingest are in the same note;
-    `read_size` and `prefetch_threads` added (#88), no claim of ingest parity (#89).
-  - **First task of the next session (user, 2026-12-17): work out what to do next, from a fresh analysis.**
-    Read the results, the claims (design.md section 4) and the code, summarize where this milestone
-    stands, and recommend next steps to the user before starting any. The previous session's
-    recommendations are left out on purpose. What is known, in no particular order:
-    - The final benchmark has run on the workstation only, before `read_size` existed.
-    - Decided by the user: one comparison of `read_size` None and 128 KiB on the cluster settles its
-      default (#88). Not measured so far: small reads on a network file system.
-    - The cluster was under maintenance on 2026-12-17. Every job there needs the user's approval.
-    - Parallel flushing of shards at commit has not been tried on the cluster (#82).
-    - Part of WebDataset's lead with 256 KiB objects and 32 workers is not explained.
-    - `dev` has commits that are not pushed.
+    At ec02cd2 the guard, lint, build and Linux 3.12-3.14 pass.
+- **Milestones 7 (benchmarks) and 8 (light optimization): closed by the user, 2026-12-17 (#90).**
+  Results: `agent/notes/m7-final-results.md`. No more tuning or workstation benchmarks.
+  - **Left for the cluster, one visit, before the format is frozen; does not hold up Milestone 9.**
+    It was under maintenance on 2026-12-17; every job and the push it needs require the user's
+    approval. In this order: test suite; two nodes on one store (locking, links, reading a commit
+    made on the other node; never tested, R6); the final benchmark once. Only a correctness bug or a
+    severe slowdown leads to changes.
+  - Caveats there: streams read the same data repeatedly, so the servers may cache it; dropping cached
+    metadata needs root, and without it loose files are favoured.
   - **How to run it on another machine:**
     The benchmark is defined in `agent/notes/m7-final-plan.md` (#83-#86) and implemented in
     `benchmarks/`. It is the same on every machine: do not adapt cases, sizes or settings to the
@@ -245,35 +236,16 @@
   - **The user's direction:** priorities are streaming >> random access >> batched writes >>
     single writes. Ingest is measured too (user, later the same day). Short preliminary runs and optimization come
     first (so M7 and M8 overlap), then a long overnight run.
-  - **Optimization targets**, from `agent/notes/m7-preliminary-results.md`:
-    1. Streaming: profiled and improved on 2026-12-15 (`agent/notes/m7-streaming-profile.md`; #79
-       accepted for now). 2 MiB objects with 8 workers: 4.7 -> 3.3 GB
-       peak, half the CPU, about 19% faster. The rest (4.7 GB peak
-       with 100 KB objects, 0.4-0.5 s to the first item) is not worth added complexity (user).
-       **Checked on a cluster (CephFS) on 2026-12-15** (`agent/notes/m7-cluster-results.md`):
-       the rule of #79 was slow there with one worker, so objects are now announced to the kernel
-       first (#80). Merged into `dev` (user).
-       **The NVMe check of #80 failed** (2026-12-15): 8-14% slower with 0 and 1 workers. Fixed by
-       one hint per contiguous run (#81): no loss on NVMe, also
-       with sparse selections. Confirmed on CephFS the same day: about twice as fast as
-       no hints with 0 and 1 workers, no difference shown with 8.
-    2. Random reads: improved on 2026-12-15 (`agent/notes/m7-random-reads.md`). Warm
-       4 KiB range 26 -> 12 us (loose files 4); cold 100 KB objects 0.39 -> 0.35 ms (loose files
-       0.28), part of the rest is outside the library.
-    3. Ingest: measured on 2026-12-15 (`agent/notes/m7-ingest.md`). More threads slow 100 KB
-       objects down; grouping them into larger tasks is rejected as too much code for the gain
-       (#82). **Still open:** flushing shards in parallel at commit, to be tried on the cluster
-       and dropped without a clear gain.
-    4. CPU time of streaming with 8 workers: explained on 2026-12-15
-       (`agent/notes/m7-streaming-cpu.md`). It is kernel time that bare reads with as many readers
-       cost too, on this machine; no change to the library. On 21 GB, blobhoard is 7-9% faster
-       than loose files (5 runs).
-    5. WebDataset's lead with 32 workers: explained on 2026-12-17 by the size of the disk requests
-       (`agent/notes/m7-final-results.md`); `read_size` (#88) closes it with 2 MiB objects and halves it
-       with 256 KiB.
   - The notes of 2026-12-15 (`agent/notes/m7-*.md`) used an older harness (datasets `large` and
     `lognormal_100k`, suites `startup`, `mixing` and `parts`); it is in the history at a2473ed.
   - Do not edit `benchmarks/*.py` while a run is going: every measurement starts a fresh process.
+- **Milestone 9 (bug hunting and polishing): in progress since 2026-12-17.** Order: writer, crash
+  recovery and maintenance first, because bugs there can lose data.
+  - Done (2026-12-17), writer: failures the program survives (a full disk) could lose data in three
+    ways: an error just after publishing deleted the new snapshot's shards; a shard that could not be
+    closed was skipped by the next commit; a failed header write left bytes behind a shard. Fixed,
+    with tests that fail each step once (`tests/test_store.py`, last section; #91 proposed). Also:
+    metadata SQLite cannot hold is refused before anything changes; `create` syncs the parent directory.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk

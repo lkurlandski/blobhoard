@@ -277,6 +277,8 @@ Tested 2026-12-13 against shards built to this section:
 | Python 3.14 `zipfile` | yes | yes | yes | no (reads the first frame only, then fails its CRC check) |
 | Info-ZIP `unzip` 6.00 | yes | yes | no | no |
 
+The `bsdtar` of macOS is built without zstd: it reads method 0 only (CI, 2026-12-15).
+
 Objects up to the frame size (2 MiB by default) are a single frame. With any tool, the extracted
 bytes of an entry hash to its name, e.g. `bsdtar -xOf shard.zip <name> | sha256sum`.
 

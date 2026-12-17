@@ -83,13 +83,13 @@ demonstration test (D). Claims not backed by a measurement are removed before re
 | # | Claim | Shown by |
 |---|---|---|
 | C1 | Reading N random objects issues at most one `open` per distinct shard touched (cached thereafter), against N opens for loose files. | B5 |
-| C2 | Opening a store costs a constant number of metadata operations and under 100 ms at 10^9 objects (optimized store), against O(N) for listing loose files or `zipfile.ZipFile` on a large archive. | B6 |
+| C2 | Opening a store costs a constant number of metadata operations and under 100 ms at 10^8 objects (optimized store; #86), against O(N) for listing loose files or `zipfile.ZipFile` on a large archive. | B6 |
 | C3 | 10^9 objects / 100 TB occupy about 50,000 shard files plus a handful of index and catalog files, against 10^9 files for loose files. | B5 |
 | C4 | Chunk-shuffled streaming throughput is within 10% of WebDataset's unshuffled sequential throughput on the same filesystem. | B3 |
 | C5 | Batches from a chunk-shuffled stream over a randomly laid-out store are statistically indistinguishable from IID batches on a label-mixing test, unlike shard-sequential reading of an arrival-ordered store. | B9 |
 | C6 | Peak memory of a stream is independent of object size (bounded by `prefetch_bytes`), against WebDataset's shuffle buffer, which grows linearly with object size. | B4 |
 | C7 | A resumed stream yields exactly the items the interrupted one had not yet yielded, in the same order. | D |
-| C8 | Cold random reads of objects >= 256 KB have lower p50 latency than LMDB on Lustre and are within 10% of it on a local SSD. | B2 |
+| C8 | Cold random reads of objects >= 256 KB have a p50 latency lower than LMDB's or within 10% of it on a local SSD. (Lustre was not measured, so it is not claimed.) | B2 |
 | C9 | A 4 KiB read at a random offset of a compressed 10 GB object reads and decompresses at most two 2 MiB frames. | B2, D |
 | C10 | Ingesting and reading back a 20 GB object keeps Python heap usage under 64 MiB. | D |
 | C11 | Killing the writer at any point leaves the store readable at its last committed snapshot, with `verify` clean. | D |
@@ -98,8 +98,9 @@ demonstration test (D). Claims not backed by a measurement are removed before re
 | C14 | Runtime dependencies are NumPy and zstd only (zstd is in the standard library from Python 3.14). | install size comparison |
 
 **Only at par, and documented as such:** per-object throughput for objects of 100 MB and more
-against loose files; sequential ingest throughput against writing tar (we also hash, CRC and
-compress); storage overhead against tar; ecosystem breadth.
+against loose files; storage overhead against tar; ecosystem breadth.
+
+**Slower, and documented as such (#89):** ingest, because every object gets a SHA-256 and a CRC-32.
 
 ## 5. Design
 
