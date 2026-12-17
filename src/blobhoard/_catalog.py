@@ -115,15 +115,24 @@ def check_value(column: Column, value: object) -> MetaValue:
 
     Raises:
         TypeError: The value does not fit the column's type.
+        ValueError: An integer outside 64 bits, or text that is not valid Unicode.
     """
     if value is None:
         return None
     match column.type:
         case "INTEGER" if isinstance(value, int):
+            if not -(2**63) <= value < 2**63:
+                raise ValueError(f"Column {column.name!r} holds 64-bit integers, got {value}.")
             return int(value)
         case "REAL" if isinstance(value, (int, float)):
             return float(value)
         case "TEXT" if isinstance(value, str):
+            try:
+                value.encode()
+            except UnicodeEncodeError:
+                raise ValueError(
+                    f"Column {column.name!r}: {value[:80]!r} is not valid Unicode (lone surrogate)."
+                ) from None
             return value
         case "BLOB" if isinstance(value, (bytes, bytearray, memoryview)):
             return bytes(value)

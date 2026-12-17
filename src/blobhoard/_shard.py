@@ -316,6 +316,8 @@ class ShardWriter:
         tail = directory + _zip.end_records(
             len(self.entries), self._end, len(directory), _zip.descriptor(self.alignment)
         )
+        # A failed write can leave bytes behind the last entry; the end records must come last.
+        os.ftruncate(fd, self._end)
         write_all(fd, tail, self._end)
         os.fsync(fd)
         os.close(fd)

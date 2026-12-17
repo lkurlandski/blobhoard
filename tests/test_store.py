@@ -5,6 +5,8 @@ and crash safety.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import io
 import itertools
@@ -37,6 +39,8 @@ from blobhoard import IntegrityError
 from blobhoard import LockedError
 from blobhoard import SnapshotExpiredError
 from blobhoard import Store
+from blobhoard import _shard
+from blobhoard import _snapshot
 from synthetic import MiB
 from synthetic import SyntheticObject
 
@@ -1030,3 +1034,144 @@ def test_crash_at_any_step_leaves_a_consistent_store(store: Store, step: str, oc
         w.put(b"after crash", key="after")
     after.refresh()
     assert after.get("after") == b"after crash"
+
+
+################################################################################
+# Failures the program survives, such as a full disk
+################################################################################
+
+
+def _fail_once(monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    """
+    Make the first occurrence of a step of writing raise.
+    """
+    waiting = [step]
+
+    def hook(name: str) -> None:
+        if name in waiting:
+            waiting.clear()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(_snapshot, "fault_hook", hook)
+
+
+def _change(w: blobhoard.Writer) -> None:
+    for i in range(6):
+        w.put(bytes([i]) * (300_000 + i), key=f"new{i}")
+    w.put(b"base-0-changed", key="base0")
+    w.delete("base1")
+
+
+@pytest.mark.parametrize("step", dict(_CRASH_POINTS))
+@pytest.mark.parametrize("caught", [False, True])
+def test_a_failure_at_any_step_leaves_a_consistent_store(
+    store: Store, monkeypatch: pytest.MonkeyPatch, step: str, caught: bool
+):
+    with store.writer() as w:
+        for i in range(3):
+            w.put(b"base %d" % i, key=f"base{i}")
+    _fail_once(monkeypatch, step)
+
+    def write() -> None:
+        with store.writer(on_conflict="replace", expected_bytes=1, shard_size=MiB) as w:
+            if caught:
+                with contextlib.suppress(OSError):
+                    _change(w)
+                    w.commit()
+            else:
+                _change(w)
+
+    with contextlib.suppress(OSError, ValueError):
+        write()
+    store.refresh()
+    assert store.verify("full").problems == []
+    if step in ("manifest-linked", "committed"):
+        assert store.snapshot == 3
+        assert store.get("new5") == bytes([5]) * 300_005
+    with store.writer() as w:  # the lock is free
+        w.put(b"later", key="later")
+    store.refresh()
+    assert store.verify("full").problems == []
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("shard_size", [500_000, 1 << 30])  # fails during the puts, or at commit
+def test_a_shard_that_cannot_be_closed_blocks_commits_until_abort(
+    store: Store, monkeypatch: pytest.MonkeyPatch, threads: int, shard_size: int
+):
+    finish = _shard.ShardWriter.finish
+    failures = [OSError(errno.ENOSPC, "No space left on device")]
+
+    def failing(self: _shard.ShardWriter) -> int:
+        if failures:
+            raise failures.pop()
+        return finish(self)
+
+    monkeypatch.setattr(_shard.ShardWriter, "finish", failing)
+    objects = [(f"k{i}", bytes([i]) * 300_000, None) for i in range(8)]
+
+    def store_all(w: blobhoard.Writer) -> None:
+        w.put_many(objects, threads=threads)
+        w.commit()
+
+    with store.writer(shard_size=shard_size, expected_bytes=4 * shard_size) as w:
+        with pytest.raises(OSError, match="No space"):
+            store_all(w)
+        with pytest.raises(ValueError, match="earlier write failed"):
+            w.commit()
+        with pytest.raises(ValueError, match="earlier write failed"):
+            w.put(b"more", key="more")
+        w.abort()
+        assert _files(store, "shards") == []
+        w.put_many(objects, threads=threads)
+    store.refresh()
+    assert len(store) == 8
+    assert store.verify("full").problems == []
+
+
+def test_a_failed_header_write_leaves_no_bytes_behind_the_shard(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    write_all = _shard.write_all
+    failures = [OSError(errno.ENOSPC, "No space left on device")]
+
+    def failing(fd: int, data: _shard.Data, offset: int) -> None:
+        if failures and offset == 0:  # the header is written after the content
+            raise failures.pop()
+        write_all(fd, data, offset)
+
+    with store.writer(expected_bytes=1) as w:
+        monkeypatch.setattr(_shard, "write_all", failing)
+        with pytest.raises(OSError, match="No space"):
+            w.put(bytes(MiB), key="large")
+        w.put(b"small", key="small")
+    store.refresh()
+    assert store.get("small") == b"small"
+    assert "large" not in store
+    assert store.verify("full").problems == []
+
+
+@pytest.mark.parametrize("meta", [{"label": 2**63}, {"source": "\ud800"}])
+def test_metadata_sqlite_cannot_hold_is_refused_without_side_effects(
+    store: Store, meta: dict[str, int | str]
+):
+    with store.writer() as w:
+        w.put(b"a", key="a")
+        w.commit()
+        w.delete("a")
+        with pytest.raises(ValueError, match="Column"):
+            w.put(b"a", key="a", meta=meta)
+    store.refresh()
+    assert "a" not in store
+    assert store.verify("full").problems == []
+
+
+def test_undoing_a_put_after_its_shard_was_replaced_by_an_empty_one(store: Store):
+    with store.writer(expected_bytes=1) as w:
+        stored = w._store_object(0, b"content", compress=False)
+        w._finish_slot(0)
+        w._new_slot(0)
+        w._undo_store(stored)
+    store.refresh()
+    assert len(store) == 0
+    assert store.verify("full").problems == []

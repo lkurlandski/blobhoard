@@ -22,6 +22,7 @@ from collections import OrderedDict
 from collections import deque
 from collections.abc import Buffer
 from collections.abc import Callable
+from collections.abc import Generator
 from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
@@ -317,6 +318,8 @@ def create(
     # "not a blobhoard store" rather than opened half-made.
     _snapshot.write_descriptor(root, store_id)
     _snapshot.fsync_dir(root)
+    with contextlib.suppress(PermissionError):  # a parent that may be written but not listed
+        _snapshot.fsync_dir(root.parent)
     return Store(root)
 
 
@@ -1249,6 +1252,7 @@ class Writer:
         """
         Reset the state of uncommitted changes, with a new batch id.
         """
+        self._failed = True  # until the new batch is complete
         self._batch = _snapshot.new_batch_id()
         self._schema = list(self._base.manifest.schema)
         self._schema_changed = False
@@ -1262,6 +1266,7 @@ class Writer:
         self._working = _catalog.WorkingCatalog(
             self._root / _snapshot.TMP / f"{self._batch}.sqlite", self._schema
         )
+        self._failed = False
 
     @property
     def snapshot(self) -> int:
@@ -1284,11 +1289,29 @@ class Writer:
         finally:
             self.close()
 
-    def _require_open(self, *, repairing: bool = False) -> None:
+    def _require_open(self, *, repairing: bool = False, aborting: bool = False) -> None:
         if self._closed:
             raise ValueError("The writer is closed; start a new one with Store.writer().")
+        if self._failed and not aborting:
+            raise ValueError(
+                "An earlier write failed, so the changes since the last commit are incomplete and "
+                "cannot be committed. Discard them with abort(), or start a new writer."
+            )
         if not repairing:
             self._base.check()
+
+    @contextlib.contextmanager
+    def _must_succeed(self) -> Generator[None]:
+        """
+        For steps that leave the uncommitted changes incomplete if they fail (a full disk, an
+        interrupt): after a failure nothing can be committed until `abort`, also if the caller
+        catches the exception and goes on.
+        """
+        try:
+            yield
+        except BaseException:
+            self._failed = True
+            raise
 
     ############################################################################
     # Records
@@ -1317,12 +1340,13 @@ class Writer:
         return out
 
     def _set_record(self, record: Record) -> None:
-        if (
+        new = (
             self._working.lookup(record.key) is None
             and self._base.catalogs.lookup(record.key) is None
-        ):
-            self._new_keys += 1
-        self._working.put(record)
+        )
+        with self._must_succeed():
+            self._working.put(record)
+        self._new_keys += new
 
     def put(
         self,
@@ -1394,7 +1418,8 @@ class Writer:
         existing = self._current(key)
         if existing is not None and existing.digest == digest:
             if meta is not None and values != {k: existing.meta[k] for k in values}:
-                self._working.put(Record(key, digest, size, {**existing.meta, **values}))
+                with self._must_succeed():
+                    self._working.put(Record(key, digest, size, {**existing.meta, **values}))
             return Digest(digest)
         if existing is not None:
             # NOTE: in a parallel `put_many` an earlier item can take the key while this one
@@ -1482,7 +1507,9 @@ class Writer:
             return
         with self._slot_locks[stored.slot]:
             open_slot = self._slots[stored.slot]
-            if open_slot is None or open_slot.writer.entries[-1].digest != stored.digest:
+            # The shard may have been closed and a new one opened, which can still be empty.
+            entries = open_slot.writer.entries if open_slot is not None else []
+            if open_slot is None or not entries or entries[-1].digest != stored.digest:
                 return
             open_slot.writer.rollback()
             with self._state_lock:
@@ -1513,7 +1540,13 @@ class Writer:
         if not slot.writer.entries:
             slot.writer.abort()
             return
-        file_size = slot.writer.finish()
+        # The records of its objects are set already, so without the shard they cannot be committed.
+        with self._must_succeed():
+            try:
+                file_size = slot.writer.finish()
+            except BaseException:
+                slot.writer.abort()
+                raise
         self._finished.append(
             _index.ShardRecord.from_entries(slot.relpath, file_size, slot.writer.entries)
         )
@@ -1701,7 +1734,8 @@ class Writer:
         if record is None:
             raise KeyError(key)
         values = self._meta(meta)
-        self._working.put(Record(key, record.digest, record.size, {**record.meta, **values}))
+        with self._must_succeed():
+            self._working.put(Record(key, record.digest, record.size, {**record.meta, **values}))
 
     def add_column(self, name: str, type_: ColumnType, *, indexed: bool = False) -> None:
         """
@@ -1718,7 +1752,8 @@ class Writer:
         if type_ not in _SQL_TYPES:
             raise ValueError(f"Column {name!r} has type {type_!r}; use int, float, str or bytes.")
         column = Column(name, _SQL_TYPES[type_], indexed)
-        self._working.add_column(column)
+        with self._must_succeed():
+            self._working.add_column(column)
         self._schema.append(column)
         self._schema_changed = True
 
@@ -1734,10 +1769,11 @@ class Writer:
         if record is None:
             raise KeyError(key)
         in_base = self._base.catalogs.lookup(key) is not None
+        with self._must_succeed():
+            self._working.delete(key, in_base=in_base)
         if not in_base:
             self._new_keys -= 1
         self._touched.add(record.digest)
-        self._working.delete(key, in_base=in_base)
 
     ############################################################################
     # Commit
@@ -1769,6 +1805,10 @@ class Writer:
         # NOTE: a writer on a damaged snapshot can make no changes, so it must still be able to
         # "commit" nothing when it leaves a with block.
         self._require_open(repairing=True)
+        with self._must_succeed():
+            return self._commit(message)
+
+    def _commit(self, message: str | None) -> int:
         root = self._root
         base = self._base.manifest
         _snapshot.fault("commit-start")
@@ -1872,14 +1912,18 @@ class Writer:
         """
         Publish `manifest` and make it the base of further changes.
         """
+        # NOTE: from here on the shards may belong to a published snapshot, whatever fails (also
+        # after the manifest is linked), so closing the writer must not delete them. If the
+        # manifest was not published they are garbage, which `gc` removes.
+        self._finished = []
         try:
             _snapshot.publish(self._root, manifest)
+            _snapshot.fault("committed")
+            self._base = View(self._root, manifest)
         except BaseException:
             self._closed = True
             _snapshot.release_lock(self._root, self._lock)
             raise
-        _snapshot.fault("committed")
-        self._base = View(self._root, manifest)
 
     def _restart(self) -> None:
         """
@@ -2042,9 +2086,10 @@ class Writer:
 
     def abort(self) -> None:
         """
-        Discard everything since the last commit (the writer stays open).
+        Discard everything since the last commit (the writer stays open). Also makes the writer
+        usable again after a write failed, for example because the disk was full.
         """
-        self._require_open()
+        self._require_open(aborting=True)
         self._discard()
         self._start_batch()
 

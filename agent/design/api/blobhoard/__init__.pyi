@@ -429,7 +429,8 @@ class Writer:
     def snapshot(self) -> int:
         """The snapshot the uncommitted changes are based on (the last one committed)."""
     def abort(self) -> None:
-        """Discard everything since the last commit; the writer stays open."""
+        """Discard everything since the last commit; the writer stays open. Needed before it can
+        be used again if a write failed (for example, disk full)."""
     def close(self) -> None:
         """Discard uncommitted changes and release the lock."""
     def optimize(self, *, reshuffle: bool = False, min_dead_fraction: float = 0.10) -> int:
