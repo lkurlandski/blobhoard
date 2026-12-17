@@ -164,6 +164,18 @@ def test_lost_index_file_is_rebuilt_from_the_shards(store: Store):
     assert Digest.of(_content(0)) not in store
 
 
+def test_repair_finds_shards_whose_path_in_the_index_is_damaged(store: Store):
+    path = next(iter(sorted(_root(store).glob("index/*.idx"))))
+    data = path.read_bytes()
+    at = data.index(b"/000000.zip")
+    path.write_bytes(data[:at] + b"/000009.zip" + data[at + 11 :])
+    damaged = blobhoard.open(store.path)
+    assert not damaged.verify().ok
+    with damaged.writer() as w:
+        w.repair()
+    _assert_healthy(store)
+
+
 def test_damaged_deletion_list_is_recomputed(store: Store):
     relpath = store._view.manifest.deleted
     assert relpath is not None

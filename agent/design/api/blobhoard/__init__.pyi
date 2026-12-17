@@ -611,7 +611,8 @@ class Stream(Iterable[Item]):
     def load_state_dict(self, state: StreamState) -> None:
         """Continue exactly after the saved position; a worker's stream skips its share. The
         selection, shuffle, window, seed, partitioning and ``uneven`` must match (checked)."""
-    def set_epoch(self, epoch: int) -> None: ...
+    def set_epoch(self, epoch: int) -> None:
+        """From the start of `epoch`; with the epoch of a state just loaded, keeps its position."""
 
 class StreamState(TypedDict):
     selection: SelectionSpec

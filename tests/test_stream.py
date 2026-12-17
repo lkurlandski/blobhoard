@@ -257,18 +257,15 @@ def test_resume_continues_exactly(store: Store, shuffle: Shuffle, uneven: Uneven
         assert state["consumed"] == cut
         resumed = make(0)
         resumed.load_state_dict(state)
-        tail = _digests(resumed)
-        if cut == len(full):
-            tail = []  # a finished epoch starts again on the next iteration
-        assert head + tail == full
+        assert head + _digests(resumed) == full
+        assert _digests(resumed) == full  # the position applies to one iteration only
         # Each worker of the rank, given the rank's state, skips exactly its share.
         rest: collections.Counter[Digest] = collections.Counter()
         for w in range(3):
             ws = make(0, worker=w)
             ws.load_state_dict(state)
             rest.update(_digests(ws))
-        if cut < len(full):
-            assert rest == collections.Counter(full[cut:])
+        assert rest == collections.Counter(full[cut:])
 
 
 @pytest.mark.parametrize("shuffle", MODES)
@@ -318,6 +315,23 @@ def test_set_epoch_restarts_with_a_new_order(store: Store):
     second = _digests(s)
     assert set(first) == set(second)
     assert first != second
+
+
+def test_set_epoch_keeps_a_position_just_loaded(store: Store):
+    # Training loops call set_epoch at the start of every epoch, also of the one they resume.
+    full = _digests(store.stream(seed=3, epoch=2))
+    it = iter(s := store.stream(seed=3, epoch=2))
+    for _ in range(5):
+        next(it)
+    resumed = store.stream(seed=3)
+    resumed.load_state_dict(s.state_dict())
+    resumed.set_epoch(2)
+    assert _digests(resumed) == full[5:]
+    resumed.set_epoch(2)  # nothing was loaded since: from the start
+    assert _digests(resumed) == full
+    resumed.load_state_dict(s.state_dict())
+    resumed.set_epoch(1)
+    assert _digests(resumed) == _digests(store.stream(seed=3, epoch=1))
 
 
 ################################################################################

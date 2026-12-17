@@ -392,7 +392,8 @@ class RepairPlan:
 def plan_repair(view: View, *, chunk_size: int) -> RepairPlan | None:
     """
     Rebuild what can be derived again: damaged index files (from the central directories of
-    their shards, or of every shard no healthy index uses if their shard tables are unreadable),
+    their shards and of every other shard no healthy index uses, since their shard tables may be
+    damaged too),
     the deletion list (digests located but not referenced by any record) and the counts.
 
     Returns:
@@ -492,12 +493,13 @@ def _rebuild(
     for index in broken:
         if index is not None:
             shard_paths += [s.path for s in index.shards if s.path not in used]
-    if any(index is None for index in broken):
-        # The shard table is unreadable: consider every shard no healthy index uses.
-        listed = sorted(
-            p.relative_to(root).as_posix() for p in (root / "shards").rglob("*.zip") if p.is_file()
-        )
-        shard_paths += [p for p in listed if p not in used and p not in shard_paths]
+    # The shard tables of broken index files cannot be trusted, even where they can be read: a
+    # damaged path would hide a shard. So every shard no healthy index uses is considered.
+    known = used.union(shard_paths)
+    listed = sorted(
+        p.relative_to(root).as_posix() for p in (root / "shards").rglob("*.zip") if p.is_file()
+    )
+    shard_paths += [p for p in listed if p not in known]
     shard_paths = [p for p in shard_paths if (root / p).is_file()]
     taken: set[bytes] = set()
 

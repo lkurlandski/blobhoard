@@ -244,8 +244,17 @@
   - Done (2026-12-17), writer: failures the program survives (a full disk) could lose data in three
     ways: an error just after publishing deleted the new snapshot's shards; a shard that could not be
     closed was skipped by the next commit; a failed header write left bytes behind a shard. Fixed,
-    with tests that fail each step once (`tests/test_store.py`, last section; #91 proposed). Also:
+    with tests that fail each step once (`tests/test_store.py`, last section; #91 accepted). Also:
     metadata SQLite cannot hold is refused before anything changes; `create` syncs the parent directory.
+  - Done (2026-12-17), `verify`/`repair`, streaming resume, CLI: a writer that could not write its lock
+    left it behind; `repair` trusted the shard table of a damaged index file and could lose objects;
+    `Stream` repeated data after some resumes (#92 proposed); the CLI showed a traceback when SQLite
+    reported a full disk. Random failures are now a test (`tests/test_failures.py`). One damaged byte in
+    an index, shard, deletion list or manifest never gave wrong object data unnoticed in about 2,800 trials, and every
+    damaged index file was repaired.
+  - **Open question (#93):** catalog files have no checksum, so damaged keys and metadata are not
+    noticed. To be decided before the format is frozen.
+  - Not reviewed yet: `select`, `ingest`, `_zstd`, the PyTorch adapter beyond resume.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk

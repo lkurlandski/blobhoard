@@ -1923,6 +1923,7 @@ class Writer:
         except BaseException:
             self._closed = True
             _snapshot.release_lock(self._root, self._lock)
+            self._working.discard()
             raise
 
     def _restart(self) -> None:

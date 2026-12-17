@@ -15,6 +15,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import sys
 import tarfile
 import threading
@@ -939,7 +940,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         # flushes stdout at exit, so point it elsewhere.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 128 + signal.SIGPIPE
-    except (_CommandError, BlobhoardError, OSError, ValueError, RuntimeError) as e:
+    except (
+        _CommandError,
+        BlobhoardError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        sqlite3.Error,  # for example a full disk while the catalog is written
+    ) as e:
         message = str(e)
         if isinstance(e, LockedError):
             message = message.replace("pass break_stale_lock=True", "use --break-lock")

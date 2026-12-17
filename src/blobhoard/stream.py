@@ -445,6 +445,8 @@ class Stream(Iterable[Item]):
         self._read_size = read_size
         self._consumed = 0
         """Rank-level items consumed before the next iteration starts."""
+        self._resumed = False
+        """Whether the position was loaded and no iteration has started from it yet."""
         self._start: int | None = None
         """
         For a worker's stream: where its next iteration starts in its own sequence, set by a
@@ -526,8 +528,12 @@ class Stream(Iterable[Item]):
 
     def set_epoch(self, epoch: int) -> None:
         """
-        Use epoch `epoch` (a different order) from the start.
+        Use epoch `epoch` (a different order) from its start. Calling it with the epoch of a
+        state just loaded keeps that state's position.
         """
+        if self._resumed and int(epoch) == self._epoch:
+            return
+        self._resumed = False
         self._epoch = int(epoch)
         self._consumed = 0
         self._start = None
@@ -563,8 +569,9 @@ class Stream(Iterable[Item]):
 
     def load_state_dict(self, state: StreamState) -> None:
         """
-        Continue exactly after the saved position (the next iteration skips what was
-        consumed). The selection, shuffle, window, seed, partitioning and `uneven` must match.
+        Continue exactly after the saved position: the next iteration skips what was consumed,
+        and yields nothing if that was the whole epoch. The selection, shuffle, window, seed,
+        partitioning and `uneven` must match.
 
         Raises:
             ValueError: The state belongs to a different stream.
@@ -587,6 +594,7 @@ class Stream(Iterable[Item]):
         if not 0 <= consumed <= int(self._effective(self._get_plan()).sum()):
             raise ValueError(f"The saved position {consumed} is beyond the end of the epoch.")
         self._consumed = consumed
+        self._resumed = True
         self._start = None
 
     ############################################################################
@@ -597,8 +605,9 @@ class Stream(Iterable[Item]):
     def __iter__(self) -> Iterator[Item]:
         plan = self._get_plan()
         effective = self._effective(plan)
-        if self._consumed >= int(effective.sum()):
+        if self._consumed >= int(effective.sum()) and not self._resumed:
             self._consumed = 0  # a finished epoch starts again
+        self._resumed = False
         skips = _round_robin_quota(effective, self._consumed)
         if self._worker is not None:
             start = int(skips[self._worker]) if self._start is None else self._start

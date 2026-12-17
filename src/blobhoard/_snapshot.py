@@ -95,7 +95,7 @@ def fsync_dir(path: str | os.PathLike[str]) -> None:
 
 def _write_durable(path: Path, data: bytes) -> None:
     """
-    Create `path` exclusively with `data` and fsync it.
+    Create `path` exclusively with `data` and fsync it; delete it if that fails.
     """
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644)
     try:
@@ -103,6 +103,9 @@ def _write_durable(path: Path, data: bytes) -> None:
         while view:
             view = view[os.write(fd, view) :]
         os.fsync(fd)
+    except BaseException:
+        path.unlink()  # a partial lock would keep writers out
+        raise
     finally:
         os.close(fd)
 

@@ -10,6 +10,7 @@ import json
 import os
 import pty
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -204,6 +205,17 @@ def test_get_of_a_missing_key_leaves_the_output_file_alone(
     assert cli.main(["get", store.path, "nope", "-o", str(out)]) == 1
     assert "no key 'nope'" in capsys.readouterr().err
     assert out.read_bytes() == b"precious"
+
+
+def test_a_database_error_is_one_line(
+    store: Store, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    def full(*_: object, **__: object) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(blobhoard.Writer, "delete", full)
+    assert cli.main(["rm", store.path, "a"]) == 1
+    assert capsys.readouterr().err == "blobhoard: error: database or disk is full\n"
 
 
 def test_errors_are_one_line(store: Store, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
