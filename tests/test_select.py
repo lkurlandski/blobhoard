@@ -371,6 +371,8 @@ def test_sample_counts_fractions_and_nesting(store: Store):
     assert len(sel.sample(0.25, seed=1)) == 50
     assert set(sel.sample(20, seed=2)) != set(small)
     assert len(sel.sample(200)) == 200
+    with pytest.raises(TypeError):
+        sel.sample(np.float32(0.5))  # ty: ignore[invalid-argument-type] - was taken as a count of 0
     for bad in (-1, 201, 0.0, 1.5):
         with pytest.raises(ValueError, match=r"sample|fraction"):
             sel.sample(bad)

@@ -24,11 +24,14 @@ from blobhoard._errors import FormatError
 # NOTE: imported here but required only when an object is compressed, so stores without
 # compressed objects work where zstd is missing (Python can be built without it).
 _IMPORT_ERROR: ImportError | None = None
+ERRORS: tuple[type[Exception], ...] = ()
+"""What reading damaged zstd data raises (nothing where zstd is missing)."""
 try:
     if sys.version_info >= (3, 14):
         from compression import zstd
     else:
         from backports import zstd
+    ERRORS = (zstd.ZstdError,)
 except ImportError as e:
     _IMPORT_ERROR = e
 
@@ -36,6 +39,7 @@ except ImportError as e:
 __all__ = [
     "DEFAULT_FRAME_SIZE",
     "DEFAULT_LEVEL",
+    "ERRORS",
     "SeekTable",
     "SeekableCompressor",
     "compress_frame",

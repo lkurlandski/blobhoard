@@ -5,7 +5,11 @@ interrupted ingest.
 
 from __future__ import annotations
 
+import bz2
+import gzip
 import io
+import lzma
+import random
 import subprocess
 import sys
 import tarfile
@@ -234,6 +238,63 @@ def test_zstd_compressed_tar(tmp_path: Path, tree: Path):
     path.write_bytes(_zstd.compress_frame(plain.read_bytes(), 3))
     store = _store(tmp_path)
     assert _ingest(store, IngestSource.tar([path])) == len(TREE)
+
+
+_COMPRESSORS: dict[str, Callable[[bytes], bytes]] = {
+    "plain": lambda data: data,
+    "gz": gzip.compress,
+    "bz2": bz2.compress,
+    "xz": lzma.compress,
+}
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+@pytest.mark.parametrize("compression", _COMPRESSORS)
+def test_truncated_tars_are_refused_wherever_they_end(
+    tmp_path: Path, compression: str, threads: int
+):
+    content = {f"m{i}": random.Random(i).randbytes(700) for i in range(3)}
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    for name, data in content.items():
+        (tree / name).write_bytes(data)
+    plain = _tar(tmp_path / "t.tar", tree).read_bytes()
+    end = len(plain.rstrip(b"\0"))  # what follows is the end-of-archive marker and padding
+    data = _COMPRESSORS[compression](plain)
+    stop = end if compression == "plain" else len(data)
+    store = _store(tmp_path)
+    for size in {*range(6, stop, 131), 512, 1024, 2048}:  # 2048: just between two members
+        if size >= stop:
+            continue
+        path = tmp_path / "cut"
+        path.write_bytes(data[:size])
+        with pytest.raises(FormatError, match="not a valid tar file"):
+            _ingest(store, IngestSource.tar([path]), threads=threads)
+    assert len(store) == 0
+
+
+def test_a_damaged_header_does_not_end_the_tar_early(tmp_path: Path, tree: Path):
+    path = _tar(tmp_path / "t.tar", tree)
+    with tarfile.open(path) as t:
+        header = t.getmembers()[-1].offset
+    data = bytearray(path.read_bytes())
+    data[header] ^= 1
+    path.write_bytes(data)
+    store = _store(tmp_path)
+    with pytest.raises(FormatError, match="header"):
+        _ingest(store, IngestSource.tar([path]))
+    assert len(store) == 0
+
+
+def test_a_wrong_gzip_checksum_is_noticed(tmp_path: Path, tree: Path):
+    data = bytearray(gzip.compress(_tar(tmp_path / "t.tar", tree).read_bytes()))
+    data[-8] ^= 1  # the CRC-32
+    path = tmp_path / "t.tar.gz"
+    path.write_bytes(data)
+    store = _store(tmp_path)
+    with pytest.raises(FormatError, match="CRC"):
+        _ingest(store, IngestSource.tar([path]))
+    assert len(store) == 0
 
 
 def test_several_tars_and_webdataset_names(tmp_path: Path):

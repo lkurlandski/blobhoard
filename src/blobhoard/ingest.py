@@ -9,13 +9,21 @@ root, tar member names, another store's keys); metadata comes from a function of
 
 from __future__ import annotations
 
+import bz2
+import contextlib
 import functools
+import gzip
+import io
+import lzma
 import os
 import re
 import tarfile
 import threading
+import zlib
 from collections import OrderedDict
+from collections.abc import Buffer
 from collections.abc import Callable
+from collections.abc import Generator
 from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
@@ -23,6 +31,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from pathlib import PurePath
 from pathlib import PurePosixPath
+from typing import IO
 from typing import BinaryIO
 from typing import Literal
 from typing import Self
@@ -167,6 +176,11 @@ class IngestSource:
         Each tar file is read once, from start to end, with bounded memory whatever the member
         sizes. Skipped keys cost no reading in a plain tar (the reader seeks past them); a
         compressed tar must still be decompressed through them.
+
+        A damaged or truncated tar file raises `FormatError` as far as this can be detected:
+        the tar format itself has no checksum of the content, compressed files usually do (it is
+        checked at the end of the file, before the changes are committed unless `commit_every`
+        asked for it earlier).
 
         Args:
             paths: The tar files, read in this order.
@@ -329,6 +343,95 @@ def _component(part: str) -> str:
 ################################################################################
 
 
+class _TarFile:
+    """
+    The file object given to `tarfile`, which remembers how the last piece read from it starts.
+
+    `tarfile` takes a damaged or missing header after the first member for the end of the archive,
+    which would silently leave out everything behind it. When it reports the end, the last piece
+    it read must therefore be the end-of-archive marker.
+    """
+
+    def __init__(self, file: BinaryIO) -> None:
+        self._file = file
+        self._last = b""
+        self.tell = file.tell
+
+    def read(self, size: int = -1, /) -> bytes:
+        data = self._file.read(size)
+        self._last = data[: tarfile.BLOCKSIZE + 1]  # enough to recognize the marker
+        return data
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET, /) -> int:
+        return self._file.seek(offset, whence)
+
+    def check_end(self) -> None:
+        """
+        Raises:
+            tarfile.ReadError: The archive does not end where `tarfile` stopped.
+        """
+        if not self._last:
+            raise tarfile.ReadError(
+                "the end-of-archive marker is missing, so the file is probably truncated (if it is "
+                "complete, append 1024 zero bytes to the tar data)"
+            )
+        if self._last != bytes(tarfile.BLOCKSIZE):
+            raise tarfile.ReadError("damaged or truncated member header")
+
+
+@contextlib.contextmanager
+def _tar_errors(path: Path) -> Generator[None]:
+    """
+    Report damage found by `tarfile` or a decompressor as a FormatError naming the file.
+    """
+    try:
+        yield
+    except (tarfile.TarError, EOFError, zlib.error, lzma.LZMAError, *_zstd.ERRORS) as e:
+        raise FormatError(f"{path} is not a valid tar file: {e}") from None
+    except OSError as e:
+        if e.errno is not None:  # a failed read; the decompressors report damage without a number
+            raise
+        raise FormatError(f"{path} is not a valid tar file: {e}") from None
+
+
+class _Member(io.BufferedIOBase):
+    """
+    The content of one tar member; damage raises FormatError.
+    """
+
+    def __init__(self, file: IO[bytes], path: Path) -> None:
+        self._file = cast("io.BufferedReader", file)
+        self._path = path
+
+    @override
+    def read(self, size: int | None = -1, /) -> bytes:
+        with _tar_errors(self._path):
+            return self._file.read(size)
+
+    @override
+    def readinto(self, buffer: Buffer, /) -> int:
+        with _tar_errors(self._path):
+            return self._file.readinto(buffer)
+
+
+def _decompressed(f: BinaryIO) -> BinaryIO | None:
+    """
+    A decompressing reader over `f` if it starts like a compressed file, else None.
+    """
+    magic = f.read(6)
+    f.seek(0)
+    # NOTE: not the "r|gz" modes of `tarfile`: they do not check gzip's checksum.
+    if magic.startswith(b"\x1f\x8b"):
+        return cast("BinaryIO", gzip.GzipFile(fileobj=f))
+    if magic.startswith(b"BZh"):
+        return cast("BinaryIO", bz2.BZ2File(f))
+    if magic.startswith(b"\xfd7zXZ\x00"):
+        return cast("BinaryIO", lzma.LZMAFile(f))
+    if magic.startswith(b"\x28\xb5\x2f\xfd"):
+        return _zstd.reader(f)
+    return None
+
+
 def _tar_members(path: Path, meta_fn: MetaFn | None) -> Iterator[_Item]:
     """
     (key, content, metadata) of the regular members of one tar file, in file order.
@@ -336,40 +439,34 @@ def _tar_members(path: Path, meta_fn: MetaFn | None) -> Iterator[_Item]:
     # NOTE: by default the buffer is as large as the file system's preferred block, 4 MiB on some
     # parallel file systems, and that much would be read to get the header of a skipped member.
     with path.open("rb", buffering=1 << 16) as f:
-        magic = f.read(6)
-        f.seek(0)
-        stream: BinaryIO = f
-        mode = "r:"  # plain: random access, so unread members are skipped by seeking
-        if magic.startswith(b"\x28\xb5\x2f\xfd"):
-            stream, mode = _zstd.reader(f), "r|"
-        for prefix, compressed in _COMPRESSED:
-            if magic.startswith(prefix):
-                mode = compressed
-        try:
-            archive = tarfile.open(fileobj=stream, mode=mode)  # noqa: SIM115 - closed below
-        except tarfile.TarError as e:
-            raise FormatError(f"{path} is not a valid tar file: {e}") from None
+        stream = _decompressed(f)
+        file = _TarFile(f if stream is None else stream)
+        with _tar_errors(path):
+            # NOTE: "r:" moves by seeking, so the content of unread members of a plain tar is not
+            # read. It only moves forward here, which the decompressors support by reading on.
+            archive = tarfile.open(fileobj=cast("BinaryIO", file), mode="r:")  # noqa: SIM115 - closed below
         with archive:
             while True:
-                try:
+                with _tar_errors(path):
                     member = archive.next()
-                except tarfile.TarError as e:
-                    raise FormatError(f"{path}: {e}") from None
-                if member is None:
-                    break
+                    if member is None:
+                        file.check_end()
+                        break
                 # NOTE: a random-access TarFile keeps every member it has read; drop them, so
                 # memory does not grow with the number of members.
                 vars(archive)["members"].clear()
                 if not member.isreg():
                     continue
-                file = archive.extractfile(member)
-                assert file is not None  # a regular member always has content
+                content = archive.extractfile(member)
+                assert content is not None  # a regular member always has content
                 key = PurePosixPath(member.name).as_posix()
-                content = _Sequential(cast("BinaryIO", file), member.size)
-                yield key, content, meta_fn(key) if meta_fn else None
-
-
-_COMPRESSED = ((b"\x1f\x8b", "r|gz"), (b"BZh", "r|bz2"), (b"\xfd7zXZ\x00", "r|xz"))
+                item = _Sequential(cast("BinaryIO", _Member(content, path)), member.size)
+                yield key, item, meta_fn(key) if meta_fn else None
+        if stream is not None:
+            # Checksums of compressed data are checked when its end is reached.
+            with _tar_errors(path):
+                while stream.read(1 << 20):
+                    pass
 
 
 ################################################################################

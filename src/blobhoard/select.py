@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import mmap
+import operator
 import os
 import struct
 import zipfile
@@ -384,7 +385,7 @@ class Selection:
                 raise ValueError(f"A fraction must be in (0, 1], got {n}.")
             count = round(n * size)
         else:
-            count = int(n)
+            count = operator.index(n)
         if not 0 <= count <= size:
             raise ValueError(f"Cannot sample {count} objects from a selection of {size}.")
         scores = _random.uniform(self._hash_values("digest"), _random.derive_key("sample", seed))

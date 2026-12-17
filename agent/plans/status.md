@@ -254,7 +254,10 @@
     damaged index file was repaired.
   - Done (2026-12-17): catalog checksums in the manifest (#93). Stores written before need to be written
     again (only a leftover benchmark store in `/scratch` is affected).
-  - Not reviewed yet: `select`, `ingest`, `_zstd`, the PyTorch adapter beyond resume.
+  - Done (2026-12-17): `ingest`, `select`, `_zstd`, PyTorch adapter reviewed. Damaged and truncated tar
+    files could lose or change objects silently (#94 proposed). `Selection.sample` took a NumPy float32
+    for a count of 0.
+  - Every module has been read once. Left: the two-node test on the cluster (see above), slow tests.
 - **Milestone order after M6 (user, #73):** M7 benchmarks, M8 light optimization, M9 bug hunting
   and polishing, M10 documentation, M11 publishing.
 - **Streaming spike on a real parallel filesystem: deprioritized** (user, 2026-12-13). Chunk
