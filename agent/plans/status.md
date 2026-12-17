@@ -201,19 +201,17 @@
     `agent/notes/m7-final-results.md`. Reviewed on 2026-12-17: the
     reasons for the losses to WebDataset (32 workers) and at ingest are in the same note;
     `read_size` and `prefetch_threads` added (#88), no claim of ingest parity (#89).
-  - **Next (handoff of 2026-12-17):** the cluster was under maintenance that day; check that it is back.
-    Every job needs the user's approval: look around with light read-only commands, then show the job script.
-    1. `read_size` None against 128 KiB on the parallel filesystem, which decides its default (#88):
-       `run.py --suite stream --system blobhoard --set blobhoard.read_size=None,131072`. Include few
-       workers (0 and 8): small reads are slower without workers on NVMe, and the hints of #80 mattered
-       with 0 and 1 workers on CephFS.
-    2. Settle the default with the user, before the full benchmark, so that it measures the final library.
-    3. The full benchmark there, on a whole node for exclusive use (steps below). Still open from ingest:
-       flushing shards in parallel at commit, dropped without a clear gain (#82).
-    4. If the default changes, the workstation's blobhoard streams are out of date: repeat the streams of
-       all systems there when the machine is quiet.
-    5. Then close Milestone 7: results against the claims of design.md section 4 (C2 for 10^8 objects, #86;
-       C4 with 32 workers), and the user's review.
+  - **First task of the next session (user, 2026-12-17): work out what to do next, from a fresh analysis.**
+    Read the results, the claims (design.md section 4) and the code, summarize where this milestone
+    stands, and recommend next steps to the user before starting any. The previous session's
+    recommendations are left out on purpose. What is known, in no particular order:
+    - The final benchmark has run on the workstation only, before `read_size` existed.
+    - Decided by the user: one comparison of `read_size` None and 128 KiB on the cluster settles its
+      default (#88). Not measured so far: small reads on a network file system.
+    - The cluster was under maintenance on 2026-12-17. Every job there needs the user's approval.
+    - Parallel flushing of shards at commit has not been tried on the cluster (#82).
+    - Part of WebDataset's lead with 256 KiB objects and 32 workers is not explained.
+    - `dev` has commits that are not pushed.
   - **How to run it on another machine:**
     The benchmark is defined in `agent/notes/m7-final-plan.md` (#83-#86) and implemented in
     `benchmarks/`. It is the same on every machine: do not adapt cases, sizes or settings to the

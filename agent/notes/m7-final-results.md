@@ -80,7 +80,7 @@ running on the machine:
 - The option as built (`read_size`, #88), 8 workers, 2 runs each: `2m` 6175 and 6213 against 4265 and 3603;
   `256k` 4146 and 4894 against 3619 and 3701.
 
-To do on the cluster: `run.py --suite stream --system blobhoard --set blobhoard.read_size=None,131072`.
+The comparison of #88 as a command: `run.py --suite stream --system blobhoard --set blobhoard.read_size=None,131072`.
 
 ## Why ingest is slower: checksums on one thread (2026-12-17)
 
