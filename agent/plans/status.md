@@ -21,12 +21,20 @@ submitting the real experiments. The plan says: where the data goes and why; the
 memory, exclusive or not, time limit, expected duration); the exact commands; how cold reads are made
 cold; what could distort the results; and what is cleaned up afterwards.
 
-**Progress (2026-12-18):** steps 1 and 2 are done: `agent/notes/m9-cluster-analysis.md`. The data goes to
-`/scratch`, with Python 3.13. The two-node check is `agent/notes/m9-two-nodes.py`, so far run on one node
-only. The user approved the two-node job and the warm-up check, and a dev-only wrapper around `run.py` that
-measures how busy the shared storage is (a reference read between measurements, a rule fixed beforehand for
-repeating disturbed cases, comparison within repetitions, bytes received). The benchmark itself still needs
-approval, after the user has seen the warm-up table and the wrapper.
+**Progress (2026-12-18). Continue here:**
+- Steps 1 and 2 are done: `agent/notes/m9-cluster-analysis.md`. The user chose `/scratch`. Python 3.13.
+- Two nodes: all checks of `agent/notes/m9-two-nodes.py` passed on two real nodes (R6 settled for CephFS).
+- The warm-up check was submitted and was expected to start around midnight. The job scripts and logs are in
+  `~/blobhoard-cluster` (outside the repository, because they name the site). Jobs refuse to start if this clone has
+  uncommitted changes.
+- `agent/notes/m9-with-reference.py` runs the unchanged benchmark and records how busy the shared storage is. The
+  user agreed to the idea but has not reviewed the script. Proposed threshold 25%: in 20 reference reads in 5
+  minutes the median was 3252 MiB/s and 14.3 ms, the worst 2785 and 15.9, so none was disturbed.
+- **Next:** 1. Show the user the warm-up table (throughput must stop rising before 10 s). 2. Get the script and
+  the threshold reviewed. 3. Change `3-benchmark.sh` from `run.py` to
+  `PYTHONPATH=benchmarks python agent/notes/m9-with-reference.py run` with the same options. 4. Submit it only
+  after the user explicitly approves that job. Expected: 12-16 h plus about 1 h of reference reads (estimates).
+- `/scratch` is wiped on 2027-01-05. Afterwards remove the benchmark's directory and environment there.
 
 Rules that still hold:
 - Nothing intense on the head node, including the test suite. Any job submitted from the session (also
