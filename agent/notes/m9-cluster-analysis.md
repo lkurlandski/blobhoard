@@ -1,0 +1,66 @@
+# Milestone 9: the cluster before the benchmark (2026-12-18)
+
+At b26ddad, in an interactive allocation on a shared node. No benchmark result yet. Host, user and site
+names are left out on purpose.
+
+## Where the data goes: `/scratch`
+
+| | `/scratch` | `/home` | `/shared/rc` (the lab's) |
+|---|---|---|---|
+| File system | CephFS, kernel client, 4 MiB objects, read-ahead 8 MiB | same | same |
+| Free / quota | 32 of 64 TiB (shared by all users) | 221 GiB of 1 TiB | 2.1 of 10 TiB |
+| Purged | in every maintenance window, next 2027-01-05 | no notice found | no notice found |
+
+- `/home` is too small for 750 GB. The lab's share has room, but others depend on it.
+- The node's 1.7 TB local data disk is not mounted, and `/tmp` is the 32 GB root disk.
+- No root, so cached metadata cannot be dropped. `strace` is installed.
+- ARM (Neoverse-V2), 64 KiB pages, 72 CPUs and 573 GiB per node, 400 Gbit/s. The allocation has 16 CPUs, but
+  nothing enforces that: a process sees all 72. So 32 workers belong in an exclusive job.
+
+## Throughput (72 GiB written per run, this node's cache emptied; two runs)
+
+| | `/scratch` | lab share |
+|---|---|---|
+| Write, 8 threads, MiB/s | 10597, 10138 | 9656, 11050 |
+| Read, 4 threads: first | 1041, 1039 | 1048, 1051 |
+| Read, 8 threads: first | 1685, 1928 | 2029, 1838 |
+| Read, 16 threads: first | 3212, 4286 | 4135, 3512 |
+| Read, 32 threads: first | 5761, 6920 | 7623, 8688 |
+| 4 KiB, first / again at once, ms | 11.6, 11.7 / 0.41, 0.19 | 11.1, 11.2 / 0.21, 0.18 |
+
+- Reads grow with the number of requests in flight, about 260 MiB/s for each thread with 8 MiB reads. A system
+  that keeps more requests in flight will look faster here.
+- **Small trials mislead:** with 0.5 GiB just written, the first 4 KiB read took 0.5 ms, not 12. The
+  trials of 2026-12-15 (4-8 GB, fresh copies) were probably helped by this, so their claim that a
+  fresh copy is a cold input is doubtful.
+
+## Are cold reads cold?
+
+- Streams: yes. First and repeated reads of the same 16 GiB did not differ (4 to 32 threads).
+- Random reads: an immediate repeat is cached. Read again after 16, 32, 64 and 128 GiB of other reads, 4 KiB took
+  12.7-15.2 ms, as at first (12.5-14.2). `run.py` reads no object twice cold, and a stream of the same
+  store is mostly pushed out by its own later reads. What a stream read last may still be cached.
+- `/proc/self/io` counts no CephFS reads (0 in all 192 streams and random reads of the trial).
+
+## Tests, on `/scratch`
+
+- Python 3.14: 666 passed, 8 skipped; slow tests 5 passed (10^6 rows); release tests 38 passed.
+- Python 3.13: 639 passed, 9 skipped; 26 failed because the guard, run at the same time with
+  `UV_PROJECT_ENVIRONMENT` set to the same environment, replaced its installation of the package. Those 26
+  pass after repairing it. Do not set that variable for `release/guard.py`.
+- Harness: 87 passed on 3.13. On 3.14, 28 failed: loader workers no longer start with `fork` by default, and the
+  harness's loaders cannot be pickled. The benchmark uses 3.13, as on the workstation.
+- 1% pass: 219 measurements, no errors, 10.5 minutes. Too small to say anything about speed.
+- `m9-two-nodes.py` passes with both workers on one node. **Two nodes are still untested.**
+
+## Many small files
+
+100,000 files of 32 KiB, one run: create 29 s (8 threads), `syncfs` 15 s, `drop_cache` 1.9 s, delete 95 s. In
+proportion, deleting the 3.2 million loose files of `32k` takes about 50 minutes.
+
+## Running the guard here
+
+- Clean on Python 3.12 and 3.13. On 3.14 its `ty check` fails, because `backports.zstd` is not installed there;
+  CI uses 3.12 for the same reason. Use `UV_PYTHON=3.13`.
+- Set `TMPDIR` to a directory on `/scratch`: each run needs several GB, and three at once filled the node's
+  32 GB root disk, which other users share.

@@ -21,6 +21,13 @@ submitting the real experiments. The plan says: where the data goes and why; the
 memory, exclusive or not, time limit, expected duration); the exact commands; how cold reads are made
 cold; what could distort the results; and what is cleaned up afterwards.
 
+**Progress (2026-12-18):** steps 1 and 2 are done: `agent/notes/m9-cluster-analysis.md`. The data goes to
+`/scratch`, with Python 3.13. The two-node check is `agent/notes/m9-two-nodes.py`, so far run on one node
+only. The user approved the two-node job and the warm-up check, and a dev-only wrapper around `run.py` that
+measures how busy the shared storage is (a reference read between measurements, a rule fixed beforehand for
+repeating disturbed cases, comparison within repetitions, bytes received). The benchmark itself still needs
+approval, after the user has seen the warm-up table and the wrapper.
+
 Rules that still hold:
 - Nothing intense on the head node, including the test suite. Any job submitted from the session (also
   one for a second node) needs the user's approval. So does every `git push`.
