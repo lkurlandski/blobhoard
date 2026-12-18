@@ -1,5 +1,58 @@
 # Status
 
+## Next session: on the cluster (user, 2026-12-18)
+
+The next session runs on the cluster itself, in an interactive allocation with ample CPUs, from a fresh
+clone of `dev`. It does the tests and the benchmark there, which closes Milestone 9.
+
+**1. First, analyze the system, before running any test or benchmark.** Find out how best to execute
+them, above all where the data should be stored: for example `/scratch`, `/home` or `/shared/rc`. For
+each candidate: file system type and mount options, free space and quota, purge policy, whether other
+nodes see it, and a small measurement of throughput and metadata cost. Also: the CPUs and memory the
+allocation really has, the scheduler's partitions and limits, what the node's local disk is, whether
+root is available (probably not), and whether `strace` and `uv` are installed. The benchmark needs up
+to 750 GB at a time.
+
+**2. Test freely inside the interactive session.** The user allows this without asking each time: the
+test suite, trial runs, and the 1% benchmark pass.
+
+**3. Stop before the real benchmark.** Give the user the plan and wait for their approval before
+submitting the real experiments. The plan says: where the data goes and why; the jobs (node, CPUs,
+memory, exclusive or not, time limit, expected duration); the exact commands; how cold reads are made
+cold; what could distort the results; and what is cleaned up afterwards.
+
+Rules that still hold:
+- Nothing intense on the head node, including the test suite. Any job submitted from the session (also
+  one for a second node) needs the user's approval. So does every `git push`.
+- This repository is public: no host, login, site or user names in it, and none in result files that are
+  committed.
+- The benchmark is the same on every machine: choose where and how it runs, but do not adapt its cases,
+  sizes or settings to the hardware. It runs once. Only a correctness bug or a severe slowdown leads to
+  changes; settled decisions and tuning are not reopened (#90).
+- Report measurements, not guesses, and give a conclusion only when its data is complete.
+
+Work to do there, in order: the test suite; two nodes on one store (checks listed under Milestone 9,
+"Two nodes"; no script yet); the benchmark (steps under Milestones 7 and 8, "How to run it on another
+machine", but step 1 above comes first, and its step 6 only after approval); then a section with the
+results in `benchmarks/README.md`, which says today that the benchmark has not been run on a parallel
+file system.
+
+Known from the short trial of 2026-12-15 (`agent/notes/m7-cluster-results.md`; check that it still holds,
+the cluster has had maintenance since and the node may differ):
+- The file system was CephFS, not Lustre or GPFS, so the results say nothing certain about those two.
+  The node was ARM with 64 KiB pages. The suite passed (537 passed, 9 skipped).
+- Data read before comes from the servers' cache, even with this node's cache empty: 4 KiB reads took
+  0.63 ms the first time and 0.21-0.24 ms after that. The five repetitions read the same data, so the
+  plan must say how to deal with this.
+- `/proc/self/io` counted no CephFS reads, so the "disk / asked" columns are useless there.
+- Dropping cached metadata needs root. Without it, loose files are favoured in cold runs.
+- One of the file systems was full at the time.
+
+Open for the user, not blocking: a generative-AI statement and a `CITATION.cff` in the public README;
+whether to publish the raw result file. Milestone 10 is committed; its documents may still get comments.
+
+## History and details
+
 - **Phase 0 (setup): done and approved, 2026-12-13.**
 - **Phase 1 (design): complete pending the user's final look at the revised documents
   (2026-12-13).** Three review rounds (`agent/notes/phase1-review-{1,2,3}.md`); all open
@@ -225,8 +278,8 @@
        log with the results before trusting them. The log names other users: never commit it.
     7. `report.py <file>` and `figures.py --out <directory> <file>`. Cases where another system wins
        come first. Stop for the user's review.
-    Afterwards the same on the cluster, on a whole node requested for exclusive use and not in an
-    interactive session. Jobs need the user's approval. The storage there is shared, so the spread
+    Afterwards the same on the cluster: the plan for it comes first, see the top of this file. The
+    earlier idea was a whole node requested for exclusive use and not in an interactive session. The storage there is shared, so the spread
     matters more.
   - **If the report says streams were too short** (above about 6,900 MiB/s; #84): repeat those cases for
     all systems with the same `--out` file, for example `run.py --root <root> --out <file> --suite stream
@@ -305,7 +358,8 @@
     streams was not affected. Test: every one of these reads with an eviction before each system call.
   - **Pending: the cluster visit (user, 2026-12-17). Milestone 9 closes once its steps have run; there
     is no fourth round.** The cluster is under maintenance, so Milestone 10 goes first; the user says
-    when the cluster is back. Run the session there from a fresh clone of `dev`.
+    when the cluster is back. Run the session there from a fresh clone of `dev`. **Instructions: top of
+    this file (user, 2026-12-18); where they differ from the list below, they win.**
     - The steps, in order, are under Milestones 7 and 8, "Left for the cluster": test suite, two
       nodes on one store, the final benchmark once ("How to run it on another machine").
     - Rules from the user: approval before submitting any job; nothing intense on the head node (also not
@@ -330,7 +384,7 @@
   - Answers (user): README with nearly everything, `benchmarks/README.md`, top-level `FORMAT.md` (#97);
     allowlist change approved. Class attributes in `Attributes:` blocks (#98): done for src, tests,
     benchmarks and release.
-  - Done (2026-12-17), waiting for the user's review, not committed: FORMAT.md at the top level;
+  - Done and committed (2026-12-17 and 18): FORMAT.md at the top level;
     `benchmarks/README.md` with three figures (`benchmarks/figures/*.svg`, from the final result
     file); README rewritten; `tests/test_docs.py` runs the README's Python examples; a test that a
     range of a compressed object decompresses only its frames (backs the README's claim);

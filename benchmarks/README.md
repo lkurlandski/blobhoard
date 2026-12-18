@@ -12,7 +12,8 @@ with different object sizes, and measured the things people do with a dataset. I
 | [Filling a store](#filling-a-store) | Slower than all of them |
 
 These are results from one workstation with a local NVMe disk, taken in December 2026. A parallel
-file system has different costs, above all for opening files, and **we have not measured one yet**.
+file system has different costs, above all for opening files, and **this benchmark has not been run on
+one yet**.
 
 The datasets are named by their median object size, from `32k` to `128m`. Numbers are medians of 5
 runs (3 for filling a store); the full tables add the range of the runs in brackets. We call a system
