@@ -1,32 +1,138 @@
-# Benchmarks
+# How fast is blobhoard?
 
-`run.py` compares `blobhoard` with four other ways to store many large objects, on five synthetic
-datasets that differ only in object size. Every system stores each dataset and is then measured
-streaming it into a PyTorch `DataLoader`, reading objects from it at random, and ingesting it:
+We stored the same 120 GB in `blobhoard`, loose files, WebDataset, LMDB and SQLite, five times over
+with different object sizes, and measured the things people do with a dataset. In short:
 
-- **blobhoard**: this library with its defaults; `StreamDataset` with chunk shuffle, and with
-  exact shuffle; `Store.get` for random reads; `Writer.put_many` for ingest.
-- **loose files**: one file per object, 1000 to a directory; a `Dataset` that opens each file.
-- **WebDataset**: uncompressed tar shards; shards in random order, then a shuffle buffer; `wids`
-  over the list of shards for random reads.
-- **LMDB**: one environment, loaded in key order; a `Dataset` over read-only transactions.
-- **SQLite**: one database with the objects in a blob column; a `Dataset` that selects by key.
+| | Compared with the others, `blobhoard` is |
+|---|---|
+| [Streaming shuffled data](#streaming) | Faster in most cases; 10-11% slower than WebDataset with 32 workers |
+| [Reading single objects](#random-reads), cold | Close to loose files, mostly faster than the rest; slower for 32 KiB objects |
+| [Reading single objects](#random-reads), cached | Slower for small reads |
+| [Opening a store](#opening-a-store) | 13 ms for 10^8 objects (not compared) |
+| [Filling a store](#filling-a-store) | Slower than all of them |
 
-Every baseline is meant to be what an experienced user would write: its documentation's advice is
-followed, and where that leaves a choice, the options were compared by measurement first (see
-[Tuning](#tuning)). The settings are the fields of the classes in `systems.py`, and every result
-records them. All loaders use PyTorch's default `prefetch_factor` of 2.
+These are results from one workstation with a local NVMe disk, taken in December 2026. A parallel
+file system has different costs, above all for opening files, and **we have not measured one yet**.
 
-```
-uv sync --group benchmarks
-uv run --group benchmarks python benchmarks/run.py --root <directory> --out results.jsonl
-uv run --group benchmarks python benchmarks/report.py results.jsonl
-uv run --group benchmarks python benchmarks/figures.py --out figures results.jsonl
-```
+The datasets are named by their median object size, from `32k` to `128m`. Numbers are medians of 5
+runs (3 for filling a store); the full tables add the range of the runs in brackets. We call a system
+faster only where the ranges do not overlap. [How we measured](#how-we-measured) has the details,
+[Run it yourself](#run-it-yourself) the commands, and [Every number](#every-number) the rest.
 
-See [Running the Benchmark](#running-the-benchmark) for the full procedure.
+## Streaming
 
-## Datasets
+One shuffled pass through a PyTorch `DataLoader` with 8 workers, in MiB/s:
+
+| | `32k` | `256k` | `2m` | `16m` | `128m` |
+|---|---|---|---|---|---|
+| blobhoard | 2154 | 4427 | 4669 | 5988 | 4639 |
+| blobhoard, exact shuffle | 1078 | 2867 | 6102 | 5867 | 5095 |
+| loose files | 1344 | 3082 | 4919 | 5244 | 4672 |
+| WebDataset | 2162 | 2815 | 3161 | 3176 | 2687 |
+| LMDB | 836 | 2649 | 3071 | 3230 | 2796 |
+| SQLite | 856 | 2155 | 3003 | 2856 | 2408 |
+
+![Shuffled streaming against object size, 8 workers](figures/stream-by-size.svg)
+![Shuffled streaming against the number of workers](figures/stream-by-workers.svg)
+
+Over all 13 streaming cases, stored order included, `blobhoard` is faster than WebDataset in 10,
+slower in 2 and not clearly different in 1. It is faster than loose files in 8 and not clearly
+different in 5, and faster than LMDB and SQLite in all 11 cases where they were measured.
+
+**Where WebDataset wins.** With 32 workers it streams 6038 against 5455 MiB/s on `256k`, and 6522
+against 5779 on `2m`. `blobhoard`'s disk requests average about 500 KiB and WebDataset's 128 KiB, and
+smaller requests help: with `read_size=128 << 10` (an option that never changes the items or their
+order) and 8 workers, `2m` streamed at 6175 and 6213 MiB/s against 4265 and 3603 by default, and
+`256k` at 4146 and 4894 against 3619 and 3701 (2 runs each, with other jobs on the machine). Without
+workers they hurt, at about 2100 against 3400 MiB/s on `2m`, so they are not the default.
+
+**Exact shuffle** reads objects one by one, so it suffers when they are small: on `32k` it has half
+the speed of WebDataset and is 20% slower than loose files, and on `256k` without workers it is 41%
+slower than loose files. From `2m` up it is as fast as chunk shuffle or faster.
+
+**Memory** with 8 workers, from `32k` to `128m`, is 7.1, 5.8, 5.2, 5.9 and 4.5 GB, so it does not grow
+with the objects. WebDataset's shuffle buffer holds whole objects and takes 4.6, 3.7, 4.2, 5.7 and
+9.0 GB. With small objects `blobhoard` needs the most of all systems: 22 GB against WebDataset's 15 on
+`256k` with 32 workers. Loose files, LMDB and SQLite use less in every case.
+
+**How far to trust the 8-worker numbers.** `blobhoard`'s runs spread from 3112 to 5882 MiB/s on `256k`
+and from 3499 to 5936 on `2m`. The slow runs cost up to 4 times the CPU time per GiB, in the kernel.
+Loose files show the same on `2m`, WebDataset hardly at all, and smaller reads make it nearly
+vanish. With 32 workers loose files vary too: 4048 and 5346 MiB/s on `2m` with the same settings.
+
+## Random reads
+
+![Random reads against object size](figures/random-by-size.svg)
+
+**Cold**, `blobhoard` is faster than WebDataset in 11 of 12 cases, LMDB in 8 and SQLite in 7. From
+`256k` up, its median latency is 19-39% lower than LMDB's, except on `2m` with 8 readers (6% higher).
+On `32k`, loose files and SQLite are faster: 0.48 and 0.45 ms against 0.69 with 1 reader, and in the
+same order with 8.
+
+**From the page cache**, LMDB is faster in 9 of 12 cases, WebDataset in 6, loose files in 5 and SQLite
+in 4. The gap is widest for small reads: 40 us against 6 (LMDB) and 13 (loose files) on `32k`, and
+17 us against 5 (loose files) for 4 KiB ranges.
+
+**System calls** matter more on a parallel file system, where each open goes to a metadata server.
+`blobhoard` opens each shard once. For 1,000 reads of whole `2m` objects, including opening the store:
+
+| System | All | Most frequent |
+|---|---|---|
+| blobhoard | 3501 | getpid 2004, pread64 1287, close 72, openat 71 |
+| loose files | 7024 | read 2000, fstat 2000, openat 1000, close 1000, lseek 1000 |
+| WebDataset (`wids`) | 2414 | fstat 338, lseek 338, close 337, openat 225, flock 224 |
+| LMDB | 50 | the data is read through a memory map |
+| SQLite | 143477 | pread64 143419 |
+
+## Opening a store
+
+From opening the store to holding its first object, read by key:
+
+| Objects | Cold | Warm |
+|---|---|---|
+| 10^4 | 3.6 ms | 0.6 ms |
+| 10^6 | 4.1 ms | 0.7 ms |
+| 10^8 | 12.6 ms (slowest of 5: 31) | 6.8 ms |
+
+Opening reads the store descriptor, lists `snapshots/` once, and reads one manifest and the headers
+and shard tables of its index files.
+
+## Filling a store
+
+In MiB/s, including the final flush to disk:
+
+| | `256k`, 1 worker | `256k`, 8 | `2m`, 1 | `2m`, 8 |
+|---|---|---|---|---|
+| blobhoard | 625 | 357 | 628 | 636 |
+| loose files | 1237 | 2608 | 1270 | 2913 |
+| WebDataset | 893 | 2359 | 1030 | 2650 |
+| LMDB | 950 | | 1012 | |
+| SQLite | 942 | | 931 | |
+
+`blobhoard` computes a SHA-256 and a CRC-32 of every object; the others compute no checksum of the
+content. Its "8 workers" are `put_many(threads=8)`, more than its documentation advises (1 for small
+objects, 2-4 from about 1 MiB). In a separate run on 10% of the datasets, with other jobs on the
+machine, one thread reached 871 MiB/s on `2m` without the SHA-256 and 1268 without both checksums,
+and 4 threads with both reached 1143.
+
+## How we measured
+
+### The systems
+
+| System | Setup |
+|---|---|
+| `blobhoard` | Defaults; `StreamDataset` with chunk and with exact shuffle, `Store.get`, `Writer.put_many` |
+| Loose files | One file per object, 1000 to a directory; a `Dataset` that opens each file |
+| WebDataset | Uncompressed tar shards in random order, then a shuffle buffer; `wids` over the list of shards for random reads |
+| LMDB | One environment, loaded in key order; a `Dataset` over read-only transactions |
+| SQLite | One database with the objects in a blob column; a `Dataset` that selects by key |
+
+Each is meant to be what an experienced user would write. We followed the advice in its
+documentation, and where that leaves a choice, we measured the options first (see
+[Other settings we tried](#other-settings-we-tried)). The settings are the fields of the classes in
+`systems.py`, and every result records them. All loaders use PyTorch's default `prefetch_factor` of 2.
+
+### The data
 
 Each dataset holds 120 GB. Object sizes follow a log-normal distribution with the same spread
 (standard deviation of log(size) 0.5) and differ only in the median.
@@ -47,7 +153,7 @@ exactly this shape at any scale. The contents come from `tests/synthetic.py`, a 
 structured and text bytes. Every system is fed from one memory-mapped file of the objects' bytes
 (`data.py`), so an ingest measures the system and not the source.
 
-## Method
+### The procedure
 
 - **Cold** runs start with the data out of the page cache and the file system's cached metadata
   dropped (`metadata_cache.py`, which needs root; without it, systems with many files are favoured,
@@ -70,101 +176,16 @@ structured and text bytes. Every system is fed from one memory-mapped file of th
   with a different seed each: 5 runs, 3 for ingest. Tables give the median and, in brackets, the
   range of the runs. We call a system faster only where the ranges do not overlap.
 
-## Results (December 2026)
+### The machine
 
 2 x Intel Xeon Gold 6544Y (64 CPUs), 504 GiB of memory, Linux 6.1, ext4 on one 3.84 TB NVMe SSD,
 Python 3.13.9, PyTorch 2.15 (CPU), webdataset 1.0.2, wids 0.1.11, lmdb 3.0.0 (LMDB 0.9.36), SQLite
 3.51.0, commit 5ad758a of the `dev` branch. All 1,043 measurements succeeded, and no stream was too
-short to measure. The machine is shared; a monitor recorded its load throughout, and a nightly
-backup that overlapped a few runs of `2m` and `128m` (never more than one run of a case) left
-those runs in line with the others.
+short to measure. The machine is shared. A monitor recorded its load throughout; a nightly backup
+overlapped a few runs of `2m` and `128m`, never more than one run of a case, and those runs are in
+line with the others. Compression was not measured.
 
-![Shuffled streaming against object size, 8 workers](figures/stream-by-size.svg)
-![Shuffled streaming against the number of workers](figures/stream-by-workers.svg)
-![Random reads against object size](figures/random-by-size.svg)
-
-### Findings
-
-- **Shuffled streaming is fastest with blobhoard at 8 workers** in most cases (MiB/s):
-
-  | | `32k` | `256k` | `2m` | `16m` | `128m` |
-  |---|---|---|---|---|---|
-  | blobhoard | 2154 | 4427 | 4669 | 5988 | 4639 |
-  | blobhoard, exact shuffle | 1078 | 2867 | 6102 | 5867 | 5095 |
-  | loose files | 1344 | 3082 | 4919 | 5244 | 4672 |
-  | WebDataset | 2162 | 2815 | 3161 | 3176 | 2687 |
-  | LMDB | 836 | 2649 | 3071 | 3230 | 2796 |
-  | SQLite | 856 | 2155 | 3003 | 2856 | 2408 |
-
-  Over all 13 streaming cases, stored order included, blobhoard is faster than WebDataset in 10,
-  slower in 2 and not clearly different in 1. It is faster than loose files in 8 and not clearly
-  different in 5, and faster than LMDB and SQLite in all 11 cases where they were measured.
-- **WebDataset streams faster with 32 workers**: 6038 against 5455 MiB/s on `256k` and 6522 against
-  5779 on `2m`, so blobhoard is 10% and 11% slower. Its disk requests average about 500 KiB against
-  WebDataset's 128 KiB; with `read_size=128 << 10` (an option that never changes the items or their
-  order) and 8 workers, `2m` streamed at 6175 and 6213 MiB/s against 4265 and 3603 by default, and
-  `256k` at 4146 and 4894 against 3619 and 3701 (2 runs each, with other jobs on the machine).
-  Without workers, smaller reads were slower (about 2100 against 3400 MiB/s on `2m`), so they are
-  not the default.
-- **blobhoard's 8-worker streams vary widely**: 3112 to 5882 MiB/s on `256k` and 3499 to 5936 on
-  `2m`. The slow runs cost up to 4 times the CPU time per GiB, in the kernel. Loose files show the
-  same on `2m`, WebDataset hardly at all, and smaller reads make it nearly vanish. Treat these
-  medians as uncertain by that much.
-- **Memory does not grow with object size for blobhoard**: 7.1, 5.8, 5.2, 5.9 and 4.5 GB with 8
-  workers from `32k` to `128m`, against 4.6, 3.7, 4.2, 5.7 and 9.0 GB for WebDataset, whose shuffle
-  buffer holds whole objects. With small objects blobhoard uses the most memory of all systems:
-  22 GB against 15 GB for WebDataset on `256k` with 32 workers. Loose files, LMDB and SQLite use less
-  in every case.
-- **Exact shuffle is slow for small objects**: on `32k` half the speed of WebDataset and 20% slower
-  than loose files; on `256k` without workers 41% slower than loose files. From `2m` up it is as
-  fast as chunk shuffle or faster.
-- **Cold random reads are close to loose files**, and faster than WebDataset in 11 of 12 cases,
-  LMDB in 8 and SQLite in 7. From `256k` up, the median latency is 19-39% lower than LMDB's, except
-  `2m` with 8 readers (6% higher). On `32k`, loose files and SQLite are faster: 0.48 and 0.45 ms
-  against 0.69 with 1 reader, in the same order with 8.
-- **Warm random reads of small objects are slower**: LMDB is faster in 9 of 12 cases, WebDataset in 6,
-  loose files in 5 and SQLite in 4. The gap is largest for small reads: 40 us against 6 (LMDB) and
-  13 (loose files) on `32k`, and 17 us against 5 (loose files) for 4 KiB ranges.
-- **Opening a store does not grow with its size**. From opening the store to its first object, read
-  by key:
-
-  | Objects | Cold | Warm |
-  |---|---|---|
-  | 10^4 | 3.6 ms | 0.6 ms |
-  | 10^6 | 4.1 ms | 0.7 ms |
-  | 10^8 | 12.6 ms (slowest of 5: 31) | 6.8 ms |
-
-  Opening reads the store descriptor, lists `snapshots/` once, and reads one manifest and the headers
-  and shard tables of its index files.
-- **blobhoard opens each shard once**. System calls of 1,000 random reads of whole `2m` objects,
-  including opening the store:
-
-  | System | All | Most frequent |
-  |---|---|---|
-  | blobhoard | 3501 | getpid 2004, pread64 1287, close 72, openat 71 |
-  | loose files | 7024 | read 2000, fstat 2000, openat 1000, close 1000, lseek 1000 |
-  | WebDataset (`wids`) | 2414 | fstat 338, lseek 338, close 337, openat 225, flock 224 |
-  | LMDB | 50 | the data is read through a memory map |
-  | SQLite | 143477 | pread64 143419 |
-
-  On a parallel file system opens are what costs, since each one goes to a metadata server.
-- **Ingest is slower than every other system** (MiB/s, including the final flush):
-
-  | | `256k`, 1 worker | `256k`, 8 | `2m`, 1 | `2m`, 8 |
-  |---|---|---|---|---|
-  | blobhoard | 625 | 357 | 628 | 636 |
-  | loose files | 1237 | 2608 | 1270 | 2913 |
-  | WebDataset | 893 | 2359 | 1030 | 2650 |
-  | LMDB | 950 | | 1012 | |
-  | SQLite | 942 | | 931 | |
-
-  blobhoard computes a SHA-256 and a CRC-32 of every object; the others compute no checksum of the
-  content. Its "8 workers" are `put_many(threads=8)`, more than its documentation advises (1 for
-  small objects, 2-4 from about 1 MiB). In a separate run on 10% of the datasets, with other jobs on
-  the machine, one thread reached 871 MiB/s on `2m` without the SHA-256 and 1268 without both
-  checksums, and 4 threads with both reached 1143.
-
-### Tuning
+### Other settings we tried
 
 Before the final run, a short one compared other settings on `2m` and `256k` with 8 and 32 workers,
 shuffled, two runs each. Nothing was better overall, so the defaults in `systems.py` stayed.
@@ -182,14 +203,42 @@ shuffled, two runs each. Nothing was better overall, so the defaults in `systems
 | SQLite, 64 KiB pages instead of 16 KiB | streams -24% to +5%, random reads -7% to +9% |
 | SQLite, 4 KiB pages | streams -2% to +7%, random reads -8% to +1% |
 
-### Caveats
+## Run it yourself
 
-- These results come from one local NVMe disk. A parallel file system has different costs,
-  above all for opening files, and has not been measured yet.
-- Runs with 32 workers vary: loose files gave 4048 and 5346 MiB/s on `2m` with the same settings.
-- Compression and partial decompression were not measured.
+The benchmark is the same on every machine: cases, sizes and settings are not adapted to the
+hardware. It needs Linux, `strace`, and about 750 GB of free space on the disk to measure.
 
-### All Numbers
+1. Install the dependencies with `uv sync --group benchmarks`, and check the harness with
+   `(cd benchmarks && uv run --group benchmarks pytest -q .)`.
+2. Choose a directory `<root>` on the disk to measure. As root, in a terminal of its own, start the
+   helper that drops cached metadata, `sudo python3 -I benchmarks/metadata_cache.py serve <root>`
+   (its docstring says exactly what it does), and check it with
+   `python benchmarks/metadata_cache.py check <root>`.
+3. Run a short pass at 1% of the data to see that everything works:
+   `run.py --root <root> --scale 0.01 --warm-up 0 --repetitions 1`.
+4. Commit or stash your changes, since results record the commit and whether the tree was clean.
+   Then `run.py --root <root> --out <file>` measures everything. Started again with the same
+   `--out`, it continues where it stopped.
+5. `report.py <file>` prints the tables, and `figures.py --out <directory> <file>` draws the figures.
+
+If streams are reported as too short (faster than about 6,900 MiB/s), repeat those cases for all
+systems with a shorter warm-up into the same file, for example
+`run.py --root <root> --out <file> --suite stream --dataset 2m --only workers=32 --warm-up 5`; the
+report then uses only the new runs. `run.py --help` lists the other options, such as `--set` to try
+other settings of a system.
+
+| File | Contents |
+|---|---|
+| `run.py` | The cases, and running them |
+| `systems.py` | The five systems behind one interface, with their settings |
+| `data.py` | The datasets |
+| `measure.py` | The machine description, and the cost of a piece of work (time, CPU, disk, memory) |
+| `metadata_cache.py` | The root helper that drops cached file metadata |
+| `synthetic_store.py` | Large stores for the start-up benchmark, in little disk space |
+| `results.py`, `report.py`, `figures.py` | Reading result files, tables and figures |
+| `test_*.py` | Tests of the harness |
+
+## Every number
 
 Streams. MiB/s, CPU seconds per GiB delivered, peak memory of the loader and its workers, seconds to the first object, and bytes read from disk per byte delivered.
 
@@ -592,38 +641,3 @@ Ingest. MiB/s including the final flush, CPU seconds per GiB, peak memory, files
 | `2m`, 8 workers | blobhoard | 636 [632-638] | 6.42 [6.42-6.42] | 15 [15-15] | 35 [35-35] | 1.0011 [1.0011-1.0011] |
 | `2m`, 8 workers | loose files | 2913 [2846-3032] | 0.94 [0.93-0.96] | 4 [4-4] | 10099 [10099-10099] | 1.0009 [1.0009-1.0009] |
 | `2m`, 8 workers | WebDataset | 2650 [2490-2692] | 1.12 [1.12-1.13] | 1326 [1325-1330] | 49 [49-49] | 1.0008 [1.0008-1.0008] |
-
-## Running the Benchmark
-
-The benchmark is the same on every machine: cases, sizes and settings are not adapted to the
-hardware. It needs Linux, `strace`, and about 750 GB of free space on the disk to measure.
-
-1. Install the dependencies with `uv sync --group benchmarks`, and check the harness with
-   `(cd benchmarks && uv run --group benchmarks pytest -q .)`.
-2. Choose a directory `<root>` on the disk to measure. As root, in a terminal of its own, start the
-   helper that drops cached metadata, `sudo python3 -I benchmarks/metadata_cache.py serve <root>`
-   (its docstring says exactly what it does), and check it with
-   `python benchmarks/metadata_cache.py check <root>`.
-3. Run a short pass at 1% of the data to see that everything works:
-   `run.py --root <root> --scale 0.01 --warm-up 0 --repetitions 1`.
-4. Commit or stash your changes, since results record the commit and whether the tree was clean.
-   Then `run.py --root <root> --out <file>` measures everything. Started again with the same
-   `--out`, it continues where it stopped.
-5. `report.py <file>` prints the tables, and `figures.py --out <directory> <file>` draws the figures.
-
-If streams are reported as too short (faster than about 6,900 MiB/s), repeat those cases for all
-systems with a shorter warm-up into the same file, for example
-`run.py --root <root> --out <file> --suite stream --dataset 2m --only workers=32 --warm-up 5`; the
-report then uses only the new runs. `run.py --help` lists the other options, such as `--set` to try
-other settings of a system.
-
-| File | Contents |
-|---|---|
-| `run.py` | The cases, and running them |
-| `systems.py` | The five systems behind one interface, with their settings |
-| `data.py` | The datasets |
-| `measure.py` | The machine description, and the cost of a piece of work (time, CPU, disk, memory) |
-| `metadata_cache.py` | The root helper that drops cached file metadata |
-| `synthetic_store.py` | Large stores for the start-up benchmark, in little disk space |
-| `results.py`, `report.py`, `figures.py` | Reading result files, tables and figures |
-| `test_*.py` | Tests of the harness |

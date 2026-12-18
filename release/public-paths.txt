@@ -21,6 +21,9 @@ uv.lock
 benchmarks/README.md
 benchmarks/data.py
 benchmarks/figures.py
+benchmarks/figures/random-by-size.svg
+benchmarks/figures/stream-by-size.svg
+benchmarks/figures/stream-by-workers.svg
 benchmarks/measure.py
 benchmarks/metadata_cache.py
 benchmarks/pytest.ini

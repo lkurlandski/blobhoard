@@ -335,10 +335,11 @@
     file); README rewritten; `tests/test_docs.py` runs the README's Python examples; a test that a
     range of a compressed object decompresses only its frames (backs the README's claim);
     classifier "3 - Alpha"; allowlist changed (#97). Guard clean, all suites pass.
-  - Restructured both READMEs after the cmpool README (user, 2026-12-17): Features, Performance,
-    Install, Quick Start, reference tables, Common Recipes, Core API, How It Works, Limitations
-    (warning and danger zones). Benchmark README: intro and commands, Results with Findings, Tuning,
-    Caveats, All Numbers. Asked: a generative-AI statement and a citation file, as cmpool has.
+  - Both READMEs rewritten again (user, 2026-12-18): the cmpool README is inspiration only, its format
+    must not be copied. The main README follows a dataset's life (fill, look up, pick a subset, train,
+    maintain), with pitfalls next to the feature they concern; the benchmark README gives the answers
+    per workload first, then the setup, then every number.
+  - Before a release: PyPI does not resolve the README's relative links and figure.
   - Open for the user: publish the raw result file (4 MB, 1.1 MB gzipped) so the figures can be
     rebuilt? Side finding, not pursued: blobhoard makes 2 `getpid` calls per random read (fork checks).
   - The simplified public explanation of how the system works (#23) goes into the README.
