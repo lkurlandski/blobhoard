@@ -106,3 +106,9 @@ holds for the workstation, not here.
   reads its source from memory.
 - To be checked by a trial job first: whether LMDB and SQLite reach a steady speed under the limit (`m7-warmup.py
   <root> 3 2.3`), and whether `open` with 10^8 objects fits in 64 GB.
+- Why not more: what matters is how much of the dataset fits in memory. Real datasets are often several TB; 64 GB for
+  256 GiB stands in for that, with the same ratio as 128 GB for 512 GiB. LMDB read about 4 GiB/s with 16 workers, so it
+  would fill 64 GB in about 16 s, 128 GB in about 32 s, and 256 GB not within the 35 s of a measurement
+  (calculated, not measured). 512 GiB would need about 3.3 TB of storage.
+- Why for all systems: a limit for LMDB and SQLite only would slow only the competitors.
+- Rejected: no limit and a sentence in the README (the speeds would still rise); read-ahead off (LMDB was much slower).
