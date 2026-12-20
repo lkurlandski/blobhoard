@@ -24,13 +24,16 @@ cold; what could distort the results; and what is cleaned up afterwards.
 **Progress (2026-12-18). Continue here:**
 - Steps 1 and 2 are done: `agent/notes/m9-cluster-analysis.md`. The user chose `/scratch`. Python 3.13.
 - Two nodes: all checks of `agent/notes/m9-two-nodes.py` passed on two real nodes (R6 settled for CephFS).
-- The warm-up check was submitted and was expected to start around midnight. The job scripts and logs are in
-  `~/blobhoard-cluster` (outside the repository, because they name the site). Jobs refuse to start if this clone has
-  uncommitted changes.
+- The warm-up check ran (2026-12-20) and did **not** pass: blobhoard ends before the warm-up does, and LMDB and
+  SQLite never reach a steady speed because read-ahead fills the node's memory (last section of
+  `agent/notes/m9-cluster-analysis.md`). The user's idea: limit the
+  memory of the job, for all systems. A trial job with 64 GB checks this (same file, "Limiting the memory").
+- The job scripts and logs are in `~/blobhoard-cluster` (outside the repository, because they name the site). Jobs
+  refuse to start if this clone has uncommitted changes.
 - `agent/notes/m9-with-reference.py` runs the unchanged benchmark and records how busy the shared storage is. The
   user agreed to the idea but has not reviewed the script. Proposed threshold 25%: in 20 reference reads in 5
   minutes the median was 3252 MiB/s and 14.3 ms, the worst 2785 and 15.9, so none was disturbed.
-- **Next:** 1. Show the user the warm-up table (throughput must stop rising before 10 s). 2. Get the script and
+- **Next:** 1. Show the user the result of the trial job and agree on the final setup. 2. Get the script and
   the threshold reviewed. 3. Change `3-benchmark.sh` from `run.py` to
   `PYTHONPATH=benchmarks python agent/notes/m9-with-reference.py run` with the same options. 4. Submit it only
   after the user explicitly approves that job. Expected: 12-16 h plus about 1 h of reference reads (estimates).

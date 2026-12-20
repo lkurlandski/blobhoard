@@ -64,3 +64,45 @@ proportion, deleting the 3.2 million loose files of `32k` takes about 50 minutes
   CI uses 3.12 for the same reason. Use `UV_PYTHON=3.13`.
 - Set `TMPDIR` to a directory on `/scratch`: each run needs several GB, and three at once filled the node's
   32 GB root disk, which other users share.
+
+## Warm-up check (2026-12-20): not passed
+
+32 workers, `2m`, exclusive node, MiB/s in steps of 2 s, means of 3 runs (`m7-warmup.py`):
+
+| | |
+|---|---|
+| blobhoard | 9736 20410 (90% of the dataset arrived within about 6 s) |
+| Loose files | 2019 2888 3066 3182 2952 2771 2753 2706 2806 2715 2594 2520 2513 2704 2914 2539 2926 2614 |
+| WebDataset | 2290 7249 7639 8093 6754 7238 7199 |
+| LMDB | 756 1753 2122 2497 3460 4202 5541 8414 16328 |
+| SQLite | 772 1235 1182 1884 1511 1751 2195 2322 2408 2531 3674 3732 4662 6031 8934 |
+
+**1. blobhoard ends before the warm-up does**, so it gets no number with 32 workers, and a warm-up of 5 s is not
+enough either. With 16 workers it took 9.4 s (below), which is too short as well. WebDataset with 32 workers has
+about 5 s left after the warm-up, the minimum. 8 workers and other datasets: not measured.
+
+**2. LMDB and SQLite never reach a steady speed.** The kernel reads ahead up to 8 MiB around each object, the node
+has 573 GiB of memory, and so the neighbours stay cached until their turn comes. Checked with 16 workers on
+an otherwise idle node, one run each, with the node's received bytes and page cache recorded:
+
+| | Delivered, MiB/s | Received, MiB/s | Page cache grew by |
+|---|---|---|---|
+| LMDB, first steps -> last | 357 -> 9658 | 3669 -> 1814 | 107 GiB in 34 s |
+| LMDB without read-ahead | 241-554 after 3 s, no trend | 392-558 | 19 GiB in 40 s |
+| SQLite, after 3 s -> last | 531 -> 1246 | 1505-1951, no trend | 72 GiB in 40 s |
+
+So their speed in the timed window depends on how much of the dataset has been cached already, and the rule
+"after 10 s" times them when much of it is. With a dataset much larger than memory they would stay
+nearer their early speed (an inference, not measured). "Every system reached its full speed within 4 s" (#84, `run.py`)
+holds for the workstation, not here.
+
+## Limiting the memory (2026-12-20)
+
+- The scheduler enforces `--mem` on the batch nodes: earlier jobs that went over their request ended as
+  `OUT_OF_MEMORY`. The interactive node does not enforce it (a step used 3 GiB of a 1 MB allocation).
+  Page cache counts towards the limit.
+- Proposed for all systems and all runs: an exclusive node with 64 GB. Streams, random reads and system calls at
+  256 GiB (`--scale 2.3`), streams with a warm-up of 5 s; ingest and `open` at the normal scale, because ingest
+  reads its source from memory.
+- To be checked by a trial job first: whether LMDB and SQLite reach a steady speed under the limit (`m7-warmup.py
+  <root> 3 2.3`), and whether `open` with 10^8 objects fits in 64 GB.
