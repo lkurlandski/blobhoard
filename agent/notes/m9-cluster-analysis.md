@@ -112,3 +112,30 @@ holds for the workstation, not here.
   (calculated, not measured). 512 GiB would need about 3.3 TB of storage.
 - Why for all systems: a limit for LMDB and SQLite only would slow only the competitors.
 - Rejected: no limit and a sentence in the README (the speeds would still rise); read-ahead off (LMDB was much slower).
+
+## Trial with 64 GB (2026-12-20, at de374e1): passed
+
+Exclusive node, `--mem=64G`, `2m` at 256 GiB, 32 workers, MiB/s in steps of 2 s, means of 3 runs (`m7-warmup.py <root> 3 2.3`):
+
+| | |
+|---|---|
+| blobhoard | 5198 15186 18030 13809 15565 15998 16632 |
+| Loose files | 1439 2633 2149 2980 2157 2563 2431 2355 2468 2389 2727 2407 2332 2391 2307 2488 2258 2118 2704 2680 |
+| WebDataset | 858 6979 6702 7078 6791 7300 7909 6797 8079 7238 6554 7071 6348 7693 7392 |
+| LMDB | 22 1930 1186 1948 1499 1923 1385 1813 1459 1356 1875 1489 1670 1687 1404 1668 1614 1902 1328 1810 |
+| SQLite | 20 1374 1245 1175 1282 1137 1367 1401 1393 1293 1420 1316 1305 1667 1427 1002 1702 1246 1436 1579 |
+
+- The limit was in force (`memory.max` 64 GiB, reached 2.6 million times), and nothing was killed for lack of memory.
+- **LMDB and SQLite no longer rise.** Mean of the first and second half of 6-34 s: LMDB 1626 and 1630, SQLite 1293 and
+  1406 (+9%, within the scatter of the steps). Without the limit both rose more than sevenfold.
+- **blobhoard is measured for about 9-11 s** after a warm-up of 5 s: 90% of the dataset has arrived after 14-16 s.
+  That is above the minimum of 5 s, but far from 30 s. At 20 GiB/s, its best step without the limit, about 6.5 s
+  would be left (calculated).
+- `open` with 10^8 objects works: 0.22 s cold, 7 ms warm, one run each.
+- Programs should fit for the other datasets too: the highest peak on the workstation was 22.6 GB (blobhoard,
+  `256k`, 32 workers; README, "Every number"). Not measured here.
+- **Not tested under the limit:** timed ingest. Its source (24 GB) and what it writes (24 GB) are both page cache,
+  about 48 GB together, so it should fit (calculated).
+- The log says "1 CPUs", but that is only `nproc`, which obeys `OMP_NUM_THREADS=1`, set by the scheduler's task prolog.
+  The benchmark's own record says 72 CPUs allowed.
+- The whole job took 97 min, most of it generating the source, and storing and deleting five stores of 256 GiB.

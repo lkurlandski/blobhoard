@@ -1,48 +1,35 @@
 # Status
 
-## Resume here (2026-12-20)
+## Resume here (2026-12-21)
 
-**Done:** the cluster analysis, the test suite, the two-node check (`agent/notes/m9-two-nodes.py`, passed on two real
-nodes; R6 settled for CephFS) and the warm-up check, which did **not** pass: blobhoard ends before the warm-up
-does, and LMDB and SQLite never reach a steady speed, because read-ahead fills the node's memory. Numbers and
-reasons: the last two sections of `agent/notes/m9-cluster-analysis.md`. The data is on `/scratch` (user), Python 3.13.
+**Done:** the cluster analysis, the test suite, the two-node check (`agent/notes/m9-two-nodes.py`; R6 settled for
+CephFS), the trial with 64 GB (passed; last section of `agent/notes/m9-cluster-analysis.md`), and #99, accepted by the
+user: 64 GB for all systems and all runs. The public text about the warm-up (README, `WARM_UP`) now says that 4 s
+holds for the workstation. The data is on `/scratch` (user), Python 3.13.
 
-**Waiting for:** the trial job `bh-trial-64g` (1464150), approved by the user and submitted on 2026-12-20, expected
-to start around midnight, limit 3 h. Script and log are in `~/blobhoard-cluster` (outside the repository, because
-the files there name the site). The jobs run the code in this clone and refuse to start if it has uncommitted
-changes, so keep it clean while one is queued.
+The two commands of the final job were rehearsed together at about 1% (interactive node, no memory limit, reference
+of 0.5 GiB, 2 repetitions): 433 measurements in 26 min, no errors, no duplicates; `report.py`, `figures.py` and the
+`report` and `set-aside` of `m9-with-reference.py` work on the common file. Its speeds mean nothing.
+
+**Waiting for:** the final job `bh-benchmark`, approved by the user and submitted on 2026-12-21 (`squeue --me`, or
+`sacct --name=bh-benchmark -S 2026-12-21`). Script, log (`bh-benchmark-<job>.log`) and results (`benchmark.jsonl`,
+`benchmark.jsonl.reference`) are in `~/blobhoard-cluster`, outside the repository, because the files there name the site.
+**Keep this clone clean and its code unchanged until the job has ended:** it refuses to start with uncommitted changes,
+and every measurement loads the code anew. Estimates: 13-17 h for the original sizes including the reference, plus
+several hours for the larger stores; job limit 48 h; about 1.7 TB on `/scratch` at a time.
 
 **Next, in order:**
-1. Read `~/blobhoard-cluster/bh-trial-64g-1464150.log` and check:
-   - Was the limit in force? `memory: max=` must be 68719476736, not `max`.
-   - Did anything run out of memory or come close? `oom_kill` in the `memory:` lines, `FAILED` lines, an error in
-     `trial-open-1464150.jsonl`. `peak` includes page cache, so a peak near 64 GiB alone is not a problem.
-   - Do LMDB and SQLite stop rising? Columns are steps of 2 s; the window is 5 s to 35 s.
-   - Does blobhoard have at least 5 s left after a warm-up of 5 s? The table leaves out the last, incomplete step.
-2. Show the user the table and settle the setup (#99, proposed). Agreed so far: the memory is limited with `--mem`
-   for all systems and all runs. 64 GB or more is decided with these results. If 64 GB is too tight for the
-   programs: 128 GB, with a weaker effect or a larger dataset.
-3. Get `agent/notes/m9-with-reference.py` and its threshold of 25% reviewed by the user, who agreed to the idea only.
-   (20 reference reads in 5 minutes: median 3252 MiB/s and 14.3 ms, worst 2785 and 15.9, so none was disturbed.)
-4. Correct the public text: `benchmarks/README.md` ("The procedure": 10 s, "every system reached full speed within
-   4 s") and the docstring of `WARM_UP` in `benchmarks/run.py`. That is true of the workstation only. With the
-   results, the README states both setups: workstation 120 GB, 10 s, no limit (504 GiB of memory); cluster 256 GiB,
-   5 s, limited memory, because real datasets usually do not fit in memory. Do not compare absolute numbers
-   between the machines.
-5. Update `~/blobhoard-cluster/3-benchmark.sh`, which is still the old version (`run.py`, `--mem=0`): `--exclusive
-   --mem=<limit>`, and two commands with the same output file. `--scale` would also enlarge `open`, and ingest
-   reads its source from memory, so those two keep the normal scale:
-   ```
-   export PYTHONPATH=benchmarks
-   python agent/notes/m9-with-reference.py run --root <root> --out <file> \
-       --suite stream random calls --scale 2.3 --warm-up 5
-   python agent/notes/m9-with-reference.py run --root <root> --out <file> --suite ingest open
-   ```
-   This combination has never been run; try it with a small scale first, including `report.py` and `figures.py`.
-6. Show the user the final script and submit it **only after they explicitly approve that job**. Estimates: about
-   1.7 TB on `/scratch` at a time; 13-17 h for the original sizes including the reference, plus several hours for the
-   larger stores (deleting 7.4 million loose files alone about 2 h); job limit 48 h.
-7. Results into `benchmarks/README.md`, then stop for the user's review.
+1. Read the log: `memory: max=` must be 68719476736; `oom_kill` 0; no `PART FAILED`; no errors in `benchmark.jsonl`.
+   Timed ingest is the one part never tried under the limit. If the job was cut off, the same script continues it
+   (finished measurements are skipped); submitting it again needs the user's approval.
+2. `m9-with-reference.py report <file>`: how many measurements were disturbed (threshold 25%, #100). One disturbed
+   measurement repeats that case and repetition for all systems, so show the user the count before `set-aside` and
+   ask before submitting the repeats. In the rehearsal, whose small reference was noisy, it was 404 of 433.
+3. Streams measured for less than 5 s give no number; blobhoard with 32 workers is expected to have about 9-11 s.
+
+**Then:** results into `benchmarks/README.md`, stating both setups: workstation 120 GB, 10 s, no limit (504 GiB of
+memory); cluster 256 GiB, 5 s, 64 GB, because real datasets usually do not fit in memory. Do not compare absolute
+numbers between the machines. Then stop for the user's review.
 
 **Deadline:** `/scratch` is wiped on 2027-01-05. Afterwards remove the benchmark's directory and environment there.
 Commits on `dev` since b26ddad are not pushed; a push needs the user's approval.

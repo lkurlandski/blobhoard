@@ -62,7 +62,10 @@ from systems import Stored
 from systems import System
 
 WARM_UP = 10.0
-"""Seconds. Every system reached its full speed within 4 s with 32 workers; the rest is margin."""
+"""
+Seconds. On a workstation with a local SSD, every system reached its full speed within 4 s with 32
+workers; the rest is margin. Other storage may need another value (`--warm-up`).
+"""
 MEASURED = 30.0
 END = 0.9
 """Share of the dataset after which a stream is no longer measured."""

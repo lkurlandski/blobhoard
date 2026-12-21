@@ -160,10 +160,10 @@ structured and text bytes. Every system is fed from one memory-mapped file of th
   dropped (`metadata_cache.py`, which needs root; without it, systems with many files are favoured,
   because opening a file then costs no disk access).
 - **Streams** are one shuffled pass through a `DataLoader` with 0, 8, 16 or 32 workers. The first
-  10 s are ignored (every system reached full speed within 4 s with 32 workers); the bytes that
-  arrive are then counted for 30 s, or until 90% of the dataset has arrived, since at the very end a
-  system only hands out what it has read ahead. A stream measured for less than 5 s gives no number.
-  Batches hold 32 objects, or about 64 MiB of large ones.
+  10 s are ignored (on the machine below, every system reached full speed within 4 s with 32
+  workers); the bytes that arrive are then counted for 30 s, or until 90% of the dataset has
+  arrived, since at the very end a system only hands out what it has read ahead. A stream measured
+  for less than 5 s gives no number. Batches hold 32 objects, or about 64 MiB of large ones.
 - **Random reads** are up to 1,000 whole objects per run, never the same object twice when cold, or
   4 KiB at random offsets of `2m`, with 1 and 8 reader processes. The figures show the mean time per
   read, because `wids` scans a shard's headers when it first opens it, which a median hides.
