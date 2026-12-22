@@ -39,8 +39,21 @@ The raw result file is not published. The `zipfile` report is not filed.
 
 **Fourth round of bug hunting: done (2026-12-22), commits e4dc741 and later, not pushed.** Every module and
 public feature; what was checked and found is in `agent/notes/m9-round4.md`. Twelve fixes, one of them data loss
-under unusual conditions. Open for the user: #104 (`Store.path` is now absolute), and the push. The cluster's
+under unusual conditions. #104 (`Store.path` is now absolute) is accepted, the push approved. The cluster's
 clone does not have these fixes and must not get them before its job has ended.
+
+**Next session: a fifth round of bug hunting and analysis (user, 2026-12-22), because the fourth still found
+bugs.** Read `agent/notes/m9-round4.md` first: do not repeat its checks or report what it lists as known.
+Where to look, from what the fourth round showed:
+- Its bugs came from combinations (a new column and stored content, threads and deduplication, a changed
+  directory), not from single features. Its random runs did not cover: `put_many` items without a key,
+  threads with ingest sources and `commit_every` together, `uneven="repeat"` in the `DataLoader`, `MapDataset`,
+  the command line, and damage to two files at once.
+- `benchmarks/` and `release/` were not reviewed, only their tests were run.
+- The random-run scripts were not kept. Consider keeping new ones in `agent/scratch/`.
+
+If the cluster job has ended, its results come first. **After the fifth round:** improve the README and the
+documentation (user).
 
 ## Before that (2026-12-21)
 
