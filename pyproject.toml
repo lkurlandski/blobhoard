@@ -23,6 +23,10 @@ dependencies = [
     "numpy>=2.0",
 ]
 
+[project.urls]
+Documentation = "https://lukekurlandski.com/blobhoard/"
+Repository = "https://github.com/lkurlandski/blobhoard"
+
 [project.optional-dependencies]
 torch = ["torch>=2.4"]
 

@@ -9,7 +9,6 @@ src/
 tests/
 docs/
 README.md
-FORMAT.md
 LICENSE
 CITATION.cff
 pyproject.toml

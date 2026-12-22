@@ -22,7 +22,7 @@ One repository, two branches with **unrelated histories**:
   Never commit to, merge into, or rebase `main` by hand. Details: `agent/release-process.md`.
 
 - Dev-only: `CLAUDE.md`, `.claude/`, `agent/`, `release/`, `.github/workflows/release-guard.yml`.
-- Exported files (src, tests, README, FORMAT, benchmarks, pyproject, CI) must contain **no** mention of AI
+- Exported files (src, tests, README, docs, benchmarks, pyproject, CI) must contain **no** mention of AI
   assistants, agents, prompts, plans, or this file. Write comments, docstrings and docs for
   human maintainers: explain *why* in terms of the code and the problem, never "as discussed"
   or "per the plan".

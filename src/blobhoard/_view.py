@@ -157,7 +157,7 @@ class View:
     def row_bases(self) -> np.ndarray:
         """
         The global row of each index file's first row, plus the total row count at the end
-        (FORMAT.md section 7.1).
+        (format spec, section 7.1).
         """
         if self._bases is None:
             sizes = [len(index) for index in self.indexes]

@@ -31,9 +31,9 @@ failure on Linux and in the guard. The macOS job of that run got no machine from
 the cluster's clone before the job has ended. Later: cluster results into the README's Performance section.
 
 **Other work while the job runs (user, 2026-12-22):** done: PyPI preparation (full URLs in the README, description), the
-generative-AI statement (#101), the documentation site in `docs/` (#102; its text awaits the user's review). The site is not
-online yet: GitHub Pages must be enabled with "GitHub Actions" as the source, then `docs.yml` publishes on a push to
-`main` or when started by hand. Once online, link it from the README and `pyproject.toml`. The raw result file is not
+generative-AI statement (#101), the documentation site (#102, #103; https://lukekurlandski.com/blobhoard/). The README is
+only a front page now; everything else, also the format specification (`docs/format.md`), is in `docs/`. The site is
+published on a push to `main`, or by starting `docs.yml` by hand. The user has not reviewed its text in detail. The raw result file is not
 published. The `zipfile` report is not filed. Next, at some point: another round of bug hunting, polishing and tests
 where needed (replaces "no fourth round" under Milestone 9).
 

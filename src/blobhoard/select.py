@@ -1,14 +1,14 @@
 """
 Selections: reproducible sets of objects of one snapshot.
 
-A selection is a sorted array of global rows (FORMAT.md section 7.1), so it is fixed-width,
+A selection is a sorted array of global rows (format spec, section 7.1), so it is fixed-width,
 memory-mappable and cheap to hand to every rank of a job. An object belongs to a selection made
 by a query if at least one of its records matches; per-object metadata values (for splits by
 column and for materialized columns) come from the smallest such key.
 
 Querying an unindexed column of a large catalog can take minutes, so the intended pattern is
 "select once, stream many times": `save` writes the rows, the objects' digests and chosen
-metadata columns to a file (FORMAT.md section 11), and every job loads that file instead of
+metadata columns to a file (format spec, section 11), and every job loads that file instead of
 querying. Digests make the file outlive its snapshot: `load(..., remap=True)` maps them onto the
 store's current snapshot.
 """
@@ -524,7 +524,7 @@ class Selection:
 
     def save(self, path: str | os.PathLike[str], *, columns: Sequence[str] = ()) -> None:
         """
-        Write the selection to a file (FORMAT.md section 11): its rows, its objects' digests
+        Write the selection to a file (format spec, section 11): its rows, its objects' digests
         and `columns` materialized, so that streams yield them without catalog lookups (for
         example labels). The file is replaced atomically.
 

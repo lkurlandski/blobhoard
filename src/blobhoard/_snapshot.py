@@ -197,7 +197,7 @@ class Column:
 @dataclass(frozen=True, slots=True)
 class Stats:
     """
-    Exact counts recorded in a manifest (FORMAT.md section 4.1): readers use them instead of
+    Exact counts recorded in a manifest (format spec, section 4.1): readers use them instead of
     counting, so writers must keep them exact.
 
     Attributes:
@@ -392,7 +392,7 @@ def _schema(value: object) -> tuple[Column, ...]:
 
 def publish(root: Path, manifest: Manifest) -> None:
     """
-    Publish a manifest as snapshot `manifest.number` (FORMAT.md section 4.3). Every file it
+    Publish a manifest as snapshot `manifest.number` (format spec, section 4.3). Every file it
     names must already be durable.
 
     Raises:

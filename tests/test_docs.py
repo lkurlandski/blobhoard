@@ -42,7 +42,7 @@ def test_examples_run(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     if not page.is_file():
         pytest.skip(f"{name} is not part of this tree")
     blocks = _python_blocks(page.read_text())
-    assert len(blocks) >= 5
+    assert blocks
     _make_input(tmp_path)
     monkeypatch.chdir(tmp_path)
     # NOTE: functions defined by exec cannot be pickled, so the loader's workers must be forked;
