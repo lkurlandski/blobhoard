@@ -42,17 +42,12 @@ public feature; what was checked and found is in `agent/notes/m9-round4.md`. Twe
 under unusual conditions. #104 (`Store.path` is now absolute) is accepted, the push approved. The cluster's
 clone does not have these fixes and must not get them before its job has ended.
 
-**Next session: a fifth round of bug hunting and analysis (user, 2026-12-22), because the fourth still found
-bugs.** Read `agent/notes/m9-round4.md` first: do not repeat its checks or report what it lists as known.
-Where to look, from what the fourth round showed:
-- Its bugs came from combinations (a new column and stored content, threads and deduplication, a changed
-  directory), not from single features. Its random runs did not cover: `put_many` items without a key,
-  threads with ingest sources and `commit_every` together, `uneven="repeat"` in the `DataLoader`, `MapDataset`,
-  the command line, and damage to two files at once.
-- `benchmarks/` and `release/` were not reviewed, only their tests were run.
-- The random-run scripts were not kept. Consider keeping new ones in `agent/scratch/`.
+**Fifth round of bug hunting: done (2026-12-22), not pushed.** Two fixes, `agent/notes/m9-round5.md`: parallel `put_many`
+with items without a key, and `gc` with a retention time of NaN. The cluster's clone must not get them before its job
+has ended. When it has, run `agent/notes/m9-cold-order.py` on the results before using the cold random reads, and
+correct the sentence about them in `benchmarks/README.md` ("Cold reads"); the reason is in the same notes.
 
-If the cluster job has ended, its results come first. **After the fifth round:** improve the README and the
+If the cluster job has ended, its results come first. **Next:** improve the README and the
 documentation (user).
 
 ## Before that (2026-12-21)
