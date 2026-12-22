@@ -322,20 +322,37 @@ def _component(part: str) -> str:
         elif c == "?":
             out.append("[^/]")
         elif c == "[":
-            end = part.find("]", i + 1 if part[i : i + 1] in ("!", "]") else i)
+            negate = part.startswith("!", i)
+            start = i + negate
+            end = part.find("]", start + 1)  # a "]" in the first place is a member of the class
             if end < 0:
                 out.append(re.escape(c))
                 continue
-            body = part[i:end]
+            out.append(_character_class(part[start:end], negate=negate))
             i = end + 1
-            negate = body.startswith("!")
-            if negate:
-                body = body[1:]
-            body = body.replace("\\", "\\\\").replace("^", "\\^")
-            out.append(f"[{'^/' if negate else ''}{body}]")
         else:
             out.append(re.escape(c))
     return "".join(out)
+
+
+def _character_class(body: str, *, negate: bool) -> str:
+    """
+    The regular expression of a glob character class. Like `*` and `?`, it never matches a `/`,
+    and as in a shell, a range that runs backwards has no members.
+    """
+    members = []
+    i = 0
+    while i < len(body):
+        first, last = body[i], body[i]
+        if body.startswith("-", i + 1) and i + 2 < len(body):
+            last = body[i + 2]
+            i += 2
+        i += 1
+        if first <= last:
+            members.append(f"{re.escape(first)}-{re.escape(last)}")
+    if negate:
+        return f"[^/{''.join(members)}]"
+    return f"(?!/)[{''.join(members)}]" if members else "(?!)"
 
 
 ################################################################################
