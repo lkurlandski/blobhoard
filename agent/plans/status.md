@@ -1,6 +1,29 @@
 # Status
 
-## Resume here (2026-12-21)
+## Resume here (2026-12-22)
+
+**The final job 1465493 ran 52 min and did only half its work.** Its first part (stream, random, calls at scale 2.3)
+stopped at once: LMDB's map was full while it stored `32k` (`MDB_MAP_FULL`), so there are no stream, random or calls
+measurements. The second part (ingest, open) finished: 78 measurements, no errors, `oom_kill` 0, `memory.max`
+68719476736 (the limit was reached 510261 times, which is page cache). Disturbed: 9 of 78, 14 to repeat with all
+systems (not set aside yet).
+
+Cause, measured on the node (5% scale): LMDB's page here is 32 KiB (the OS page of 64 KiB, capped by LMDB 0.9), not
+the 4 KiB the map size assumed. `32k` needs 1.38x its payload, `256k` 1.06x, `2m` 1.01x. At scale 2.3, `32k` needs
+about 355 GiB against a map of 314 GiB; `256k` and `2m` would have failed as well. The rehearsal at 1% fitted into the
+1 GiB of slack. Second finding: CephFS does not track sparse files, so LMDB's `allocated_bytes` there is its map size,
+not its use (the lmdb ingest lines of job 1465493 report exactly the old map).
+
+Fix, not committed yet (`benchmarks/systems.py`, `LMDB.ingest`): read LMDB's page size after opening and size the map
+to the exact bound, the pages each value takes plus 64 bytes per object plus 1 GiB. Checked at 5%: all three datasets
+fit, file = use + about 1.2 GiB. ruff, ty (both configs) and the benchmark tests pass. The guard's test step cannot
+run here: the cluster's `uv` is 0.12.5, the project needs >= 0.13.15 (its scan passed).
+
+**Waiting for the user's approval** to commit the fix, set aside the 14 disturbed measurements, and resubmit
+`3-benchmark.sh` (finished measurements are skipped, so it runs part 1 and the repeats). Then continue with
+"Next, in order" below.
+
+## Before that (2026-12-21)
 
 **Done:** the cluster analysis, the test suite, the two-node check (`agent/notes/m9-two-nodes.py`; R6 settled for
 CephFS), the trial with 64 GB (passed; last section of `agent/notes/m9-cluster-analysis.md`), and #99, accepted by the

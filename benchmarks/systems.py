@@ -500,16 +500,22 @@ class Lmdb:
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Values start on a new page with a page header of at most 24 bytes; the rest is B-tree.
-        map_size = source.total_bytes + 2 * 4096 * len(source) + GiB
         with lmdb.open(
             str(path),
-            map_size=map_size,
+            map_size=GiB,
             sync=False,
             meminit=False,
             writemap=self.writemap,
             lib_version=self.engine,
         ) as env:
+            # A large value takes whole pages of its own after a page header of at most 24 bytes,
+            # and a small one at most one page; the B-tree adds little more. The page is LMDB's own
+            # (the OS page, capped by the engine), so pages of 32 or 64 KiB waste far more per
+            # object than 4 KiB ones. The map is sized to this bound and no larger: file systems
+            # that do not track sparse files (CephFS) report the whole map as allocated.
+            page = env.stat()["psize"]
+            pages = int(((source.objects["size"] + 24 + page - 1) // page).sum())
+            env.set_mapsize(pages * page + 64 * len(source) + GiB)
             items = source.items()
             item = next(items, None)
             while item is not None:
