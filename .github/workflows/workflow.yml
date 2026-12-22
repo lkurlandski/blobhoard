@@ -1,7 +1,8 @@
 name: Publish
 
 # Runs when a release tag (vX.Y.Z) is pushed. Uses PyPI trusted publishing, so no API token
-# is stored in the repository; the PyPI project must list this workflow as a trusted publisher.
+# is stored in the repository; the PyPI project must list this workflow as a trusted publisher,
+# by its file name.
 on:
   push:
     tags: ["v*"]

@@ -408,7 +408,7 @@ epoch to get a new order.
 Use `dataset.steps_per_epoch()` when you need the number of steps, for a learning rate schedule for example.
 `len(loader)` can be a few steps short.
 
-On macOS, and on Linux from Python 3.14, PyTorch's workers start as fresh processes that import your code. `decode` then
+From Python 3.14, PyTorch's workers start as fresh processes that import your code. `decode` then
 has to be defined at the top level of a module, not inside another function or in a notebook.
 
 If you want to use a sampler of your own, there is also `MapDataset`. It reads one object per index, which is slower for

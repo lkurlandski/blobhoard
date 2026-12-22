@@ -8,4 +8,4 @@ authors:
     given-names: Luke
 repository-code: "https://github.com/lkurlandski/blobhoard"
 license: BSD-3-Clause
-version: 0.1.0.dev0
+version: 0.1.0

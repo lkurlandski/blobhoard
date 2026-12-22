@@ -24,15 +24,11 @@ jobs:
       - run: uv run --frozen ty check
 
   test:
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
         python: ["3.12", "3.13", "3.14"]
-        include:
-          - os: macos-latest
-            python: "3.13"
     env:
       HYPOTHESIS_PROFILE: ci
     steps:

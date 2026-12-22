@@ -857,8 +857,6 @@ def _announce(fd: int, offsets: list[int], sizes: list[int]) -> None:
     Reads that follow one another otherwise wait for a round trip each, which is slow on network
     file systems.
     """
-    if not hasattr(os, "posix_fadvise"):  # macOS
-        return
     # NOTE: not one hint per range. Linux may cut a hint off at the device's read-ahead size, so a
     # local disk hardly notices one hint for many objects, whereas one for each object made
     # streaming from NVMe about 10% slower. A network file system fetches the whole run.

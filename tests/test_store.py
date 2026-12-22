@@ -122,9 +122,7 @@ def test_create_refuses_an_invalid_schema(
 
 @pytest.mark.parametrize("name", ["a b", "100%41", "a?b#c", "\udcff"])
 def test_a_store_works_at_any_path(tmp_path: Path, name: str):
-    if sys.platform == "darwin" and name == "\udcff":
-        pytest.skip("file names are UTF-8 on macOS")
-    # A path that starts with two slashes is the same as with one (on Linux and macOS).
+    # A path that starts with two slashes is the same as with one.
     root = f"/{tmp_path}/{name}"
     store = blobhoard.create(root)
     for i in range(3):  # the later commits merge catalog files

@@ -31,7 +31,7 @@ pip install blobhoard
 pip install "blobhoard[torch]"    # with the PyTorch datasets
 ```
 
-Requires Python 3.12 or later.
+Requires Linux and Python 3.12 or later.
 
 ## Quick Start
 

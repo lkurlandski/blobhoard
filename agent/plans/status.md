@@ -7,10 +7,12 @@ release, then the benchmarks. Format before documentation is the agent's recomme
 format changes the documentation too; the user left that order open. Bug hunting is finished: no sixth general round.
 Stop for the user's review after each step.
 
-**Start here: step 3, the release setup.** Step 2 is done (#109 to #112): the user went through the documentation in several
+**Start here: step 4, the release.** First push `dev` (needs the user's approval) and wait for CI. Step 3 is done (2026-12-22): version 0.1.0 in `pyproject.toml`,
+`CITATION.cff` and `uv.lock`; all checks, the documentation build and the guard pass. macOS is dropped
+(#113). On GitHub the `pypi` environment exists now (only `v*` tags) and `github-pages` allows `main`. The pending
+publisher on PyPI is confirmed by the user; it names `workflow.yml`, so our `publish.yml` was renamed to that. Step 2 is done (#109 to #112): the user went through the documentation in several
 rounds and had it committed on 2026-12-22. They have not commented on the last version of the guide (longer, on their
-request) or on the benchmark pages, so ask briefly whether anything is left. The user must check the `pypi` environment on
-GitHub and the pending publisher on PyPI. Nothing since 7499c17 is pushed; the public site still shows the old pages.
+request) or on the benchmark pages, so ask briefly whether anything is left. Nothing since 7499c17 is pushed; the public site still shows the old pages.
 The unfinished cluster section of the benchmarks is in `agent/notes/m11-cluster-section.md`; its results go into
 `docs/benchmarks.md` and `docs/benchmark-details.md`. Step 1 is done and approved by the user (2026-12-22): #106 to #108,
 `agent/notes/m11-format-review.md`. The format is 1.0, no longer a draft; `docs/specification.md` section 3.1 has the rules for
@@ -70,7 +72,8 @@ directory and safe, but repeats need `/scratch`. So when job 1467929 has ended (
 briefly, whatever step is under way: errors in the log, number of disturbed measurements, `m9-cold-order.py`. Then ask
 the user whether to submit repeats.
 
-**Pushed:** everything up to 7499c17. Its CI run was still queued at the handoff; the guard and documentation runs passed.
+**Pushed:** everything up to 7499c17. Its CI run failed only because GitHub provided no macOS machine
+("not acquired by Runner"); Linux, lint, build, guard and documentation passed.
 
 ## The cluster job and what was done before (2026-12-22)
 
@@ -576,7 +579,7 @@ whether to publish the raw result file. Milestone 10 is committed; its documents
   "Private" in the brief now means "dev-only, never on main".
 - Type checker: ty (not pyright/mypy). Python >= 3.12. License BSD-3-Clause.
 - `git push` and `release/publish.py` are allowed only after asking the user each time.
-- PyPI trusted publishing via `.github/workflows/publish.yml` on `v*` tags; the pending
+- PyPI trusted publishing via `.github/workflows/workflow.yml` on `v*` tags; the pending
   publisher and the `pypi` environment are configured.
 
 ## Notes for Phase 1 review
