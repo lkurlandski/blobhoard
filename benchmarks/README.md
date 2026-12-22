@@ -219,7 +219,8 @@ hardware. It needs Linux, `strace`, and about 750 GB of free space on the disk t
 4. Commit or stash your changes, since results record the commit and whether the tree was clean.
    Then `run.py --root <root> --out <file>` measures everything. Started again with the same
    `--out`, it continues where it stopped.
-5. `report.py <file>` prints the tables, and `figures.py --out <directory> <file>` draws the figures.
+5. `report.py <file>` prints the tables, and `figures.py --out <directory> <file>` draws the figures
+   (`performance.svg` is the one in the main README, kept in `docs/`).
 
 If streams are reported as too short (faster than about 6,900 MiB/s), repeat those cases for all
 systems with a shorter warm-up into the same file, for example

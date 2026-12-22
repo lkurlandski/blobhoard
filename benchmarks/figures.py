@@ -35,6 +35,14 @@ STYLES = {
     "lmdb": ("#CC79A7", "D", "-"),
     "sqlite": ("#56B4E9", "v", "-"),
 }
+#: The systems in the figure of the front page, by the names used there.
+LABELS = {
+    "blobhoard": "blobhoard",
+    "files": "Raw files",
+    "webdataset": "WebDataset (tar)",
+    "lmdb": "LMDB",
+    "sqlite": "SQLite",
+}
 OUTSIDE: dict[str, Any] = {"frameon": False, "loc": "upper left", "bbox_to_anchor": (1, 1)}
 SIZES = dict(zip(DATASETS, ("32 KiB", "256 KiB", "2 MiB", "16 MiB", "128 MiB"), strict=True))
 
@@ -85,6 +93,44 @@ def _size(line: Line) -> float:
     return DATASETS[line["dataset"]]
 
 
+def _speed(result: Line) -> float:
+    return float(result["mib_per_second"])
+
+
+def _random_speed(result: Line) -> float:
+    seconds = result["operations"] / result["operations_per_second"]
+    return float(result["requested_bytes"] / 2**20 / seconds)
+
+
+def _front_page(lines: list[Line]) -> None:
+    """
+    The two main results as plain bars, for the objects of the middle size.
+    """
+    lines = [line for line in lines if line["dataset"] == "2m" and name_of(line) in LABELS]
+    stream = group(lines, "stream", lambda line: (name_of(line),), order="shuffled", workers=8)
+    random = group(
+        lines, "random", lambda line: (name_of(line),), what="whole", cache="cold", readers=1
+    )
+    _, axes = plt.subplots(1, 2, figsize=(10, 2.9), sharey=True, gridspec_kw={"wspace": 0.12})
+    for ax, groups, speed, title in (
+        (axes[0], stream, _speed, "Shuffled streaming"),
+        (axes[1], random, _random_speed, "Random access"),
+    ):
+        medians = [spread([speed(x["result"]) for x in groups[(name,)]])[0] for name in LABELS]
+        colors = [STYLES["blobhoard"][0] if name == "blobhoard" else "#B8BEC6" for name in LABELS]
+        bars = ax.barh(list(LABELS.values()), medians, color=colors, height=0.68)
+        ax.bar_label(bars, fmt="{:,.0f}", padding=5, fontsize=12, color="#333333")
+        ax.set_title(title, loc="left", fontsize=14, fontweight="bold", color="#222222", pad=24)
+        ax.text(
+            0, 1.04, "MiB/s, higher is better", transform=ax.transAxes, fontsize=11, color="#666666"
+        )
+        ax.set_xlim(0, max(medians) * 1.12)
+        ax.set_xticks([])
+        ax.tick_params(axis="y", length=0, labelsize=12, labelcolor="#333333")
+        ax.spines[:].set_visible(False)
+    axes[0].invert_yaxis()  # shared
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path)
@@ -100,8 +146,7 @@ def main() -> None:
         plt.close()
 
     _, ax = plt.subplots(figsize=(7, 4))
-    speed = lambda r: r["mib_per_second"]  # noqa: E731 - used twice, reads best in place
-    curves(ax, lines, "stream", _size, speed, order="shuffled", workers=8)
+    curves(ax, lines, "stream", _size, _speed, order="shuffled", workers=8)
     _by_size(ax)
     ax.set_ylim(bottom=0)
     ax.set_ylabel("MiB/s")
@@ -117,7 +162,7 @@ def main() -> None:
             chosen,
             "stream",
             lambda line: line["parameters"]["workers"],
-            speed,
+            _speed,
             order="shuffled",
         )
         ax.set_xticks([0, 8, 16, 32])
@@ -148,6 +193,9 @@ def main() -> None:
         ax.set_ylabel("Mean time per read (ms)")
     grid[0, 1].legend(**OUTSIDE)
     save("random-by-size")
+
+    _front_page(lines)
+    save("performance")
 
     _, ax = plt.subplots(figsize=(6, 4))
     for cache, style in (("cold", "-"), ("warm", "--")):

@@ -14,6 +14,11 @@ back, with its two references in the introduction, when the results are in. Step
 versions. Change its text in step 2 only for clarity, not its rules. `tests/data/format-1.0.zip` is never regenerated.
 The cluster's clone must not get these changes before its job has ended. Not pushed: c4b50e0 and the commits after it.
 
+**README figure (user, 2026-12-22):** `docs/performance.svg`, drawn by `benchmarks/figures.py`: plain bars at 2 MiB, both
+panels in MiB/s (#111). Look at it again with the cluster results: the user would like a comparison that shows the
+advantage over raw files, if the results support one. Proposal then: 8 processes in both panels (random access now uses 1).
+On the workstation raw files lead random access by median up to 16 MiB; blobhoard clearly leads streaming at 32 and 256 KiB.
+
 **Step 1: review the on-disk format.** After 0.1.0 people have data in it, so this is the last cheap moment to change it.
 - Input: `docs/format.md` (13 sections), `agent/design/design.md`, the format decisions in `agent/decisions.md`.
 - Compare every statement with the code, in both directions: does the code write exactly this, does the reader check it,

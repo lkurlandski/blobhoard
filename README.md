@@ -18,24 +18,10 @@ object at a time.
 
 ## Performance
 
-Median object sizes are across the top. Each system holds the same 120 GB on a local NVMe disk, and
-nothing is cached beforehand.
+![Bar charts of streaming and random access speed for blobhoard, raw files, WebDataset, LMDB and SQLite](https://raw.githubusercontent.com/lkurlandski/blobhoard/main/docs/performance.svg)
 
-| Shuffled streaming, 8 workers (MiB/s, higher is better) | 32 KiB | 2 MiB | 128 MiB |
-|---|---|---|---|
-| `blobhoard` | 2154 | 4669 | 4639 |
-| Raw files | 1344 | 4919 | 4672 |
-| Tar archives (WebDataset) | 2162 | 3161 | 2687 |
-| LMDB | 836 | 3071 | 2796 |
-| SQLite | 856 | 3003 | 2408 |
-
-| Reading one object (mean ms, lower is better) | 32 KiB | 2 MiB | 128 MiB |
-|---|---|---|---|
-| `blobhoard` | 0.69 | 3.1 | 109 |
-| Raw files | 0.48 | 2.6 | 120 |
-| Tar archives (WebDataset) | 654 | 20 | 127 |
-| LMDB | 0.67 | 4.5 | 128 |
-| SQLite | 0.45 | 4.6 | 162 |
+Measured on 120 GB of objects of about 2 MiB, on a local NVMe disk with nothing cached beforehand. Streams
+use 8 workers, random access a single process.
 
 Writes are slower than with any of these, partly because `blobhoard` checksums every object. Raw files
 and LMDB are faster for small objects that are already cached, and WebDataset streams about 10%
