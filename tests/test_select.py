@@ -385,6 +385,19 @@ def test_sample_counts_fractions_and_nesting(store: Store):
             sel.sample(bad)
 
 
+def test_numpy_numbers_give_the_same_selections_as_python_numbers(store: Store, tmp_path: Path):
+    # Counts and shares are often computed with NumPy, and the spec must still be saved.
+    sample = store.all().sample(int(np.int64(50)), seed=1)
+    same = store.all().sample(np.int64(50), seed=np.int64(1))  # ty: ignore[invalid-argument-type] - any integer works
+    assert list(same) == list(sample)
+    assert same.spec() == sample.spec()
+    shares = np.array([0.25, 0.75], dtype=np.float32)
+    parts = same.split({"a": shares[0], "b": shares[1]}, seed=np.int64(1))  # ty: ignore[invalid-argument-type] - as above
+    assert list(parts["a"]) == list(sample.split({"a": 0.25, "b": 0.75}, seed=1)["a"])
+    parts["a"].save(tmp_path / "a.sel")
+    assert list(Selection.load(store, tmp_path / "a.sel")) == list(parts["a"])
+
+
 ################################################################################
 # Saved selections
 ################################################################################
@@ -449,6 +462,13 @@ def test_load_refuses_another_store_or_snapshot(store: Store, tmp_path: Path):
         Selection.load(store, path)
     old = blobhoard.open(store.path, snapshot=2)
     assert len(Selection.load(old, path)) == 50
+
+
+def test_load_refuses_an_unknown_way_to_treat_missing_objects(store: Store, tmp_path: Path):
+    path = tmp_path / "sel.zip"
+    store.all().save(path)
+    with pytest.raises(ValueError, match="missing must be"):
+        Selection.load(store, path, missing="ignore")  # ty: ignore[invalid-argument-type] - the error under test
 
 
 def test_remap_follows_objects_to_a_new_snapshot(store: Store, tmp_path: Path):

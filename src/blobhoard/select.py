@@ -370,10 +370,13 @@ class Selection:
         Raises:
             ValueError: Invalid fractions or `by`.
         """
+        # Python numbers, also if NumPy's are given: the spec must be serializable.
+        seed = operator.index(seed)
+        fractions = {name: float(share) for name, share in fractions.items()}
         names = list(fractions)
-        shares = np.array([float(fractions[n]) for n in names])
+        shares = np.array(list(fractions.values()))
         if not names or (shares <= 0).any() or not math.isclose(shares.sum(), 1.0, abs_tol=1e-9):
-            raise ValueError(f"fractions must be positive and sum to 1, got {dict(fractions)}.")
+            raise ValueError(f"fractions must be positive and sum to 1, got {fractions}.")
         key = _random.derive_key("split", seed, by)
         scores = _random.uniform(self._hash_values(by), key)
         bounds = np.cumsum(shares)
@@ -381,7 +384,7 @@ class Selection:
         part = np.searchsorted(bounds, scores, side="right")
         out = {}
         for i, name in enumerate(names):
-            step = {"op": "split", "fractions": dict(fractions), "seed": seed, "by": by}
+            step = {"op": "split", "fractions": fractions, "seed": seed, "by": by}
             out[name] = self._derived(np.flatnonzero(part == i), {**step, "part": name})
         return out
 
@@ -397,12 +400,15 @@ class Selection:
             ValueError: `n` is negative, larger than the selection, or not a valid fraction.
         """
         size = len(self)
+        # Python numbers, also if NumPy's are given: the spec must be serializable.
+        seed = operator.index(seed)
+        n = float(n) if isinstance(n, float) else operator.index(n)
         if isinstance(n, float):
             if not 0.0 < n <= 1.0:
                 raise ValueError(f"A fraction must be in (0, 1], got {n}.")
             count = round(n * size)
         else:
-            count = operator.index(n)
+            count = n
         if not 0 <= count <= size:
             raise ValueError(f"Cannot sample {count} objects from a selection of {size}.")
         scores = _random.uniform(self._hash_values("digest"), _random.derive_key("sample", seed))
@@ -590,6 +596,8 @@ class Selection:
                 `remap`, or (with `missing="error"`) objects are gone.
             FormatError: The file is not a valid saved selection.
         """
+        if missing not in ("error", "drop"):
+            raise ValueError(f"missing must be 'error' or 'drop', got {missing!r}.")
         path = Path(path)
         saved_file = _read_file(path)
         arrays = saved_file.arrays
