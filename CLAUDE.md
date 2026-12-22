@@ -26,6 +26,8 @@ One repository, two branches with **unrelated histories**:
   assistants, agents, prompts, plans, or this file. Write comments, docstrings and docs for
   human maintainers: explain *why* in terms of the code and the problem, never "as discussed"
   or "per the plan".
+  One exception, wanted by the user: the README's section "Use of Generative AI" (#101). Keep its
+  wording; change it only when the user asks.
 - A PostToolUse hook scans exported files after each edit; fix findings immediately.
 - Never add a path to `public-paths.txt` or an `[[allow]]` entry to `release/guard.toml`
   without asking. `git push` and `release/publish.py` always need the user's explicit

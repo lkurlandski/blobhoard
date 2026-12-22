@@ -1,7 +1,7 @@
 [project]
 name = "blobhoard"
 version = "0.1.0.dev0"
-description = "A sharded, content-addressed store for large binary objects on parallel filesystems."
+description = "A fast and convenient storage system for machine learning on large, heterogeneous objects."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "BSD-3-Clause"

@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use blobhoard in your work, please cite it as below."
 type: software
 title: blobhoard
-abstract: "A sharded, content-addressed store for large binary objects on parallel filesystems."
+abstract: "A fast and convenient storage system for machine learning on large, heterogeneous objects."
 authors:
   - family-names: Kurlandski
     given-names: Luke

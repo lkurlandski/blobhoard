@@ -46,7 +46,8 @@ have not published results for a shared filesystem yet.
 - Small objects that are already in memory are read faster by raw files and LMDB.
 - With 32 workers, WebDataset streamed 10-11% faster.
 
-The [benchmarks](benchmarks/README.md) describe the method and list every result.
+The [benchmarks](https://github.com/lkurlandski/blobhoard/blob/main/benchmarks/README.md) describe the method and
+list every result.
 
 ## Install
 
@@ -108,8 +109,9 @@ numbers = [snapshot.number for snapshot in store.snapshots()]
 earlier = blobhoard.open("hoard", snapshot=numbers[0])
 ```
 
-Objects are kept in ordinary ZIP files, and [FORMAT.md](FORMAT.md) specifies the whole layout, so
-your data stays readable without `blobhoard`.
+Objects are kept in ordinary ZIP files, and
+[FORMAT.md](https://github.com/lkurlandski/blobhoard/blob/main/FORMAT.md) specifies the whole layout,
+so your data stays readable without `blobhoard`.
 
 ## Writing
 
@@ -280,3 +282,8 @@ blobhoard gc hoard
 `blobhoard create` and `blobhoard ingest` make and fill a store. Ingesting files from the shell does
 not set metadata; use Python for that, as in the Quick Start. `blobhoard COMMAND --help` explains
 every option.
+
+## Use of Generative AI
+
+Generative AI was used extensively in developing `blobhoard`, including its design, code, tests and
+documentation. The author directed the work and is responsible for the result.
