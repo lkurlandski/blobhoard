@@ -33,9 +33,15 @@ the cluster's clone before the job has ended. Later: cluster results into the RE
 **Other work while the job runs (user, 2026-12-22):** done: PyPI preparation (full URLs in the README, description), the
 generative-AI statement (#101), the documentation site (#102, #103; https://lukekurlandski.com/blobhoard/). The README is
 only a front page now; everything else, also the format specification (`docs/format.md`), is in `docs/`. The site is
-published on a push to `main`, or by starting `docs.yml` by hand. The user has not reviewed its text in detail. The raw result file is not
-published. The `zipfile` report is not filed. Next, at some point: another round of bug hunting, polishing and tests
-where needed (replaces "no fourth round" under Milestone 9).
+published on a push to `main`, or by starting `docs.yml` by hand, not on pushes to `dev`. Before the first release, allow
+`main` in the `github-pages` environment (it allows only `dev`). The user has not reviewed the site's text in detail.
+The raw result file is not published. The `zipfile` report is not filed.
+
+**Next session: a fourth round of bug hunting, code polishing and tests where needed (user, 2026-12-22; replaces "no
+fourth round" under Milestone 9).** The search must be exhaustive: cover every module and every public feature
+systematically, not only a weak point identified beforehand. The earlier rounds, what they found, and what is known and
+deliberately not changed are listed under Milestone 9; do not report those again. Fix real bugs with a test each. If the
+cluster job has ended, its results come first (see above).
 
 ## Before that (2026-12-21)
 
