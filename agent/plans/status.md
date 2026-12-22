@@ -14,14 +14,16 @@ about 355 GiB against a map of 314 GiB; `256k` and `2m` would have failed as wel
 1 GiB of slack. Second finding: CephFS does not track sparse files, so LMDB's `allocated_bytes` there is its map size,
 not its use (the lmdb ingest lines of job 1465493 report exactly the old map).
 
-Fix, not committed yet (`benchmarks/systems.py`, `LMDB.ingest`): read LMDB's page size after opening and size the map
-to the exact bound, the pages each value takes plus 64 bytes per object plus 1 GiB. Checked at 5%: all three datasets
+Fix in b0e5e32 (`benchmarks/systems.py`, `LMDB.ingest`): read LMDB's page size after opening and size the map to
+the exact bound, the pages each value takes plus 64 bytes per object plus 1 GiB. Checked at 5%: all three datasets
 fit, file = use + about 1.2 GiB. ruff, ty (both configs) and the benchmark tests pass. The guard's test step cannot
 run here: the cluster's `uv` is 0.12.5, the project needs >= 0.13.15 (its scan passed).
 
-**Waiting for the user's approval** to commit the fix, set aside the 14 disturbed measurements, and resubmit
-`3-benchmark.sh` (finished measurements are skipped, so it runs part 1 and the repeats). Then continue with
-"Next, in order" below.
+**Waiting for:** job 1467929 (`3-benchmark.sh` again, approved by the user on 2026-12-22): part 1 in full, plus the
+14 disturbed ingest measurements, which were set aside (`benchmark.jsonl.set-aside`; the file before that is
+`benchmark.jsonl.before-set-aside`). Finished measurements are skipped. Its log is `bh-benchmark-1467929.log`. The
+lmdb ingest lines kept from 1465493 report the old map as `allocated_bytes`; say so in the results, or use
+`disk_write_bytes`. Keep this clone clean until the job has ended. Then continue with "Next, in order" below.
 
 ## Before that (2026-12-21)
 
