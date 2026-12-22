@@ -20,13 +20,9 @@ object at a time.
 
 ![Bar charts of streaming and random access speed for blobhoard, raw files, WebDataset, LMDB and SQLite](https://raw.githubusercontent.com/lkurlandski/blobhoard/main/docs/performance.svg)
 
-Measured on 120 GB of objects of about 2 MiB, on a local NVMe disk with nothing cached beforehand. Streams
-use 8 workers, random access a single process.
-
-Writes are slower than with any of these, partly because `blobhoard` checksums every object. Raw files
-and LMDB are faster for small objects that are already cached, and WebDataset streams about 10%
-faster with 32 workers. The
-[benchmarks](https://github.com/lkurlandski/blobhoard/blob/main/benchmarks/README.md) have the details.
+Throughput for 2 MiB objects on a local NVMe disk. The
+[benchmarks](https://github.com/lkurlandski/blobhoard/blob/main/benchmarks/README.md) cover other sizes, cached
+reads and writes, including the cases where `blobhoard` is slower.
 
 ## Install
 
