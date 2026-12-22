@@ -186,6 +186,19 @@ def test_optimize_rewrites_only_shards_with_enough_dead_bytes(store: Store):
     _check(store, model)
 
 
+@pytest.mark.parametrize("alignment", [1, 16, 4096, 32768])
+@pytest.mark.parametrize("sizes", [[0], [10], [100, 3990], [4096] * 5, [1, 40_000, 7]])
+def test_optimize_leaves_small_shards_without_dead_bytes_alone(
+    store: Store, alignment: int, sizes: list[int]
+):
+    with store.writer(alignment=alignment, expected_bytes=1) as w:
+        for i, size in enumerate(sizes):
+            w.put(bytes([i]) * size, key=f"k{i}")
+        first = w.optimize(min_dead_fraction=0.02)
+        assert first == 2
+        assert w.optimize(min_dead_fraction=0.02) == first
+
+
 def test_optimize_combines_undersized_shards(store: Store):
     for i in range(6):
         with store.writer(expected_bytes=1) as w:

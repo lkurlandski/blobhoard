@@ -172,20 +172,27 @@ class _Shard:
         return 1 - self.rewritten_size / self.file_size if self.file_size else 0.0
 
 
-def _entry_footprint(locations: np.ndarray) -> np.ndarray:
+def _rewritten_size(locations: np.ndarray) -> int:
     """
-    Bytes each entry would take in a rewritten shard: header, data and padding to the next
-    aligned data offset, plus its central directory record.
+    The size of a shard holding just the entries at `locations`, in this order.
 
-    The shard's alignment is not in the index; the largest power of two dividing every data
-    offset (at most 32 KiB) is used. Since data offsets are aligned, the distance from one
-    entry's data to the next is the header plus data rounded up to the alignment.
+    Every part is counted, because `optimize` would rewrite a small shard without dead bytes every
+    time if it seemed to shrink. The shard's alignment is not in the index; the largest power of
+    two dividing every data offset (at most 32 KiB) is used. That gives the same distances between
+    entries; only the descriptor, which spells the number out, can differ by a few bytes.
     """
-    offsets = locations["data_offset"].astype(np.uint64)
-    combined = int(np.bitwise_or.reduce(offsets)) if len(offsets) else 0
-    alignment = min(combined & -combined, _zip.MAX_ALIGNMENT) if combined else _zip.MAX_ALIGNMENT
-    stored = locations["stored_size"].astype(np.int64) + _zip.LOCAL_HEADER_BASE
-    return -(-stored // alignment) * alignment + _zip.CENTRAL_RECORD_SIZE
+    if not len(locations):
+        return 0
+    combined = int(np.bitwise_or.reduce(locations["data_offset"].astype(np.uint64)))
+    # (No valid offset is 0; a damaged one is reported when its shard is read.)
+    alignment = min(combined & -combined or _zip.MAX_ALIGNMENT, _zip.MAX_ALIGNMENT)
+    stored = locations["stored_size"].astype(np.int64)
+    # Data offsets are aligned, so the distance from one to the next is the data and the next
+    # header, rounded up to the alignment.
+    distances = -(-(stored[:-1] + _zip.LOCAL_HEADER_BASE) // alignment) * alignment
+    entries = _zip.data_offset(0, alignment) + int(distances.sum()) + int(stored[-1])
+    directory = len(locations) * _zip.CENTRAL_RECORD_SIZE
+    return entries + directory + _zip.END_RECORDS_BASE + len(_zip.descriptor(alignment))
 
 
 def _survey(view: View, deleted_rows: Sequence[np.ndarray]) -> list[_Shard]:
@@ -202,7 +209,7 @@ def _survey(view: View, deleted_rows: Sequence[np.ndarray]) -> list[_Shard]:
             dead = np.zeros(shard.rows, dtype=bool)
             dead[rows[lo:hi] - a] = True
             live = loc[~dead]
-            size = int(_entry_footprint(live).sum()) + _zip.END_RECORDS_BASE if len(live) else 0
+            size = _rewritten_size(live)
             shards.append(_Shard(position, number, shard.path, shard.file_size, len(live), size))
     return shards
 
