@@ -1,6 +1,58 @@
 # Status
 
-## Resume here (2026-12-22)
+## Resume here: the way to 0.1.0 (handoff of 2026-12-22)
+
+The user decided (#105): 0.1.0 does not wait for the cluster results. The format and the documentation come first, then the
+release, then the benchmarks. Format before documentation is the agent's recommendation, because a change of the
+format changes the documentation too; the user left that order open. Bug hunting is finished: no sixth general round.
+Stop for the user's review after each step.
+
+**Step 1: review the on-disk format.** After 0.1.0 people have data in it, so this is the last cheap moment to change it.
+- Input: `docs/format.md` (13 sections), `agent/design/design.md`, the format decisions in `agent/decisions.md`.
+- Compare every statement with the code, in both directions: does the code write exactly this, does the reader check it,
+  is anything the code relies on missing from the text? Modules: `_zip`, `_zstd`, `_shard`, `_index`, `_catalog`,
+  `_snapshot`, `select` (saved selections).
+- Best test of the text: a small reader written only from `docs/format.md`, without importing `blobhoard`, run on stores
+  with every feature (compressed, several commits, deletions, added columns, optimized, selections).
+- Then ask what we would regret: how a later version adds something (section 3.1; versions are in the store descriptor,
+  manifests, shard descriptor, catalogs and selections; do index files need more?), what an old reader does with
+  unknown fields or a newer minor version, fields without a use, limits, alignment, checksums, names of files.
+- Settled decisions are not reopened without a concrete problem.
+- Deliverable: a list of findings, each with background, options, trade-offs and a recommendation, for the user to
+  decide. Changes to the format need their approval. After that remove "draft" (`docs/format.md`, title and status;
+  `docs/limitations.md`, first list), worded for the release.
+
+**Step 2: review the README and the documentation in detail.** The user finds them "a tad messy" and has not reviewed the
+site's text in detail.
+- Files: `README.md` (614 words), `docs/guide.md` (1890), `how-it-works.md`, `limitations.md`, `api.md` and the docstrings
+  behind it, `index.md`, `benchmarks/README.md` (7783).
+- First an analysis (order, repetition, gaps, wrong or untested claims, what a new user needs first), agreed with the user;
+  then rewrite section by section. The README's opening line and shape are the user's; "Use of Generative AI" is not
+  touched (#101). Only measured claims (#73).
+- `benchmarks/README.md` contains the unfinished section "On a parallel file system" (pending results). It must not be
+  released like that. Proposal: take it out of the file and keep it in `agent/notes/` until the results are in. The
+  README's sentence that no results for a shared file system are published yet stays true.
+
+**Step 3: release setup.**
+- GitHub: earlier notes say the `pypi` environment is configured, but on 2026-12-22 the API listed only `github-pages`.
+  The user must check it, and the pending publisher on PyPI (not visible to us). No project `blobhoard` on PyPI yet.
+- Allow `main` in the `github-pages` environment (only `dev` is allowed).
+- `version` 0.1.0 in `pyproject.toml` and `CITATION.cff`, then `uv lock`. The classifier "3 - Alpha" can stay.
+
+**Step 4: release** (`agent/release-process.md`): guard, `release/publish.py --version 0.1.0`, review of `main`, push with the
+tag, which uploads to PyPI. `publish.py` and the push need the user's approval. Then make `main` the default branch, and
+check the site and an installation from PyPI.
+
+**Step 5: the benchmarks**, at least another week of work (user). See the next section.
+
+**A deadline that does not wait for step 5:** `/scratch` on the cluster is wiped on 2027-01-05. The results are in the home
+directory and safe, but repeats need `/scratch`. So when job 1467929 has ended (limit 48 h, so by 2026-12-24), look at it
+briefly, whatever step is under way: errors in the log, number of disturbed measurements, `m9-cold-order.py`. Then ask
+the user whether to submit repeats.
+
+**Pushed:** everything up to 7499c17. Its CI run was still queued at the handoff; the guard and documentation runs passed.
+
+## The cluster job and what was done before (2026-12-22)
 
 **The final job 1465493 ran 52 min and did only half its work.** Its first part (stream, random, calls at scale 2.3)
 stopped at once: LMDB's map was full while it stored `32k` (`MDB_MAP_FULL`), so there are no stream, random or calls
@@ -37,18 +89,15 @@ published on a push to `main`, or by starting `docs.yml` by hand, not on pushes 
 `main` in the `github-pages` environment (it allows only `dev`). The user has not reviewed the site's text in detail.
 The raw result file is not published. The `zipfile` report is not filed.
 
-**Fourth round of bug hunting: done (2026-12-22), commits e4dc741 and later, not pushed.** Every module and
+**Fourth round of bug hunting: done (2026-12-22), commits e4dc741 and later, pushed.** Every module and
 public feature; what was checked and found is in `agent/notes/m9-round4.md`. Twelve fixes, one of them data loss
 under unusual conditions. #104 (`Store.path` is now absolute) is accepted, the push approved. The cluster's
 clone does not have these fixes and must not get them before its job has ended.
 
-**Fifth round of bug hunting: done (2026-12-22), not pushed.** Two fixes, `agent/notes/m9-round5.md`: parallel `put_many`
+**Fifth round of bug hunting: done (2026-12-22), pushed.** Two fixes, `agent/notes/m9-round5.md`: parallel `put_many`
 with items without a key, and `gc` with a retention time of NaN. The cluster's clone must not get them before its job
 has ended. When it has, run `agent/notes/m9-cold-order.py` on the results before using the cold random reads, and
 correct the sentence about them in `benchmarks/README.md` ("Cold reads"); the reason is in the same notes.
-
-If the cluster job has ended, its results come first. **Next:** improve the README and the
-documentation (user).
 
 ## Before that (2026-12-21)
 
@@ -105,7 +154,7 @@ submitting the real experiments. The plan says: where the data goes and why; the
 memory, exclusive or not, time limit, expected duration); the exact commands; how cold reads are made
 cold; what could distort the results; and what is cleaned up afterwards.
 
-(Progress and what to do next: "Resume here" at the top.)
+(Progress: "The cluster job and what was done before"; what to do next: "Resume here".)
 
 Rules that still hold:
 - Nothing intense on the head node, including the test suite. Any job submitted from the session (also
