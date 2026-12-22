@@ -1,5 +1,6 @@
 """
-Tests for the documentation: the Python examples of each page run, in order, as one program.
+Tests for the documentation: the Python examples of each page run, in order, as one program, and
+so do the shell commands of the guide.
 """
 
 from __future__ import annotations
@@ -7,15 +8,18 @@ from __future__ import annotations
 import multiprocessing
 import random
 import re
+import shlex
 from pathlib import Path
 
 import pytest
 
+from blobhoard import cli
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _python_blocks(text: str) -> list[str]:
-    pattern = re.compile(r"^```python\n(.*?)^```$", flags=re.MULTILINE | re.DOTALL)
+def _blocks(text: str, language: str) -> list[str]:
+    pattern = re.compile(rf"^```{language}\n(.*?)^```$", flags=re.MULTILINE | re.DOTALL)
     return [match.group(1) for match in pattern.finditer(text)]
 
 
@@ -41,7 +45,7 @@ def test_examples_run(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     page = ROOT / name
     if not page.is_file():
         pytest.skip(f"{name} is not part of this tree")
-    blocks = _python_blocks(page.read_text())
+    blocks = _blocks(page.read_text(), "python")
     assert blocks
     _make_input(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -55,3 +59,18 @@ def test_examples_run(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             exec(compile(block, str(page), "exec"), namespace)
     finally:
         multiprocessing.set_start_method(previous, force=True)
+
+
+def test_shell_commands_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    page = ROOT / "docs/guide.md"
+    if not page.is_file():
+        pytest.skip("docs/guide.md is not part of this tree")
+    commands = [line for block in _blocks(page.read_text(), "sh") for line in block.splitlines()]
+    assert commands
+    _make_input(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    for command in commands:
+        program, *arguments = shlex.split(command)
+        assert program == "blobhoard"
+        assert cli.main(arguments) == 0, command
+    assert (tmp_path / "piece.bin").stat().st_size == 64 << 10

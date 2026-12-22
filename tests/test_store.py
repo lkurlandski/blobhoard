@@ -987,6 +987,21 @@ def test_placement_is_random_and_reproducible(tmp_path: Path):
     assert first != _placement(tmp_path / "c", seed=6)
 
 
+def test_no_more_shards_are_open_than_a_commit_can_fill(store: Store):
+    size = 100_000
+    with store.writer(
+        seed=0,
+        alignment=1,
+        shard_size=size,
+        expected_bytes=100 * size,
+        commit_every=4 * size,
+    ) as w:
+        for i in range(400):
+            w.put(b"%04d" % i * 250, key=str(i))
+    # One commit of 4 shards' worth of data: with 100 shards open, nearly all 100 would be used.
+    assert len(_files(store, "shards")) <= 8
+
+
 def test_full_shards_are_closed_and_a_new_one_started(store: Store):
     with store.writer(expected_bytes=1, shard_size=len(TEXT)) as w:
         for i in range(3):

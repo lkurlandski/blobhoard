@@ -7,7 +7,9 @@ release, then the benchmarks. Format before documentation is the agent's recomme
 format changes the documentation too; the user left that order open. Bug hunting is finished: no sixth general round.
 Stop for the user's review after each step.
 
-**Start here: step 2.** Step 1 is done and approved by the user (2026-12-22): #106 to #108,
+**Start here:** step 2 is written and waits for the user's review (#109, #110, `agent/notes/m11-docs-review.md`); then
+step 3. The unfinished cluster section of `benchmarks/README.md` is now `agent/notes/m11-cluster-section.md`; put it
+back, with its two references in the introduction, when the results are in. Step 1 is done and approved by the user (2026-12-22): #106 to #108,
 `agent/notes/m11-format-review.md`. The format is 1.0, no longer a draft; `docs/format.md` section 3.1 has the rules for
 versions. Change its text in step 2 only for clarity, not its rules. `tests/data/format-1.0.zip` is never regenerated.
 The cluster's clone must not get these changes before its job has ended. Not pushed: c4b50e0 and the commits after it.

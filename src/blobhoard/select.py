@@ -261,6 +261,9 @@ class Selection:
 
     @property
     def snapshot(self) -> int:
+        """
+        The snapshot the selection belongs to.
+        """
         return self._view.manifest.number
 
     def _check_store(self, store: Store) -> None:
@@ -539,8 +542,8 @@ class Selection:
             columns: Schema columns to materialize, from each object's smallest matching key.
 
         Raises:
-            ValueError: A name is not a schema column, or the columns cannot be queried again
-                (see `_member_values`).
+            ValueError: A name is not a schema column, or its values cannot be looked up because
+                the selection was made from a list of keys and then loaded from a file.
         """
         schema = {c.name: c.type for c in self._view.manifest.schema}
         names = list(dict.fromkeys(columns))

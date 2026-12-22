@@ -145,6 +145,9 @@ class Digest:
         return cls(hashlib.sha256(data).digest())
 
     def hex(self) -> str:
+        """
+        The 64-character hexadecimal form.
+        """
         return self._raw.hex()
 
     def __bytes__(self) -> bytes:
@@ -272,6 +275,9 @@ class VerifyReport:
 
     @property
     def ok(self) -> bool:
+        """
+        Whether no problems were found.
+        """
         return not self.problems
 
 
@@ -370,7 +376,7 @@ def open(  # noqa: A001 - mirrors builtins.open on purpose, as tarfile.open and 
     Args:
         path: The store directory.
         snapshot: The snapshot number to open; the newest by default.
-        verify_reads: Check the SHA-256 of every whole-object read (`get`, `copy_to`).
+        verify_reads: Check the SHA-256 of every object read whole (`get`, `copy_to`, `Item.read`).
 
     Raises:
         FormatError: `path` is not a store, or uses an unsupported format version.
@@ -422,6 +428,9 @@ class Store:
 
     @property
     def store_id(self) -> str:
+        """
+        The store's random identifier, set when it was created.
+        """
         return self._store_id
 
     @property
@@ -531,9 +540,9 @@ class Store:
             shard_size: A shard is closed once it holds at least this many bytes.
             chunk_size: The streaming read unit recorded in the index.
             alignment: Alignment of object data in shards, a power of two up to 32 KiB.
-            expected_bytes: Expected size of the batch. Objects are spread at random over
-                ceil(expected_bytes / shard_size) open shards (16 if not given, at most
-                `max_open_shards`), so every shard is a random sample of the batch.
+            expected_bytes: Roughly how much will be written. Decides how many shards are filled
+                at once: enough to hold this much, or `commit_every` if that is less, up to
+                `max_open_shards` (16 if not given). Each object goes to one of them at random.
             max_open_shards: Cap on the shards open at once.
             seed: Makes placement reproducible.
             commit_every: Publish an intermediate snapshot after this many bytes of new
@@ -801,8 +810,9 @@ class Store:
 
         `shuffle="chunks"` (default) visits the selected objects of the index's chunks (about
         64 MiB of physically adjacent objects, each read front to back) in a random order,
-        and mixes the objects of `window` consecutive chunks of a worker. The writer places
-        objects randomly, so this gives near-IID items at sequential-read speed. `"exact"` is
+        and mixes the objects of `window` consecutive chunks of a worker. This gives
+        near-IID items at sequential-read speed, unless the data was written in a systematic
+        order (see `reshuffle` in `Writer.optimize`). `"exact"` is
         a uniform permutation of all objects at one read per object; `"none"` reads in
         physical order.
 
@@ -1032,10 +1042,16 @@ class ObjectReader(io.RawIOBase):
 
     @property
     def digest(self) -> Digest:
+        """
+        The object's content digest.
+        """
         return self._digest
 
     @property
     def size(self) -> int:
+        """
+        The object's original size in bytes.
+        """
         return self._loc.size
 
     @override
@@ -1272,11 +1288,13 @@ class Writer:
         self._alignment = alignment
         self._commit_every = commit_every
         self._message = message
-        shards = (
-            math.ceil(expected_bytes / shard_size)
-            if expected_bytes is not None
-            else DEFAULT_OPEN_SHARDS
-        )
+        if expected_bytes is None:
+            shards = DEFAULT_OPEN_SHARDS
+        else:
+            # A commit closes every open shard, so more shards than one commit can fill would all
+            # end up small, and `optimize` would have to rewrite them.
+            batch_bytes = min(expected_bytes, commit_every or expected_bytes)
+            shards = math.ceil(batch_bytes / shard_size)
         self._open_shards = max(1, min(shards, max_open_shards))
         # NOTE: placement needs reproducibility, not unpredictability.
         self._rng = random.Random(seed if seed is not None else secrets.randbits(64))  # noqa: S311
@@ -1615,8 +1633,7 @@ class Writer:
         With `threads` above 1, that many threads hash, compress and write objects at once
         (hashing, CRC-32, zstd and file I/O release the GIL), at most `2 * threads` objects at
         a time. Each open shard takes one object at a time, so at most as many threads as the
-        writer has open shards are used (`expected_bytes / shard_size`, 16 by default); give
-        `expected_bytes` a large enough estimate, or leave it out, to use more.
+        writer has open shards are used (see `expected_bytes` in `Store.writer`; 16 by default).
 
         Threads pay off for large objects: try 2 to 4 if objects are about 1 MiB or larger, and
         more if they are much larger. Keep 1 for small objects. Around 100 KB, handing each
@@ -2042,9 +2059,9 @@ class Writer:
         them; deleted objects are never visible.
 
         Args:
-            reshuffle: Rewrite every shard so that all objects are in one random order across
-                batches (a full read and write of the data). Use it when batches differ
-                systematically, for example data ingested class by class.
+            reshuffle: Rewrite every shard so that all objects are in one random order (a full read
+                and write of the data). Use it when the data arrived in a systematic order, for
+                example sorted by class, even if it was a single ingest.
             min_dead_fraction: The share of dead bytes, in (0, 1], from which a shard is
                 rewritten. Higher values rewrite less and leave more dead space.
 

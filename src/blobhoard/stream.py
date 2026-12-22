@@ -1,9 +1,11 @@
 """
 Streaming: iterate over a selection, shuffled and partitioned, at sequential-read speed.
 
-The idea is to shuffle the read plan, not the data. The writer places objects at random, so
-every chunk of the index (about 64 MiB of physically adjacent objects) is a random sample of its
-batch. The planner works on **units**, the selected objects of one chunk:
+The idea is to shuffle the read plan, not the data. The writer appends each object to an open
+shard picked at random, so a chunk of the index (about 64 MiB of physically adjacent objects) is a
+random sample of the objects written around the same time. Data that was written in a systematic
+order needs `Writer.optimize(reshuffle=True)` to mix well. The planner works on **units**, the
+selected objects of one chunk:
 
 1. *Shuffle.* Units are permuted by (seed, epoch) and dealt round-robin to the
    `world_size x num_workers` slots. Each slot groups its units into **windows** of `window`

@@ -6,17 +6,17 @@ A store is a directory of ordinary files:
 hoard/
   blobhoard-store.json         the store's identity and format version
   snapshots/0000000007.json    a snapshot: the index and catalog files that make up the store
-  shards/<batch>/000000.zip    the objects, about 2 GB per file
+  shards/<batch>/000000.zip    the objects, about 2 GiB per file
   index/<batch>.idx            where each object is, by content
   catalog/<batch>.sqlite       keys and metadata
 ```
 
-The [format specification](format.md) has every detail, enough to write a reader in another language.
+The [format specification](format.md) has the details.
 
 ## Shards
 
 A shard is a ZIP archive in which each entry is one object, named by the SHA-256 digest of its
-content. That is why identical content is stored only once. Entries are aligned to 4 KiB and read
+content. Identical content is therefore stored once. Entries are aligned to 4 KiB and read
 directly at their offset. Compressed objects are cut into zstd frames of 2 MiB, so reading a range of
 bytes decompresses only the frames it overlaps.
 
@@ -34,18 +34,23 @@ are SQL queries on them.
 
 ## Snapshots
 
-Files are never changed after they are written. A commit writes new shard, index and catalog files, and
-then publishes a small manifest that lists the files of the new state. Publishing is a single atomic
-step, so a reader sees either the old state or the new one, and never needs a lock.
+Files never change once written. A commit adds new shard, index and catalog files, then atomically
+publishes a small manifest that lists the files of the new state. Readers see either the old state or
+the new one and need no lock.
 
-Every commit adds small index and catalog files. They are merged as they accumulate, so their number
-grows only with the logarithm of the store's size. `optimize` merges them into one of each.
+Small index and catalog files are merged as they accumulate, so there are never many of them.
+`optimize` merges them into one of each.
 
 ## Shuffled Streaming
 
-A writer spreads each batch of objects at random over many open shards. Every chunk is therefore a
-random sample of its batch. A stream visits the chunks in a random order and mixes the objects of a few
-of them at a time, which gives a nearly random order while the disk sees mostly sequential reads.
+A writer keeps many shards open and appends each object to one of them at random. A chunk is therefore a
+random sample of the objects written around the same time. A stream visits the chunks in random order
+and mixes the objects of a few at a time, so the disk sees mostly sequential reads.
 
-The order is computed from the selection, the seed, the epoch and the way the stream is divided, and
-from nothing else. That is what makes it possible to continue a stream exactly where it stopped.
+If the data was written in no particular order, the result is close to a true shuffle. If it was sorted,
+by class for example, each chunk holds only one or two classes and batches come out skewed.
+`optimize(reshuffle=True)` fixes that by rewriting the shards in random order.
+
+The order of a stream depends only on the selection, the seed, the epoch, the shuffle settings and how the
+stream is divided among nodes and workers. A stream can therefore be stopped and continued at exactly the
+same place.

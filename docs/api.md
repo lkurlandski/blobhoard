@@ -9,12 +9,21 @@ Everything here except the PyTorch datasets is imported from `blobhoard` itself.
 .. autofunction:: blobhoard.open
 ```
 
+## Keys and Digests
+
+Most methods take a `ref`, which is either a key (a `str`) or a `Digest`, the SHA-256 of an object's
+content. `Writer.put` takes its `source` as bytes, a readable binary file or a `Path`. Metadata columns
+have the type `int`, `float`, `str` or `bytes`, and any value can be `None`.
+
+```{eval-rst}
+.. autoclass:: blobhoard.Digest
+```
+
 ## Reading
 
 ```{eval-rst}
 .. autoclass:: blobhoard.Store()
 .. autoclass:: blobhoard.ObjectReader()
-.. autoclass:: blobhoard.Digest
 .. autoclass:: blobhoard.ObjectInfo()
 .. autoclass:: blobhoard.RecordInfo()
 .. autoclass:: blobhoard.SnapshotInfo()
