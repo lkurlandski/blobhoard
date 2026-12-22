@@ -168,6 +168,23 @@ def test_flipped_index_byte_is_found_and_repaired(store: Store):
     _assert_healthy(store)
 
 
+def test_a_damaged_index_is_the_only_problem_reported(store: Store):
+    # Not one more for every record of the objects it locates, which are all still there.
+    relpath = store._view.manifest.indexes[0]
+    _flip(_root(store) / relpath, -1)
+    problems = blobhoard.open(store.path).verify("structure").problems
+    assert [p.path for p in problems] == [relpath]
+
+
+def test_a_shard_that_cannot_be_looked_up_is_reported(store: Store):
+    shard = store._view.indexes[0].shards[0]
+    directory = (_root(store) / shard.path).parent
+    directory.rename(directory.with_name("moved"))
+    directory.write_bytes(b"a file where the directory was")
+    for level in ("quick", "structure", "full"):
+        assert shard.path in {p.path for p in store.verify(level).problems}
+
+
 def test_unreadable_index_header_blocks_reads_until_repair(store: Store):
     relpath = store._view.manifest.indexes[0]
     _flip(_root(store) / relpath, 0)

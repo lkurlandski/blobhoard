@@ -86,7 +86,8 @@ def verify(view: View, level: str, *, jobs: int = 1) -> Findings:
     if level == "quick":
         return found
     _check_directories(view, indexes, found)
-    if catalogs_ok and not view.damaged:
+    # Without every index file, each record of the objects it locates would be reported.
+    if catalogs_ok and not view.damaged and len(indexes) == len(view.loaded):
         _check_references(view, indexes, deleted, found)
     if level == "full":
         _check_contents(view, indexes, deleted, found, jobs)
@@ -127,6 +128,9 @@ def _check_indexes(view: View, found: Findings) -> list[tuple[str, _index.Index]
                 size = (view.root / shard.path).stat().st_size
             except FileNotFoundError:
                 found.add(shard.path, f"The shard is missing (listed by {path}).")
+                continue
+            except OSError as e:
+                found.add(shard.path, f"Cannot read the shard: {e}")
                 continue
             if size != shard.file_size:
                 found.add(
@@ -370,8 +374,11 @@ def _hash_open_shard(
     except FormatError as e:
         problems.append((shard.path, f"Local headers: {e}", None))
     objects = size = 0
-    dead = set(rows_deleted.tolist())
-    for row in range(shard.first_row, shard.first_row + shard.rows):
+    first, stop = shard.first_row, shard.first_row + shard.rows
+    # Only this shard's part: an index can have many shards and many deleted rows.
+    lo, hi = np.searchsorted(rows_deleted, [first, stop])
+    dead = set(rows_deleted[lo:hi].tolist())
+    for row in range(first, stop):
         if row in dead:
             continue
         digest = bytes(index.locations[row]["digest"])
