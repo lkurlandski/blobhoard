@@ -297,7 +297,10 @@ class WorkingCatalog:
         """
         The pending record of `key`, False if it is pending deletion, None if not mentioned.
         """
-        row = self._db.execute(_select(self.schema, "key = ?"), (key,)).fetchone()
+        try:
+            row = self._db.execute(_select(self.schema, "key = ?"), (key,)).fetchone()
+        except UnicodeEncodeError:  # a lone surrogate, which no stored key has
+            return None
         if row is not None:
             return _record(row, self.schema, self.schema)
         if self._db.execute("SELECT 1 FROM deleted_keys WHERE key = ?", (key,)).fetchone():
@@ -673,7 +676,10 @@ class Catalogs:
         files = self._open()
         with self._lock:
             for f in reversed(files):
-                found = f.lookup(key, self.schema)
+                try:
+                    found = f.lookup(key, self.schema)
+                except UnicodeEncodeError:  # a lone surrogate, which no stored key has
+                    return None
                 if found is not None:
                     return found or None
         return None

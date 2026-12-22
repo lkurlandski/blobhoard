@@ -72,6 +72,37 @@ def test_new_store_is_empty_at_snapshot_1(store: Store):
     assert "anything" not in store
 
 
+def test_a_store_opened_by_relative_path_survives_a_change_of_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)
+    store = blobhoard.create("s")
+    with store.writer() as w:
+        w.put(b"before", key="before")
+        monkeypatch.chdir(elsewhere)
+        w.put(b"after", key="after")
+    assert not (tmp_path / "s" / "LOCK").exists()
+    store.refresh()
+    assert store.get("before") == b"before"
+    assert pickle.loads(pickle.dumps(store)).get("after") == b"after"
+
+
+def test_a_key_that_is_not_valid_unicode_is_simply_missing(store: Store):
+    with store.writer() as w:
+        w.put(b"x", key="x")
+        with pytest.raises(KeyError):
+            w.delete("bad\udcff")
+        # The writer names the key, whether or not it looks for existing keys first.
+        with pytest.raises(ValueError, match="is not valid Unicode"):
+            w.put_many([("bad\udcff", b"y", None)], skip_existing_keys=True)
+    store.refresh()
+    assert "bad\udcff" not in store
+    with pytest.raises(KeyError):
+        store.get("bad\udcff")
+
+
 def test_create_refuses_an_existing_path(tmp_path: Path):
     with pytest.raises(FileExistsError):
         blobhoard.create(tmp_path)
@@ -208,6 +239,16 @@ def test_view_is_zero_copy_and_page_aligned(store: Store):
     array = np.frombuffer(view, dtype=np.float64)
     assert array[-1] == 9999.0
     assert array.ctypes.data % 4096 == 0
+
+
+def test_view_of_an_object_in_an_emptied_shard_is_a_format_error(store: Store):
+    with store.writer(expected_bytes=1) as w:
+        w.put(b"content", key="k")
+    store.refresh()
+    (shard,) = _files(store, "shards")
+    shard.write_bytes(b"")
+    with pytest.raises(FormatError, match="is empty"):
+        store.view("k")
 
 
 def test_view_of_a_compressed_object_is_refused(store: Store):
@@ -476,6 +517,17 @@ def test_update_meta_and_add_column(store: Store):
     assert store.schema["score"] is float
     assert store.meta("k") == {"label": 1, "source": None, "score": 0.5}
     assert store.meta("m") == {"label": None, "source": None, "score": 2.0}
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_stored_content_put_again_fills_a_column_added_since(store: Store, threads: int):
+    with store.writer() as w:
+        w.put(b"x", key="k", meta={"label": 1})
+    with store.writer() as w:
+        w.add_column("score", float)
+        w.put_many([("k", b"x", {"score": 0.5})], threads=threads)
+    store.refresh()
+    assert store.meta("k") == {"label": 1, "source": None, "score": 0.5}
 
 
 def test_add_column_alone_publishes_a_snapshot(store: Store):

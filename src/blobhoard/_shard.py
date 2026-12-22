@@ -545,9 +545,14 @@ class ShardFiles:
     def map(self, path: str) -> mmap.mmap:
         """
         A read-only memory map of the whole shard at `path`.
+
+        Raises:
+            FormatError: The file is empty, so it is not a shard and cannot be mapped.
         """
         shard = self.open(path)
         with self._lock:
             if shard.map is None:
+                if not os.fstat(shard.fd).st_size:
+                    raise FormatError(f"Shard {path} is empty.")
                 shard.map = mmap.mmap(shard.fd, 0, access=mmap.ACCESS_READ)
             return shard.map

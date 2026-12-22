@@ -399,7 +399,9 @@ class Store:
         snapshot: int | None = None,
         verify_reads: bool = False,
     ) -> None:
-        self._root = Path(path)
+        # NOTE: absolute, because files are opened on first use, in worker processes too, and the
+        # program may have changed its current directory by then.
+        self._root = Path(path).absolute()
         self._store_id = _snapshot.read_descriptor(self._root)
         self._verify_reads = verify_reads
         self._view = View.load(self._root, self._store_id, snapshot)
@@ -412,6 +414,9 @@ class Store:
 
     @property
     def path(self) -> str:
+        """
+        The store directory, as an absolute path.
+        """
         return str(self._root)
 
     @property
@@ -1457,7 +1462,8 @@ class Writer:
             key = digest.hex()
         existing = self._current(key)
         if existing is not None and existing.digest == digest:
-            if meta is not None and values != {k: existing.meta[k] for k in values}:
+            # A record of the base snapshot lacks the columns added since.
+            if meta is not None and values != {k: existing.meta.get(k) for k in values}:
                 with self._must_succeed():
                     self._working.put(Record(key, digest, size, {**existing.meta, **values}))
             return Digest(digest)
