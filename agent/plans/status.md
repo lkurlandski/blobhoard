@@ -37,11 +37,10 @@ published on a push to `main`, or by starting `docs.yml` by hand, not on pushes 
 `main` in the `github-pages` environment (it allows only `dev`). The user has not reviewed the site's text in detail.
 The raw result file is not published. The `zipfile` report is not filed.
 
-**Next session: a fourth round of bug hunting, code polishing and tests where needed (user, 2026-12-22; replaces "no
-fourth round" under Milestone 9).** The search must be exhaustive: cover every module and every public feature
-systematically, not only a weak point identified beforehand. The earlier rounds, what they found, and what is known and
-deliberately not changed are listed under Milestone 9; do not report those again. Fix real bugs with a test each. If the
-cluster job has ended, its results come first (see above).
+**Fourth round of bug hunting: done (2026-12-22), commits e4dc741 and later, not pushed.** Every module and
+public feature; what was checked and found is in `agent/notes/m9-round4.md`. Twelve fixes, one of them data loss
+under unusual conditions. Open for the user: #104 (`Store.path` is now absolute), and the push. The cluster's
+clone does not have these fixes and must not get them before its job has ended.
 
 ## Before that (2026-12-21)
 
@@ -449,6 +448,7 @@ whether to publish the raw result file. Milestone 10 is committed; its documents
       second writer is refused while the other node holds the lock; with the lock broken, only one commit
       of the same snapshot number wins; a commit is visible after `refresh` on the other node and reads
       back correctly; a reader survives `optimize` and the default `gc` run on the other node.
+  - Done (2026-12-22), fourth round, exhaustive: `agent/notes/m9-round4.md`.
   - **Third round as agreed (user, 2026-12-17).** Targeted, not another read-through: every
     module has been read once, and the two serious bugs of the second round needed unusual
     conditions (threads plus `fork`; a store with many deletions), not closer reading.
