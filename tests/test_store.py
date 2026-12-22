@@ -24,6 +24,7 @@ from collections.abc import Callable
 from collections.abc import Iterator
 from pathlib import Path
 from typing import IO
+from typing import Any
 from typing import Literal
 from typing import cast
 from typing import override
@@ -688,6 +689,37 @@ def test_parallel_put_many_skips_keys_put_earlier_in_the_same_call(store: Store)
     assert store.get("a") == b"first"
 
 
+@pytest.mark.parametrize("shard_size", [1, 1 << 30])  # closed after every object, or never
+def test_a_skipped_parallel_put_keeps_content_another_item_relies_on(
+    store: Store, monkeypatch: pytest.MonkeyPatch, shard_size: int
+):
+    content = b"shared content"
+    with store.writer() as w:
+        w.put(b"something else", key=Digest.of(content).hex())
+    stored = threading.Semaphore(0)
+    store_object = blobhoard.Writer._store_object
+
+    def counted(*args: Any, **kwargs: Any) -> object:
+        try:
+            return store_object(*args, **kwargs)
+        finally:
+            stored.release()
+
+    def items() -> Iterator[tuple[str | None, bytes, None]]:
+        yield None, content, None  # its key, the digest, is taken: skipped once it is stored
+        yield "k", content, None
+        for _ in range(2):  # neither has been recorded yet
+            assert stored.acquire(timeout=30)
+
+    monkeypatch.setattr(blobhoard.Writer, "_store_object", counted)
+    with store.writer(on_conflict="skip", shard_size=shard_size) as w:
+        w.put_many(items(), threads=2)
+    store.refresh()
+    assert store.get("k") == content
+    assert len(store) == 2
+    assert store.verify("full").problems == []
+
+
 def test_parallel_put_many_commits_every_n_bytes(tmp_path: Path):
     s = blobhoard.create(tmp_path / "s")
     items: list[_Item] = [(f"k{i}", bytes([i]) * 10_000, None) for i in range(50)]
@@ -1320,15 +1352,4 @@ def test_metadata_sqlite_cannot_hold_is_refused_without_side_effects(
             w.put(b"a", key="a", meta=meta)
     store.refresh()
     assert "a" not in store
-    assert store.verify("full").problems == []
-
-
-def test_undoing_a_put_after_its_shard_was_replaced_by_an_empty_one(store: Store):
-    with store.writer(expected_bytes=1) as w:
-        stored = w._store_object(0, b"content", compress=False)
-        w._finish_slot(0)
-        w._new_slot(0)
-        w._undo_store(stored)
-    store.refresh()
-    assert len(store) == 0
     assert store.verify("full").problems == []

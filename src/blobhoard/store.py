@@ -1453,9 +1453,14 @@ class Writer:
         key: str | None,
         meta: Mapping[str, MetaValue] | None,
         values: dict[str, MetaValue],
+        *,
+        parallel: bool = False,
     ) -> Digest:
         """
         Set the record of an object just stored, as `put` describes (on the calling thread).
+
+        If the put does not happen, a parallel one leaves the object in its shard, where commit
+        lists it as deleted: another item in flight may have the same content and rely on it.
         """
         digest, size = stored.digest, stored.size
         if key is None:
@@ -1471,10 +1476,12 @@ class Writer:
             # NOTE: in a parallel `put_many` an earlier item can take the key while this one
             # is being written, so "skip" is checked again here.
             if self._on_conflict == "skip":
-                self._undo_store(stored)
+                if not parallel:
+                    self._undo_store(stored)
                 return Digest(existing.digest)
             if self._on_conflict == "error":
-                self._undo_store(stored)
+                if not parallel:
+                    self._undo_store(stored)
                 raise ValueError(
                     f"Key {key!r} exists with different content. Pass on_conflict='replace' to "
                     f"Store.writer to replace it, or delete it first."
@@ -1545,22 +1552,16 @@ class Writer:
 
     def _undo_store(self, stored: _Stored) -> None:
         """
-        Remove an object stored for a put that did not happen, if it is still the last entry of
-        its open shard. Otherwise (parallel `put_many`: another object followed it) it stays
-        without a record, and commit lists it as deleted.
+        Remove an object stored for a sequential put that did not happen. It is still the last entry
+        of its open shard.
         """
         if stored.slot is None:
             return
-        with self._slot_locks[stored.slot]:
-            open_slot = self._slots[stored.slot]
-            # The shard may have been closed and a new one opened, which can still be empty.
-            entries = open_slot.writer.entries if open_slot is not None else []
-            if open_slot is None or not entries or entries[-1].digest != stored.digest:
-                return
-            open_slot.writer.rollback()
-            with self._state_lock:
-                size, _ = self._new.pop(stored.digest)
-                self._unsaved_bytes -= size
+        slot = self._slots[stored.slot]
+        assert slot is not None
+        slot.writer.rollback()
+        size, _ = self._new.pop(stored.digest)
+        self._unsaved_bytes -= size
 
     def _after_put(self, slot: int | None, *, may_commit: bool = True) -> None:
         """
@@ -1624,7 +1625,7 @@ class Writer:
         within a few items (two copies in flight at once: either may be kept). The order of
         objects inside a shard, and so where a shard fills up, can vary between runs. An
         object written for a put that then did not happen (a key conflict, or an error that
-        stops the call) may stay in its shard without a record: it is never visible and
+        stops the call) stays in its shard without a record: it is never visible and
         `optimize` reclaims its space.
 
         Args:
@@ -1708,7 +1709,7 @@ class Writer:
                     del in_flight[key]  # or every key of the call would stay in memory
             recording = True
             stored = future.result()
-            self._record(stored, key, meta, values)
+            self._record(stored, key, meta, values, parallel=True)
             # NOTE: never commit with objects in flight: their shards would be finished under
             # them. Commits wait until everything submitted is recorded.
             self._after_put(stored.slot, may_commit=False)
