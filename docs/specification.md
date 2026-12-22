@@ -1,6 +1,6 @@
-# blobhoard on-disk format, version 1.0
+# Specification
 
-This document is the contract between writers and readers: anyone can read or write a store from
+This is the on-disk format of `blobhoard`, version 1.0. It is the contract between writers and readers: anyone can read or write a store from
 it, without the blobhoard package. Version 1.0 is final: every later version of the package reads
 it, and changes to the format get a new version number (section 3.1).
 
@@ -19,6 +19,11 @@ each. Each distinct content is stored once, named by the SHA-256 digest of its o
 shards' physical layout for streaming. **Catalog files** (SQLite databases) map user keys
 (names) to digests and hold user metadata. A **snapshot manifest** lists the index files,
 catalog files and deletion list that together form one consistent version of the store.
+
+A streaming reader does not read objects one by one. The index divides each shard into **chunks** of
+about 64 MiB. The reader visits the chunks in random order, reads each from front to back, and mixes the
+objects of several. This is close to a random order because writers append each object to one of many
+open shards, picked at random.
 
 Reading by name: key -> (catalogs) -> digest -> (indexes) -> shard, offset, size -> one read.
 

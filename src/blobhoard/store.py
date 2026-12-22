@@ -378,6 +378,10 @@ def open(  # noqa: A001 - mirrors builtins.open on purpose, as tarfile.open and 
         snapshot: The snapshot number to open; the newest by default.
         verify_reads: Check the SHA-256 of every object read whole (`get`, `copy_to`, `Item.read`).
 
+    Warning:
+        Without `verify_reads`, damaged files go unnoticed and their content is returned as it is.
+        Run `Store.verify("full")` after copying a store.
+
     Raises:
         FormatError: `path` is not a store, or uses an unsupported format version.
         FileNotFoundError: The requested snapshot does not exist.
@@ -394,7 +398,8 @@ class Store:
     """
     A read-only view of one snapshot of a store. Thread-safe.
 
-    Create one with `blobhoard.open` or `blobhoard.create`. A store may be created before
+    Create one with `blobhoard.open` or `blobhoard.create`. It does not see later changes until
+    `refresh`. A store may be created before
     `fork`: each process reopens its own file handles on first use. It pickles by path and
     snapshot number.
     """
@@ -547,8 +552,14 @@ class Store:
             seed: Makes placement reproducible.
             commit_every: Publish an intermediate snapshot after this many bytes of new
                 objects, so an interrupted ingest loses at most that much work.
-            break_stale_lock: Take over the lock of a writer that is no longer running.
+            break_stale_lock: Take over the lock of a writer that is no longer running. Refused
+                if it still runs on this machine.
             message: Recorded in the snapshots this writer publishes.
+
+        Warning:
+            A writer on another machine cannot be checked, so make sure that it is gone before
+            you break its lock. If it is not, only one of the two can commit, and the other
+            loses its work.
 
         Raises:
             LockedError: Another writer holds the lock.
@@ -1675,6 +1686,12 @@ class Writer:
         Keys that already exist are skipped by default without reading their content, so an
         interrupted ingest (with `commit_every` set) is resumed by running it again.
 
+        Warning:
+            If the source is sorted, for example by class, shuffled streams are skewed: a chunk
+            holds objects that were written around the same time. Run
+            `optimize(reshuffle=True)` when everything is in. `IngestSource.directory` yields
+            files in sorted order.
+
         Args:
             source: Built with one of `IngestSource`'s constructors.
             skip_existing_keys: As in `put_many`; on by default here.
@@ -1829,7 +1846,8 @@ class Writer:
 
     def delete(self, key: str) -> None:
         """
-        Remove a record. The content is removed when no other key refers to it.
+        Remove a record. The content is removed when no other key refers to it. Its space is freed
+        later, by `optimize` and then `gc`.
 
         Raises:
             KeyError: The key does not exist.
@@ -1865,7 +1883,8 @@ class Writer:
         Publish everything written so far as a new snapshot.
 
         Commits also merge index and catalog files when several of similar size have
-        accumulated, so their number stays logarithmic in the size of the store.
+        accumulated, so their number stays logarithmic in the size of the store. Every commit
+        writes and syncs several files, so many tiny commits are slow.
 
         Returns:
             The new snapshot's number, or the current one if there was nothing to commit.

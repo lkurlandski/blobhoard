@@ -4,7 +4,7 @@ A small reader for stores, written from the format specification alone.
 It shares no code with the package on purpose: if a change to the package altered the format in
 its writer and its reader alike, tests that use only the package would still pass. It favors
 checks over speed: it reads whole files into memory and raises `AssertionError` wherever a file
-does not follow the specification. Section numbers refer to `docs/format.md`.
+does not follow the specification. Section numbers refer to `docs/specification.md`.
 """
 
 from __future__ import annotations

@@ -18,10 +18,10 @@ object at a time.
 
 ## Performance
 
-![Bar charts of streaming and random access speed for blobhoard, raw files, WebDataset, LMDB and SQLite](https://raw.githubusercontent.com/lkurlandski/blobhoard/main/docs/performance.svg)
+![Bar charts of streaming and random access speed for blobhoard, raw files, WebDataset, LMDB and SQLite](https://raw.githubusercontent.com/lkurlandski/blobhoard/main/docs/figures/performance.svg)
 
 Throughput for 2 MiB objects on a local NVMe disk. The
-[benchmarks](https://github.com/lkurlandski/blobhoard/blob/main/benchmarks/README.md) cover other sizes, cached
+[benchmarks](https://lukekurlandski.com/blobhoard/benchmarks.html) cover other sizes, cached
 reads and writes, including the cases where `blobhoard` is slower.
 
 ## Install
@@ -68,10 +68,9 @@ for item in store.stream(seed=0):
 ## Documentation
 
 - [Guide](https://lukekurlandski.com/blobhoard/guide.html)
-- [How it works](https://lukekurlandski.com/blobhoard/how-it-works.html)
-- [Limitations](https://lukekurlandski.com/blobhoard/limitations.html)
+- [Benchmarks](https://lukekurlandski.com/blobhoard/benchmarks.html)
 - [API reference](https://lukekurlandski.com/blobhoard/api.html)
-- [On-disk format](https://lukekurlandski.com/blobhoard/format.html)
+- [Specification](https://lukekurlandski.com/blobhoard/specification.html)
 
 <!-- end of links -->
 ## Use of Generative AI

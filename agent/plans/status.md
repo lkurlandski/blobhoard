@@ -7,14 +7,22 @@ release, then the benchmarks. Format before documentation is the agent's recomme
 format changes the documentation too; the user left that order open. Bug hunting is finished: no sixth general round.
 Stop for the user's review after each step.
 
-**Start here:** step 2 is written and waits for the user's review (#109, #110, `agent/notes/m11-docs-review.md`); then
-step 3. The unfinished cluster section of `benchmarks/README.md` is now `agent/notes/m11-cluster-section.md`; put it
-back, with its two references in the introduction, when the results are in. Step 1 is done and approved by the user (2026-12-22): #106 to #108,
-`agent/notes/m11-format-review.md`. The format is 1.0, no longer a draft; `docs/format.md` section 3.1 has the rules for
-versions. Change its text in step 2 only for clarity, not its rules. `tests/data/format-1.0.zip` is never regenerated.
+**Start here: step 3, the release setup.** Step 2 is done (#109 to #112): the user went through the documentation in several
+rounds and had it committed on 2026-12-22. They have not commented on the last version of the guide (longer, on their
+request) or on the benchmark pages, so ask briefly whether anything is left. The user must check the `pypi` environment on
+GitHub and the pending publisher on PyPI. Nothing since 7499c17 is pushed; the public site still shows the old pages.
+The unfinished cluster section of the benchmarks is in `agent/notes/m11-cluster-section.md`; its results go into
+`docs/benchmarks.md` and `docs/benchmark-details.md`. Step 1 is done and approved by the user (2026-12-22): #106 to #108,
+`agent/notes/m11-format-review.md`. The format is 1.0, no longer a draft; `docs/specification.md` section 3.1 has the rules for
+versions. `tests/data/format-1.0.zip` is never regenerated.
 The cluster's clone must not get these changes before its job has ended. Not pushed: c4b50e0 and the commits after it.
 
-**README figure (user, 2026-12-22):** `docs/performance.svg`, drawn by `benchmarks/figures.py`: plain bars at 2 MiB, both
+**Pages of the site (#112, 2026-12-22):** `docs/guide.md`, `benchmarks.md` with `benchmark-details.md`,
+`api.md`, `specification.md` (was `format.md`). `benchmarks/README.md` only says how to run the benchmark; the cluster
+results go into the two pages in `docs/`. Figures: `figures.py --out docs/figures` on `final.jsonl`
+(`/scratch/lk3591/blobhoard-final/results` on the workstation).
+
+**README figure (user, 2026-12-22):** `docs/figures/performance.svg`, drawn by `benchmarks/figures.py`: plain bars at 2 MiB, both
 panels in MiB/s (#111). Look at it again with the cluster results: the user would like a comparison that shows the
 advantage over raw files, if the results support one. Proposal then: 8 processes in both panels (random access now uses 1).
 On the workstation raw files lead random access by median up to 16 MiB; blobhoard clearly leads streaming at 32 and 256 KiB.

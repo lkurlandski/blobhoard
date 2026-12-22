@@ -13,8 +13,7 @@
 :caption: Documentation
 
 guide
-how-it-works
-limitations
+benchmarks
 api
-On-Disk Format <format>
+specification
 ```

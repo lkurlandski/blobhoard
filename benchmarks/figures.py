@@ -1,20 +1,17 @@
 """
-Draw the figures: `python benchmarks/figures.py --out <directory> results/*.jsonl`.
+Draw the figures of the documentation:
+`python benchmarks/figures.py --out docs/figures results/*.jsonl`.
 
-Lines connect medians over the repetitions; the bars span all of them. Random reads show the mean
-time per read, because a median hides systems that pay a lot when they first open a file.
+Every bar is the median over the repetitions, in MiB/s. The tables of `report.py` have the ranges.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import matplotlib.pyplot as plt
-import numpy as np
 from matplotlib.axes import Axes
 
 from data import DATASETS
@@ -22,20 +19,11 @@ from results import Line
 from results import group
 from results import load
 from results import name_of
-from results import rank
 from results import spread
 from results import too_short
 
-#: Colour (safe for colour-blind readers), marker and line of each system.
-STYLES = {
-    "blobhoard": ("#0072B2", "o", "-"),
-    "blobhoard exact": ("#0072B2", "o", ":"),
-    "files": ("#E69F00", "s", "-"),
-    "webdataset": ("#009E73", "^", "-"),
-    "lmdb": ("#CC79A7", "D", "-"),
-    "sqlite": ("#56B4E9", "v", "-"),
-}
-#: The systems in the figure of the front page, by the names used there.
+SIZES = dict(zip(DATASETS, ("32 KiB", "256 KiB", "2 MiB", "16 MiB", "128 MiB"), strict=True))
+#: The systems in the figures, by the names used there.
 LABELS = {
     "blobhoard": "blobhoard",
     "files": "Raw files",
@@ -47,88 +35,59 @@ OUTSIDE: dict[str, Any] = {"frameon": False, "loc": "upper left", "bbox_to_ancho
 SIZES = dict(zip(DATASETS, ("32 KiB", "256 KiB", "2 MiB", "16 MiB", "128 MiB"), strict=True))
 
 
-def curves(
-    ax: Axes,
-    lines: list[Line],
-    suite: str,
-    x: Callable[[Line], float],
-    y: Callable[[Line], float],
-    **parameters: Any,
-) -> None:
-    """
-    One curve per system: the median of `y` against `x`.
-    """
-    series: dict[str, dict[float, list[float]]] = defaultdict(dict)
-    for (name, where), chosen in group(
-        lines, suite, lambda line: (name_of(line), x(line)), **parameters
-    ).items():
-        series[name][where] = [y(line["result"]) for line in chosen]
-    for name in sorted(series, key=rank):
-        points = sorted(series[name].items())
-        middle = np.array([spread(values) for _, values in points])
-        color, marker, style = STYLES.get(name, ("gray", "x", "-"))
-        ax.errorbar(
-            [where for where, _ in points],
-            middle[:, 0],
-            yerr=[middle[:, 0] - middle[:, 1], middle[:, 2] - middle[:, 0]],
-            color=color,
-            marker=marker,
-            linestyle=style,
-            markersize=5,
-            capsize=2,
-            label=name,
-        )
-    ax.spines[["top", "right"]].set_visible(False)
-    ax.grid(axis="y", alpha=0.3)
-
-
-def _by_size(ax: Axes) -> None:
-    ax.set_xscale("log", base=2)
-    ax.set_xticks(list(DATASETS.values()), list(SIZES.values()))
-    ax.minorticks_off()
-    ax.set_xlabel("Median object size")
-
-
-def _size(line: Line) -> float:
-    return DATASETS[line["dataset"]]
-
-
 def _speed(result: Line) -> float:
     return float(result["mib_per_second"])
 
 
 def _random_speed(result: Line) -> float:
-    seconds = result["operations"] / result["operations_per_second"]
+    # The wall time misses the first moments if the readers start before the clock does, which
+    # shows when all reads together take a few milliseconds.
+    readers_ms = sum(result["latencies_ms"]) / result["readers"]
+    seconds = max(result["operations"] / result["operations_per_second"], readers_ms / 1000)
     return float(result["requested_bytes"] / 2**20 / seconds)
 
 
-def _front_page(lines: list[Line]) -> None:
+def _bars(ax: Axes, title: str, speeds: dict[str, float], *, wide: bool) -> None:
     """
-    The two main results as plain bars, for the objects of the middle size.
+    One horizontal bar per system, with its value; `blobhoard` stands out. Wide panels have room
+    for a line with the unit.
     """
-    lines = [line for line in lines if line["dataset"] == "2m" and name_of(line) in LABELS]
-    stream = group(lines, "stream", lambda line: (name_of(line),), order="shuffled", workers=8)
-    random = group(
-        lines, "random", lambda line: (name_of(line),), what="whole", cache="cold", readers=1
+    values = [speeds.get(name, 0.0) for name in LABELS]
+    colors = ["#0072B2" if name == "blobhoard" else "#B8BEC6" for name in LABELS]
+    bars = ax.barh(list(LABELS.values()), values, color=colors, height=0.68)
+    texts = [f"{x:,.0f}" if x >= 10 else f"{x:.1f}" for x in values]
+    ax.bar_label(bars, texts, padding=4, fontsize=12, color="#333333")
+    font = {"fontsize": 14 if wide else 13, "fontweight": "bold", "color": "#222222"}
+    ax.set_title(title, loc="left", fontdict=font, pad=24 if wide else 6)
+    if wide:
+        unit = "MiB/s, higher is better"
+        ax.text(0, 1.04, unit, transform=ax.transAxes, fontsize=11, color="#666666")
+    ax.set_xlim(0, max(values) * (1.12 if wide else 1.3))
+    ax.set_xticks([])
+    ax.tick_params(axis="y", length=0, labelsize=12, labelcolor="#333333")
+    ax.spines[:].set_visible(False)
+
+
+def _figure(path: Path, panels: list[tuple[str, dict[str, float]]], columns: int) -> None:
+    """
+    Panels side by side, each with its own scale.
+    """
+    rows = -(-len(panels) // columns)
+    figure, axes = plt.subplots(
+        rows,
+        columns,
+        figsize=(10, (2.9 if columns == 2 else 2.5) * rows),
+        sharey=True,
+        squeeze=False,
     )
-    _, axes = plt.subplots(1, 2, figsize=(10, 2.9), sharey=True, gridspec_kw={"wspace": 0.12})
-    for ax, groups, speed, title in (
-        (axes[0], stream, _speed, "Shuffled streaming"),
-        (axes[1], random, _random_speed, "Random access"),
-    ):
-        medians = [spread([speed(x["result"]) for x in groups[(name,)]])[0] for name in LABELS]
-        colors = [STYLES["blobhoard"][0] if name == "blobhoard" else "#B8BEC6" for name in LABELS]
-        bars = ax.barh(list(LABELS.values()), medians, color=colors, height=0.68)
-        ax.bar_label(bars, fmt="{:,.0f}", padding=5, fontsize=12, color="#333333")
-        ax.set_title(title, loc="left", fontsize=14, fontweight="bold", color="#222222", pad=24)
-        ax.text(
-            0, 1.04, "MiB/s, higher is better", transform=ax.transAxes, fontsize=11, color="#666666"
-        )
-        ax.set_xlim(0, max(medians) * 1.12)
-        ax.set_xticks([])
-        ax.tick_params(axis="y", length=0, labelsize=12, labelcolor="#333333")
-        ax.spines[:].set_visible(False)
-    axes[0].invert_yaxis()  # shared
+    for ax, (title, speeds) in zip(axes.flat, panels, strict=True):
+        _bars(ax, title, speeds, wide=columns == 2)
+    axes[0, 0].invert_yaxis()  # shared
+    figure.tight_layout(w_pad=1.5, h_pad=2)
+    figure.savefig(path, bbox_inches="tight")
+    plt.close(figure)
+    # Matplotlib leaves spaces at the ends of lines.
+    path.write_text("\n".join(x.rstrip() for x in path.read_text().splitlines()) + "\n")
 
 
 def main() -> None:
@@ -137,80 +96,45 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     _, lines = load(args.results)
-    lines = [line for line in lines if "error" in line["result"] or not too_short(line)]
+    lines = [line for line in lines if not (too_short(line) or "error" in line["result"])]
     args.out.mkdir(parents=True, exist_ok=True)
 
-    def save(name: str) -> None:
-        plt.gcf().savefig(args.out / f"{name}.svg", bbox_inches="tight")
-        plt.gcf().savefig(args.out / f"{name}.png", bbox_inches="tight", dpi=150)
-        plt.close()
-
-    _, ax = plt.subplots(figsize=(7, 4))
-    curves(ax, lines, "stream", _size, _speed, order="shuffled", workers=8)
-    _by_size(ax)
-    ax.set_ylim(bottom=0)
-    ax.set_ylabel("MiB/s")
-    ax.set_title("Shuffled streaming, 8 workers, cold")
-    ax.legend(**OUTSIDE)
-    save("stream-by-size")
-
-    _, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
-    for ax, dataset in zip(axes, ("256k", "2m"), strict=True):
+    def medians(suite: str, dataset: str, **parameters: Any) -> dict[str, float]:
         chosen = [line for line in lines if line["dataset"] == dataset]
-        curves(
-            ax,
-            chosen,
-            "stream",
-            lambda line: line["parameters"]["workers"],
-            _speed,
-            order="shuffled",
-        )
-        ax.set_xticks([0, 8, 16, 32])
-        ax.set_xlabel("Data loader workers")
-        ax.set_title(f"Shuffled streaming, {SIZES[dataset]} objects, cold")
-    axes[0].set_ylim(bottom=0)  # shared, so only once both have their curves
-    axes[0].set_ylabel("MiB/s")
-    axes[1].legend(**OUTSIDE)
-    save("stream-by-workers")
+        groups = group(chosen, suite, lambda line: (name_of(line),), **parameters)
+        speeds: dict[str, float] = {}
+        for (name,), found in groups.items():
+            results = [{**line["result"], **line["parameters"]} for line in found]
+            speed = _random_speed if suite == "random" else _speed
+            speeds[str(name)] = spread([speed(result) for result in results])[0]
+        return speeds
 
-    _, grid = plt.subplots(2, 2, figsize=(10, 7), sharex=True, sharey=True)
-    for row, cache in zip(grid, ("cold", "warm"), strict=True):
-        for ax, readers in zip(row, (1, 8), strict=True):
-            curves(
-                ax,
-                lines,
-                "random",
-                _size,
-                lambda r: float(np.mean(r["latencies_ms"])),
-                what="whole",
-                cache=cache,
-                readers=readers,
-            )
-            _by_size(ax)
-            ax.set_yscale("log")
-            ax.set_title(f"Random reads, {cache}, {readers} reader{'s' * (readers > 1)}")
-    for ax in grid[:, 0]:
-        ax.set_ylabel("Mean time per read (ms)")
-    grid[0, 1].legend(**OUTSIDE)
-    save("random-by-size")
+    def stream(dataset: str, workers: int) -> dict[str, float]:
+        return medians("stream", dataset, order="shuffled", workers=workers)
 
-    _front_page(lines)
-    save("performance")
+    def random(dataset: str, cache: str, readers: int) -> dict[str, float]:
+        return medians("random", dataset, what="whole", cache=cache, readers=readers)
 
-    _, ax = plt.subplots(figsize=(6, 4))
-    for cache, style in (("cold", "-"), ("warm", "--")):
-        groups = group(lines, "open", lambda line: (line["parameters"]["objects"],), cache=cache)
-        points = [
-            (n, spread([x["result"]["seconds"] * 1000 for x in g])) for (n,), g in groups.items()
-        ]
-        points.sort()
-        ax.plot([n for n, _ in points], [s[0] for _, s in points], "o", ls=style, label=cache)
-    ax.set_xscale("log")
-    ax.set_ylim(bottom=0)
-    ax.set_xlabel("Objects in the store")
-    ax.set_ylabel("Open and read one object (ms)")
-    ax.legend(frameon=False)
-    save("open")
+    front = [
+        ("Shuffled streaming", stream("2m", 8)),
+        ("Random access", random("2m", "cold", 1)),
+    ]
+    _figure(args.out / "performance.svg", front, 2)
+    sizes = [(size, stream(dataset, 8)) for dataset, size in SIZES.items()]
+    _figure(args.out / "streaming.svg", sizes, 5)
+    workers = [(f"{n} workers", stream("2m", n)) for n in (0, 8, 16, 32)]
+    _figure(args.out / "streaming-workers.svg", workers, 4)
+    for name, cache, readers in (
+        ("random", "cold", 1),
+        ("random-parallel", "cold", 8),
+        ("random-cached", "warm", 1),
+    ):
+        panels = [(size, random(dataset, cache, readers)) for dataset, size in SIZES.items()]
+        _figure(args.out / f"{name}.svg", panels, 5)
+    writing = [
+        (SIZES[dataset], medians("ingest", dataset, workers=1)) for dataset in ("256k", "2m")
+    ]
+    _figure(args.out / "writing.svg", writing, 2)
 
 
 if __name__ == "__main__":
