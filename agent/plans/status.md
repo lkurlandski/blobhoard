@@ -7,17 +7,21 @@ release, then the benchmarks. Format before documentation is the agent's recomme
 format changes the documentation too; the user left that order open. Bug hunting is finished: no sixth general round.
 Stop for the user's review after each step.
 
-**Start here: step 4, the release.** First push `dev` (needs the user's approval) and wait for CI. Step 3 is done (2026-12-22): version 0.1.0 in `pyproject.toml`,
+**0.1.0 is released (2026-12-22)**, built from dev at 216b06b: on PyPI, tag `v0.1.0`, site published, `main` is the default
+branch; an installation from PyPI was tested. Steps 1 to 4 are done.
+**Start here: step 5, the benchmarks.** First look at job 1467929 when it has ended (see the deadline below).
+
+Before the release: step 3 was done (2026-12-22): version 0.1.0 in `pyproject.toml`,
 `CITATION.cff` and `uv.lock`; all checks, the documentation build and the guard pass. macOS is dropped
 (#113). On GitHub the `pypi` environment exists now (only `v*` tags) and `github-pages` allows `main`. The pending
 publisher on PyPI is confirmed by the user; it names `workflow.yml`, so our `publish.yml` was renamed to that. Step 2 is done (#109 to #112): the user went through the documentation in several
 rounds and had it committed on 2026-12-22. They have not commented on the last version of the guide (longer, on their
-request) or on the benchmark pages, so ask briefly whether anything is left. Nothing since 7499c17 is pushed; the public site still shows the old pages.
+request) or on the benchmark pages, so ask briefly whether anything is left.
 The unfinished cluster section of the benchmarks is in `agent/notes/m11-cluster-section.md`; its results go into
 `docs/benchmarks.md` and `docs/benchmark-details.md`. Step 1 is done and approved by the user (2026-12-22): #106 to #108,
 `agent/notes/m11-format-review.md`. The format is 1.0, no longer a draft; `docs/specification.md` section 3.1 has the rules for
 versions. `tests/data/format-1.0.zip` is never regenerated.
-The cluster's clone must not get these changes before its job has ended. Not pushed: c4b50e0 and the commits after it.
+The cluster's clone must not get these changes before its job has ended.
 
 **Pages of the site (#112, 2026-12-22):** `docs/guide.md`, `benchmarks.md` with `benchmark-details.md`,
 `api.md`, `specification.md` (was `format.md`). `benchmarks/README.md` only says how to run the benchmark; the cluster
@@ -72,8 +76,8 @@ directory and safe, but repeats need `/scratch`. So when job 1467929 has ended (
 briefly, whatever step is under way: errors in the log, number of disturbed measurements, `m9-cold-order.py`. Then ask
 the user whether to submit repeats.
 
-**Pushed:** everything up to 7499c17. Its CI run failed only because GitHub provided no macOS machine
-("not acquired by Runner"); Linux, lint, build, guard and documentation passed.
+**Pushed:** `dev` up to 216b06b, `main` and `v0.1.0`; all workflows pass. Ruff's cache can hide import-order errors that
+CI finds: use `ruff check --no-cache` before a push.
 
 ## The cluster job and what was done before (2026-12-22)
 
