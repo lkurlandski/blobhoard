@@ -2093,7 +2093,7 @@ class Writer:
             FormatError: A retained snapshot cannot be read; nothing was deleted.
         """
         self._require_open()
-        if keep_snapshots < 1 or keep_for_seconds < 0:
+        if keep_snapshots < 1 or not keep_for_seconds >= 0:  # also refuses NaN
             raise ValueError("keep_snapshots must be at least 1 and keep_for_seconds non-negative.")
         result = _maintain.gc(
             self._root,

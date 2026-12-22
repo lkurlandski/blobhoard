@@ -490,6 +490,21 @@ def test_crash_while_optimizing_leaves_a_consistent_store(
     _check(store, model)
 
 
+@pytest.mark.parametrize(
+    ("keep_snapshots", "keep_for_seconds"), [(0, 0.0), (1, -1.0), (1, float("nan"))]
+)
+def test_gc_refuses_an_invalid_retention(
+    store: Store, keep_snapshots: int, keep_for_seconds: float
+):
+    with store.writer() as w:
+        for i in range(3):
+            w.put(b"object %d" % i)
+            w.commit()
+        with pytest.raises(ValueError, match="keep_snapshots must be"):
+            w.gc(keep_snapshots=keep_snapshots, keep_for_seconds=keep_for_seconds)
+    assert len(store.snapshots()) == 4
+
+
 def test_fault_hook_names_are_reached(store: Store, monkeypatch: pytest.MonkeyPatch):
     seen: list[str] = []
     monkeypatch.setattr("blobhoard._snapshot.fault_hook", seen.append)
