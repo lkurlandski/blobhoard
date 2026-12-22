@@ -42,6 +42,7 @@ uv run pytest                            # public tests (--run-slow for large-ob
 uv run pytest release/tests              # release tooling tests
 uv run ruff format . && uv run ruff check .
 uv run ty check && uv run ty check --config-file release/ty.toml
+uv run --group docs sphinx-build -W docs docs/_build   # documentation site
 uv run python release/guard.py           # export + build + scan + test the export
 ```
 `/check` runs everything; `/guard` explains guard findings; `/decision` logs a decision.

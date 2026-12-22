@@ -30,10 +30,12 @@ example data (video clips). This also repairs CI: since 80c7d91 the README had n
 failure on Linux and in the guard. The macOS job of that run got no machine from GitHub (not our code). Do not pull into
 the cluster's clone before the job has ended. Later: cluster results into the README's Performance section.
 
-**Other work while the job runs (user, 2026-12-22):** PyPI preparation (full URLs in the README, description); a
-generative-AI statement in the README; a documentation site instead of `docs/guide.md` (tool not chosen yet; most text for
-a guide is in 45a2baa). The raw result file is not published. The `zipfile` report is not filed. At some point: another
-round of bug hunting, polishing and tests where needed (replaces "no fourth round" under Milestone 9).
+**Other work while the job runs (user, 2026-12-22):** done: PyPI preparation (full URLs in the README, description), the
+generative-AI statement (#101), the documentation site in `docs/` (#102; its text awaits the user's review). The site is not
+online yet: GitHub Pages must be enabled with "GitHub Actions" as the source, then `docs.yml` publishes on a push to
+`main` or when started by hand. Once online, link it from the README and `pyproject.toml`. The raw result file is not
+published. The `zipfile` report is not filed. Next, at some point: another round of bug hunting, polishing and tests
+where needed (replaces "no fourth round" under Milestone 9).
 
 ## Before that (2026-12-21)
 

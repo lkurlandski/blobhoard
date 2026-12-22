@@ -1,5 +1,5 @@
 """
-Tests for the documentation: the Python examples of the README run, in order, as one program.
+Tests for the documentation: the Python examples of each page run, in order, as one program.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-README = Path(__file__).resolve().parent.parent / "README.md"
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def _python_blocks(text: str) -> list[str]:
@@ -34,11 +34,14 @@ def _make_input(root: Path) -> None:
     (root / "retake.mp4").write_bytes(rng.randbytes(100_000))
 
 
-@pytest.mark.skipif(not README.is_file(), reason="the README is not part of this tree")
+@pytest.mark.parametrize("name", ["README.md", "docs/guide.md"])
 @pytest.mark.filterwarnings("ignore:This DataLoader will create:UserWarning")
-def test_readme_examples_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_examples_run(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip("torch")
-    blocks = _python_blocks(README.read_text())
+    page = ROOT / name
+    if not page.is_file():
+        pytest.skip(f"{name} is not part of this tree")
+    blocks = _python_blocks(page.read_text())
     assert len(blocks) >= 5
     _make_input(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -47,8 +50,8 @@ def test_readme_examples_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     previous = multiprocessing.get_start_method(allow_none=True)
     multiprocessing.set_start_method("fork", force=True)
     try:
-        namespace: dict[str, object] = {"__name__": "readme"}
+        namespace: dict[str, object] = {"__name__": "example"}
         for block in blocks:
-            exec(compile(block, str(README), "exec"), namespace)
+            exec(compile(block, str(page), "exec"), namespace)
     finally:
         multiprocessing.set_start_method(previous, force=True)

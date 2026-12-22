@@ -103,7 +103,8 @@ class StreamDataset[T](IterableDataset[T]):
         ValueError: Invalid arguments (see also `Store.stream`).
 
     Attributes:
-        batch_size, num_workers: The arguments.
+        batch_size: The loader's batch size, as given.
+        num_workers: The loader's number of workers, as given.
     """
 
     def __init__(

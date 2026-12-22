@@ -42,6 +42,12 @@ dev = [
 torch = ["torch>=2.4"]
 # Other storage systems, for performance comparisons; not installed by default.
 benchmarks = ["lmdb>=3.0", "matplotlib>=3.9", "webdataset>=1.0.2", "wids>=0.1.11"]
+# The documentation site in docs/; not installed by default.
+docs = [
+    "furo>=2025.12.19",
+    "myst-parser>=5.2.1",
+    "sphinx>=9.1.1",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.15,<0.14"]

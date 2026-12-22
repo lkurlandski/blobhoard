@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 build/
 dist/
+docs/_build/
 
 # Tool caches
 .pytest_cache/
