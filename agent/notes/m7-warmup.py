@@ -18,12 +18,13 @@ sys.path.insert(0, str(Path(__file__).parents[2] / "benchmarks"))
 
 import measure
 import numpy as np
-from data import prepare
 from run import Case
 from run import remove_store
 from run import shard_size
 from systems import SYSTEMS
 from systems import Stored
+
+from data import prepare
 
 STEP = 2
 SECONDS = 40
