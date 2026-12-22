@@ -543,6 +543,8 @@ class Store:
 
         Raises:
             LockedError: Another writer holds the lock.
+            FormatError: The store was written to by a newer version of blobhoard, which this
+                version can read but not change.
             ValueError: An option is out of range.
         """
         return Writer(
@@ -1288,6 +1290,7 @@ class Writer:
         self._closed = False
         try:
             self._base = View.load(self._root, self._store_id, None)
+            _snapshot.check_writable(self._root, [self._base.manifest])
             self._start_batch()
         except BaseException:
             _snapshot.release_lock(self._root, self._lock)
@@ -2095,7 +2098,8 @@ class Writer:
         one fixed snapshot for longer than that is reading.
 
         Raises:
-            FormatError: A retained snapshot cannot be read; nothing was deleted.
+            FormatError: A retained snapshot cannot be read, or a newer version of blobhoard wrote
+                a snapshot; nothing was deleted.
         """
         self._require_open()
         if keep_snapshots < 1 or not keep_for_seconds >= 0:  # also refuses NaN

@@ -4,7 +4,7 @@
 
 ## Good to Know
 
-- The on-disk format is a draft until the first release.
+- An older version of `blobhoard` can read a store that a newer one added features to, but not change it.
 - Filling a store is slower than writing raw files, tar archives or LMDB, partly because every object is
   checksummed.
 - There is one writer at a time, and every commit writes and syncs several files. Many tiny commits are

@@ -98,7 +98,7 @@ class Entry:
     Attributes:
         digest: The content digest.
         method: ZIP compression method (0 stored, 93 zstd).
-        crc: CRC-32 of the stored bytes.
+        crc: CRC-32 of the original object.
         size: Original size.
         stored_size: Bytes of entry data.
         header_offset: Offset of its local file header.

@@ -502,6 +502,20 @@ class _File:
         self.present = [c for c in schema if c.name in present]
         self._by_key = _select(self.present, "key = ?")
 
+    def version(self) -> tuple[int, int]:
+        """
+        The file's format version, (major, minor). Not checked when a store is opened, because
+        that reads more pages: the manifest's version covers the files it names.
+        """
+        try:
+            row = self.db.execute(
+                "SELECT value FROM blobhoard_info WHERE name = 'format_version'"
+            ).fetchone()
+            major, minor = json.loads(row[0])
+            return int(major), int(minor)
+        except (sqlite3.Error, TypeError, ValueError) as e:
+            raise FormatError(f"{self.path} has no valid format version: {e}") from None
+
     def lookup(self, key: str, schema: Sequence[Column]) -> Record | Literal[False] | None:
         try:
             row = self.db.execute(self._by_key, (key,)).fetchone()

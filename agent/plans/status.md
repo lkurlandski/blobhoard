@@ -7,6 +7,11 @@ release, then the benchmarks. Format before documentation is the agent's recomme
 format changes the documentation too; the user left that order open. Bug hunting is finished: no sixth general round.
 Stop for the user's review after each step.
 
+**Start here: step 2.** Step 1 is done and approved by the user (2026-12-22): #106 to #108,
+`agent/notes/m11-format-review.md`. The format is 1.0, no longer a draft; `docs/format.md` section 3.1 has the rules for
+versions. Change its text in step 2 only for clarity, not its rules. `tests/data/format-1.0.zip` is never regenerated.
+The cluster's clone must not get these changes before its job has ended. Not pushed: c4b50e0 and the commits after it.
+
 **Step 1: review the on-disk format.** After 0.1.0 people have data in it, so this is the last cheap moment to change it.
 - Input: `docs/format.md` (13 sections), `agent/design/design.md`, the format decisions in `agent/decisions.md`.
 - Compare every statement with the code, in both directions: does the code write exactly this, does the reader check it,

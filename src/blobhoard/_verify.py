@@ -123,6 +123,7 @@ def _check_indexes(view: View, found: Findings) -> list[tuple[str, _index.Index]
             found.add(path, str(e))
             continue
         good.append((path, index))
+        _check_file_version(view, path, index.version, found)
         for shard in index.shards:
             try:
                 size = (view.root / shard.path).stat().st_size
@@ -222,16 +223,34 @@ def _check_catalog_files(view: View, found: Findings, *, thorough: bool) -> bool
             continue
         try:
             if thorough:
+                _check_file_version(view, path, f.version(), found)
                 (result,) = f.db.execute("PRAGMA quick_check").fetchone()
                 if result != "ok":
                     found.add(path, f"SQLite quick_check: {result}")
                     ok = False
+        except FormatError as e:
+            found.add(path, str(e))
+            ok = False
         except sqlite3.DatabaseError as e:
             found.add(path, f"SQLite: {e}")
             ok = False
         finally:
             f.db.close()
     return ok
+
+
+def _check_file_version(view: View, path: str, version: tuple[int, int], found: Findings) -> None:
+    """
+    A file must not be of a newer version than the manifest that names it: only the manifest's
+    version is checked before a store is read or changed.
+    """
+    limit = view.manifest.version
+    if version[0] != limit[0] or version > limit:
+        found.add(
+            path,
+            f"The file has format {version[0]}.{version[1]}, but the manifest that names it has "
+            f"{limit[0]}.{limit[1]}.",
+        )
 
 
 def _check_catalog_checksum(view: View, path: str, sha256: str) -> None:

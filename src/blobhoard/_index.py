@@ -490,9 +490,7 @@ class Index:
                 raise FormatError(f"{self.path} is too small to be an index file.")
             self._map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         m = self._map
-        (magic, major, minor, bits, reserved1, n, c, s, reserved2, *offsets, reserved3) = (
-            _HEADER.unpack_from(m)
-        )
+        (magic, major, minor, bits, _, n, c, s, _, *offsets, _) = _HEADER.unpack_from(m)
         if magic != INDEX_MAGIC:
             raise FormatError(f"{self.path} is not an index file.")
         if major != INDEX_FORMAT_VERSION[0]:
@@ -500,8 +498,9 @@ class Index:
                 f"{self.path} has index format {major}.{minor}, which this version of blobhoard "
                 f"does not support (format {INDEX_FORMAT_VERSION[0]}.x). Upgrade blobhoard."
             )
-        if any(reserved1 + reserved2 + reserved3) or bits > MAX_FANOUT_BITS:
-            raise FormatError(f"{self.path} uses reserved header fields or too many fanout bits.")
+        # NOTE: reserved fields are ignored, so that a later minor version can use them.
+        if bits > MAX_FANOUT_BITS:
+            raise FormatError(f"{self.path} has too many fanout bits ({bits}).")
         self.version = (major, minor)
         self.fanout_bits = bits
 
@@ -1101,13 +1100,13 @@ def read_deletions(path: str | os.PathLike[str]) -> np.ndarray:
     raw = Path(path).read_bytes()
     if len(raw) < _DELETIONS_HEADER.size + TRAILER_SIZE:
         raise FormatError(f"{path} is too small to be a deletion list.")
-    magic, major, minor, reserved, count = _DELETIONS_HEADER.unpack_from(raw)
+    magic, major, minor, _, count = _DELETIONS_HEADER.unpack_from(raw)
     if magic != DELETIONS_MAGIC:
         raise FormatError(f"{path} is not a deletion list.")
-    if major != INDEX_FORMAT_VERSION[0] or any(reserved):
+    if major != INDEX_FORMAT_VERSION[0]:
         raise FormatError(
-            f"{path} has deletion list format {major}.{minor} or reserved fields that this "
-            f"version of blobhoard does not support. Upgrade blobhoard."
+            f"{path} has deletion list format {major}.{minor}, which this version of blobhoard "
+            f"does not support (format {INDEX_FORMAT_VERSION[0]}.x). Upgrade blobhoard."
         )
     if len(raw) != _DELETIONS_HEADER.size + 32 * count + TRAILER_SIZE:
         raise FormatError(f"{path}: the size does not match the digest count.")

@@ -1,8 +1,8 @@
-# blobhoard on-disk format, version 1.0 (draft)
+# blobhoard on-disk format, version 1.0
 
-**Status: draft.** This document is the contract between writers and readers: anyone can read
-or write a store from it, without the blobhoard package. It will be frozen as format 1.0 with
-the first release; until then it may still change.
+This document is the contract between writers and readers: anyone can read or write a store from
+it, without the blobhoard package. Version 1.0 is final: every later version of the package reads
+it, and changes to the format get a new version number (section 3.1).
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. All integers are
 unsigned and little-endian unless stated otherwise. "Hex digest" means the 64-character
@@ -43,7 +43,8 @@ create new files and never modify existing ones.
 - `<batch>` is an opaque identifier chosen by the writer for each commit or merge, unique
   within the store, matching `[0-9A-Za-z._-]{1,64}`. Writers SHOULD use a UTC timestamp
   followed by random hex (`20261213T101500Z-3f9a1c2e`) so that names sort by creation time.
-- `<seq>` is a 6-digit decimal shard sequence number within the batch, starting at `000000`.
+- `<seq>` is the decimal sequence number of a shard within the batch, starting at `000000`: at
+  least 6 digits, with leading zeros.
 - Readers MUST locate files only through manifests and index files, never by listing
   directories, except to find the newest snapshot (section 4.2).
 - Paths stored in manifests and index files are relative to the store root, use `/` as the
@@ -51,7 +52,7 @@ create new files and never modify existing ones.
 
 ## 3. Store descriptor: `blobhoard-store.json`
 
-A UTF-8 JSON object written once when the store is created:
+A UTF-8 JSON object:
 
 ```json
 {
@@ -66,21 +67,37 @@ A UTF-8 JSON object written once when the store is created:
 - `created`: RFC 3339 UTC timestamp.
 - Readers MUST ignore unknown members.
 
+To create a store, a writer makes the directories of section 2, publishes snapshot 1 (section 4.3)
+with empty lists of index and catalog files, and writes the descriptor last. So a directory with a
+descriptor always has a snapshot, and one without it is not a store.
+
 ### 3.1 Versioning
 
-`format_version` is `[major, minor]`. A reader that supports major version M:
+Every kind of file has a version `[major, minor]`: the store descriptor, manifests, shards, index
+files, deletion lists, catalog files and saved selections. The version of a manifest MUST be at
+least that of every index file, deletion list, catalog file and shard its snapshot uses, so it is
+enough to check the descriptor and the manifests. Verification MUST check that the versions of index
+and catalog files are not above that of the manifest.
 
-- MUST refuse to open a store whose major version is not M;
-- MUST open a store with the same major and a higher minor version, ignoring JSON members,
-  flag bits and reserved fields it does not understand, **unless** a file it needs uses a
-  value that this document requires to be zero or lists as the only allowed values (for
-  example a compression method other than 0 or 93), in which case it MUST refuse that file
-  with a clear error rather than misread it.
+A **reader** that supports version M.m:
 
-Minor versions may add optional features (new manifest members, new flags, new methods
-signalled by fields that v1.0 restricts). Anything that changes the meaning of an existing
-field is a major version. Binary files (index, deletion list) carry their own
-`[major, minor]` with the same rules.
+- MUST refuse a file whose major version is not M;
+- MUST read a file with major version M and a higher minor version. It ignores what it does not
+  know: JSON members, reserved header fields, and tables, indexes and rows of a catalog file (section
+  10.3). It MUST NOT ignore a compression method or row flags it does not know (section 7.3), because
+  they change how an object is read: it MUST refuse to read such an object, with a clear error.
+
+A **writer** that supports version M.m MUST NOT change a store (commit, merge, or delete files) if
+the store descriptor or the manifest it starts from has a higher version. Before it deletes files it
+MUST check every manifest in `snapshots/`. Otherwise it would drop members and tables it does not
+know, or delete files that only a newer version knows are in use.
+
+Writers SHOULD give a manifest the lowest version that describes its snapshot, so that older
+versions keep working with stores that do not use new features.
+
+A minor version may add what older readers can ignore or refuse by these rules: JSON members, uses of
+reserved fields, row flags, compression methods, tables. Anything that would make an older reader
+return wrong results is a major version.
 
 ## 4. Snapshot manifests: `snapshots/<number>.json`
 
@@ -141,10 +158,11 @@ removes old manifests).
 
 ### 4.3 Commit protocol
 
-A writer publishes snapshot `n` as follows:
+A writer that starts from the current snapshot `n - 1` publishes snapshot `n` as follows:
 
 1. Write and `fsync` every new shard, index file, deletion list and catalog file under their
-   final names. These names are new, so no reader can be referring to them yet.
+   final names, then `fsync` the directories that hold them. These names are new, so no reader can
+   be referring to them yet.
 2. Write the manifest to a unique temporary file under `tmp/`, `fsync` it.
 3. Create `snapshots/<n>.json` as a **hard link** to the temporary file (`link(2)`). If the
    link fails because the name exists, another writer committed first: the commit MUST fail.
@@ -359,17 +377,20 @@ rows are stable for the lifetime of a snapshot and are what saved selections ref
 | 8 | 2 | major version | 1 |
 | 10 | 2 | minor version | 0 |
 | 12 | 1 | fanout bits `b` | 0 to 32 |
-| 13 | 3 | reserved | 0 |
+| 13 | 3 | reserved | 0; readers ignore it |
 | 16 | 8 | object count `N` | |
 | 24 | 8 | chunk count `C` | |
 | 32 | 4 | shard count `S` | |
-| 36 | 4 | reserved | 0 |
+| 36 | 4 | reserved | 0; readers ignore it |
 | 40 | 8 | fanout table offset | |
 | 48 | 8 | lookup column offset | |
 | 56 | 8 | location column offset | |
 | 64 | 8 | chunk table offset | |
 | 72 | 8 | shard table offset | |
-| 80 | 16 | reserved | 0 |
+| 80 | 16 | reserved | 0; readers ignore it |
+
+Readers MUST NOT assume that the trailer directly follows the shard table: a later minor version may
+add sections between them.
 
 ### 7.3 Location column
 
@@ -380,7 +401,7 @@ rows are stable for the lifetime of a snapshot and are what saved selections ref
 | 0 | 32 | digest |
 | 32 | 4 | shard number (index into the shard table) |
 | 36 | 2 | method: 0 or 93 (as in the shard) |
-| 38 | 2 | flags: 0 in v1.0 |
+| 38 | 2 | flags: 0; readers MUST refuse to read an object with other flags |
 | 40 | 8 | data offset in the shard (first byte after the local header) |
 | 48 | 8 | stored size (bytes of entry data) |
 | 56 | 8 | original size |
@@ -461,7 +482,7 @@ out of the shard table. Merging changes rows, so it produces a new snapshot.
 | 8 | magic: ASCII `BHDELET` followed by one zero byte |
 | 2 | major version: 1 |
 | 2 | minor version: 0 |
-| 4 | reserved: 0 |
+| 4 | reserved: 0; readers ignore it |
 | 8 | count `D` |
 | `32 * D` | digests, strictly increasing |
 | 32 | SHA-256 of every preceding byte |
@@ -484,7 +505,8 @@ Readers MUST NOT create, read or wait for the lock.
 
 Each catalog file is an SQLite 3 database. Published catalog files are immutable; readers SHOULD
 open them with the URI parameter `immutable=1`, which disables all locking and is safe on any
-filesystem. Writers SHOULD publish catalog files with a 65,536-byte page size.
+filesystem. Writers SHOULD publish catalog files with a 65,536-byte page size. The text encoding MUST
+be UTF-8, and a published file MUST NOT be in WAL mode or need a journal.
 
 ### 10.1 Tables
 
@@ -519,10 +541,11 @@ columns present in this file, JSON, same shape as the manifest's `schema`).
 
 ### 10.2 User columns
 
-Names match `[a-z][a-z0-9_]{0,62}`, are not `key`, `digest` or `size`, and have type
-`INTEGER`, `REAL`, `TEXT` or `BLOB`. All are nullable. A column marked `indexed` in the schema
-has an SQL index named `records_<name>` in every catalog file that contains the column. Columns
-can be added in later snapshots; a catalog file without a column has the value NULL for it.
+Names match `[a-z][a-z0-9_]{0,62}`, are not `key`, `digest` or `size`, and have type `INTEGER`,
+`REAL`, `TEXT` or `BLOB`. A value has the type of its column or is NULL; NaN is stored as NULL,
+because SQLite has no NaN. A column marked `indexed` in the schema has an SQL index named
+`records_<name>` in every catalog file that contains the column. Columns can be added in later
+snapshots; a catalog file without a column has the value NULL for it.
 
 ### 10.3 Combining catalog files
 
@@ -555,10 +578,11 @@ It is a ZIP archive whose entries all use method 0 (stored):
 | `columns/<name>.offsets.npy`, `columns/<name>.data.npy` | TEXT or BLOB column: `<u8` offsets, shape `(n + 1,)`, starting at 0, non-decreasing, ending at the length of `data`; `u1` data (UTF-8 for TEXT). Value `i` is `data[offsets[i]:offsets[i+1]]` |
 | `columns/<name>.null.npy` | `bool`, shape `(n,)`: true where the value is NULL (the other arrays then hold 0 or an empty value). Present only if some value is NULL |
 
-Arrays are NumPy `.npy` files (format 1.0 or 2.0, C order, no object dtypes). Writers SHOULD
-start every entry's data on a 64-byte boundary (by padding the local header's extra field, as in
-section 5.3), so that readers can memory-map the arrays in place. An object's column values come
-from the smallest of its keys whose record matched the selection's query.
+Arrays are NumPy `.npy` files (format 1.0 or 2.0, C order, no object dtypes). Writers SHOULD start
+the data of every `.npy` entry on a 64-byte boundary, so that readers can memory-map the arrays in
+place, by adding an extra-field block (ID `0xD935`, holding only zero bytes) to the local header. An
+object's column values come from the smallest of its keys whose record matched the selection's
+query.
 
 Rows are valid only for the snapshot named in `selection.json`; readers MUST check `store_id`
 and `snapshot` before using them. Digests do not depend on the snapshot: a reader MAY map them to
@@ -568,17 +592,17 @@ rows), reporting digests that snapshot does not contain.
 ## 12. Garbage
 
 A file under `shards/`, `index/` or `catalog/` that no manifest in `snapshots/` references
-(directly, or through an index file's shard table) is garbage (dead space inside a referenced
-shard is not: only rewriting the shard reclaims it) and MAY be deleted, but only when
-no writer holds the lock. Files under `tmp/` are garbage when no writer holds the lock. Deleting a
-manifest makes its snapshot unavailable; writers SHOULD keep manifests for a retention period so
-that readers that opened them keep working.
+(directly, or through an index file's shard table) is garbage (dead space inside a referenced shard
+is not: only rewriting the shard reclaims it). Files under `tmp/` are garbage unless the writer that
+holds the lock uses them. Only a writer that holds the lock (section 9) may delete garbage and
+manifests, and it MUST follow section 3.1. Deleting a manifest makes its snapshot unavailable;
+writers SHOULD keep manifests for a retention period so that readers that opened them keep working.
 
 ## 13. Conformance summary
 
 A conforming **writer** produces shards that list correctly with a ZIP64-capable reader, indexes
 whose trailer hashes verify, catalog files that satisfy section 10, and publishes snapshots only
-through section 4.3.
+through section 4.3. It does not change stores of a newer version (section 3.1).
 
 A conforming **reader** finds the current snapshot as in section 4.2, refuses unsupported major
 versions, never writes to the store, never takes a lock, and verifies index trailers at least

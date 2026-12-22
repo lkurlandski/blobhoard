@@ -18,6 +18,7 @@ import secrets
 import socket
 import time
 from collections.abc import Callable
+from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
@@ -34,8 +35,10 @@ __all__ = [
     "FORMAT_VERSION",
     "Column",
     "Manifest",
+    "NewerFormatError",
     "Stats",
     "acquire_lock",
+    "check_writable",
     "fault",
     "fsync_dir",
     "list_snapshots",
@@ -114,14 +117,53 @@ def _write_durable(path: Path, data: bytes) -> None:
         os.close(fd)
 
 
-def _check_version(value: object, what: str) -> None:
-    if not isinstance(value, list) or len(value) != 2 or not all(isinstance(v, int) for v in value):
+class NewerFormatError(FormatError):
+    """
+    A file is not damaged, but of a format version that this version of blobhoard cannot handle.
+    """
+
+
+def _check_version(value: object, what: str) -> tuple[int, int]:
+    """
+    The format version of a JSON file, if it can be read.
+    """
+    major, minor = value if isinstance(value, list) and len(value) == 2 else (None, None)
+    if not isinstance(major, int) or not isinstance(minor, int):
         raise FormatError(f"{what} has an invalid format_version {value!r}.")
-    if value[0] != FORMAT_VERSION[0]:
-        raise FormatError(
-            f"{what} has format {value[0]}.{value[1]}, which this version of blobhoard does not "
+    if major != FORMAT_VERSION[0]:
+        raise NewerFormatError(
+            f"{what} has format {major}.{minor}, which this version of blobhoard does not "
             f"support (format {FORMAT_VERSION[0]}.x). Upgrade blobhoard."
         )
+    return major, minor
+
+
+def _check_minor(version: tuple[int, int], what: str) -> None:
+    if version > FORMAT_VERSION:
+        raise NewerFormatError(
+            f"{what} has format {version[0]}.{version[1]}. This version of blobhoard can read it, "
+            f"but writes only up to format {FORMAT_VERSION[0]}.{FORMAT_VERSION[1]} and would lose "
+            f"what a newer version added. Upgrade blobhoard to change the store."
+        )
+
+
+def check_writable(root: Path, manifests: Iterable[Manifest]) -> None:
+    """
+    Refuse to change a store that a newer minor version of the format was used in (format spec,
+    section 3.1): files and members this version does not know would be dropped or deleted.
+
+    Args:
+        root: The store.
+        manifests: The snapshots that the change starts from. A manifest's version is at least
+            that of every file it names, so those files need no check.
+
+    Raises:
+        NewerFormatError: The store descriptor or a manifest has a newer minor version.
+    """
+    path = root / DESCRIPTOR
+    _check_minor(_check_version(_load_json(path).get("format_version"), str(path)), str(path))
+    for manifest in manifests:
+        _check_minor(manifest.version, str(snapshot_path(root, manifest.number)))
 
 
 def _load_json(path: Path) -> dict[str, object]:
@@ -228,6 +270,7 @@ class Manifest:
         schema: The user columns.
         stats: Exact counts.
         message: The message given at commit.
+        version: The format version, (major, minor).
     """
 
     store_id: str
@@ -241,11 +284,12 @@ class Manifest:
     schema: tuple[Column, ...] = ()
     stats: Stats = field(default_factory=Stats)
     message: str = ""
+    version: tuple[int, int] = FORMAT_VERSION
 
     def to_json(self) -> bytes:
         data = {
             "format": "blobhoard-snapshot",
-            "format_version": list(FORMAT_VERSION),
+            "format_version": list(self.version),
             "store_id": self.store_id,
             "number": self.number,
             "parent": self.parent,
@@ -310,7 +354,7 @@ def read_manifest(root: Path, number: int, store_id: str) -> Manifest:
     where = str(path)
     if data.get("format") != "blobhoard-snapshot":
         raise FormatError(f"{where} is not a snapshot manifest.")
-    _check_version(data.get("format_version"), where)
+    version = _check_version(data.get("format_version"), where)
     if data.get("store_id") != store_id:
         raise FormatError(f"{where} belongs to another store.")
     if data.get("number") != number:
@@ -350,6 +394,7 @@ def read_manifest(root: Path, number: int, store_id: str) -> Manifest:
         schema=schema,
         stats=Stats(**counts),
         message=message if isinstance(message, str) else "",
+        version=version,
     )
 
 

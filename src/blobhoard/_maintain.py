@@ -543,7 +543,8 @@ def gc(
 
     Raises:
         FormatError: A retained snapshot cannot be read, so what it uses is unknown; nothing
-            was removed.
+            was removed. Also if any snapshot has a newer format version: it may use files that
+            this version does not know.
     """
     keep, remove = _retention(root, store_id, keep_snapshots, keep_for_seconds)
     used = _used_files(root, keep)
@@ -568,23 +569,28 @@ def _retention(
     opened it, however long ago it was created.
     """
     now = time.time()
+    manifests: list[_snapshot.Manifest] = []
     keep: list[_snapshot.Manifest] = []
     remove = []
     replaced = 0.0  # seconds since the next newer snapshot was created
     for rank, number in enumerate(reversed(_snapshot.list_snapshots(root))):
         try:
             manifest = _snapshot.read_manifest(root, number, store_id)
+        except _snapshot.NewerFormatError:
+            raise
         except FormatError:
             if rank < keep_snapshots:
                 raise
             remove.append(number)  # unreadable and not among the newest: nobody can use it
             replaced = _age(root, None, number, now)
             continue
+        manifests.append(manifest)
         if rank < keep_snapshots or replaced < keep_for_seconds:
             keep.append(manifest)
         else:
             remove.append(number)
         replaced = _age(root, manifest, number, now)
+    _snapshot.check_writable(root, manifests)
     return keep, remove
 
 

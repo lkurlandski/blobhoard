@@ -428,7 +428,7 @@ class LocalHeader:
     Attributes:
         name: The entry name.
         method: ZIP compression method (0 stored, 93 zstd).
-        crc: CRC-32 of the stored bytes.
+        crc: CRC-32 of the original object.
         size: Original size.
         stored_size: Bytes of entry data.
         alignment: Alignment recorded in the header's alignment block.

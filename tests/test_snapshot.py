@@ -8,7 +8,9 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -31,7 +33,7 @@ def root(tmp_path: Path) -> Path:
 
 
 def _manifest(number: int = 1, **changes: object) -> Manifest:
-    fields: dict[str, object] = {
+    fields: dict[str, Any] = {
         "store_id": STORE_ID,
         "number": number,
         "parent": number - 1 or None,
@@ -167,7 +169,7 @@ def test_manifest_without_exact_stats_is_refused(root: Path, stats: object):
 def test_unknown_manifest_members_are_ignored(root: Path):
     _snapshot.publish(root, _manifest(1))
     _rewrite(root, 1, format_version=[1, 3], future=[1, 2, 3])
-    assert _snapshot.read_manifest(root, 1, STORE_ID) == _manifest(1)
+    assert _snapshot.read_manifest(root, 1, STORE_ID) == replace(_manifest(1), version=(1, 3))
 
 
 ################################################################################

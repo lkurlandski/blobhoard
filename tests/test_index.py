@@ -291,8 +291,6 @@ def _open_patched(tmp_path: Path, data: bytes, offset: int, value: bytes) -> _in
     [
         (0, b"X", "not an index"),
         (8, struct.pack("<H", 2), "Upgrade blobhoard"),
-        (13, b"\1", "reserved"),
-        (80, b"\1", "reserved"),
         (12, b"\x21", "fanout bits"),
         (48, struct.pack("<Q", 100), "section offsets"),
     ],
@@ -307,6 +305,12 @@ def test_bad_header_raises_format_error(
 def test_minor_version_is_accepted(tmp_path: Path, index_bytes: bytes):
     index = _open_patched(tmp_path, index_bytes, 10, struct.pack("<H", 9))
     assert index.version == (1, 9)
+
+
+@pytest.mark.parametrize("offset", [13, 36, 80])
+def test_reserved_header_fields_are_ignored(tmp_path: Path, index_bytes: bytes, offset: int):
+    index = _open_patched(tmp_path, index_bytes, offset, b"\1")
+    assert index.locations.tobytes() == _index.Index(tmp_path / "a.idx").locations.tobytes()
 
 
 def test_flipped_byte_fails_verification(tmp_path: Path, index_bytes: bytes):
@@ -391,6 +395,15 @@ def test_corrupt_deletion_list_raises_format_error(tmp_path: Path):
     path.write_bytes(bytes(data))
     with pytest.raises(FormatError, match="trailer"):
         _index.read_deletions(path)
+
+
+def test_reserved_field_of_a_deletion_list_is_ignored(tmp_path: Path):
+    path = tmp_path / "a.del"
+    _index.write_deletions(path, [_digest(1)])
+    body = bytearray(path.read_bytes()[:-32])
+    body[12] = 1
+    path.write_bytes(bytes(body) + hashlib.sha256(body).digest())
+    assert _index.read_deletions(path).tolist() == [_digest(1)]
 
 
 def test_deletion_list_of_newer_major_version_is_refused(tmp_path: Path):
