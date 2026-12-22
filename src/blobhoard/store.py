@@ -94,6 +94,7 @@ _PY_TYPES: dict[str, ColumnType] = {"INTEGER": int, "REAL": float, "TEXT": str, 
 SOURCE_BLOCK = 8 << 20
 SEEK_TABLE_CACHE = 1024
 DEFAULT_OPEN_SHARDS = 16
+DIGEST_KEY_LENGTH = 64  # a digest in hex, the key of an object put without one
 
 # NOTE: one cache per process, shared by every Store, so that many stores (or many reopenings
 # of one) never hold more than its capacity of descriptors.
@@ -1715,12 +1716,19 @@ class Writer:
             self._after_put(stored.slot, may_commit=False)
             recording = False
 
+        def record_all() -> None:
+            while pending:
+                record_next()
+
         with ThreadPoolExecutor(threads, thread_name_prefix="blobhoard-put") as pool:
             try:
                 for key, source, meta in items:
                     taken = False
                     if key is not None:
                         _catalog.check_key(key)
+                        if len(key) == DIGEST_KEY_LENGTH and any(p[1] is None for p in pending):
+                            # The digest of an item in flight without a key may become this key.
+                            record_all()
                         # An earlier item of this call with the same key always ends with a
                         # record, so the key counts as taken before that is set.
                         taken = key in in_flight or self._current(key) is not None
@@ -1738,18 +1746,15 @@ class Writer:
                     if len(pending) >= 2 * threads:
                         record_next()
                     if self._commit_due():
-                        while pending:
-                            record_next()
+                        record_all()
                         self.commit()
-                while pending:
-                    record_next()
+                record_all()
             except BaseException:
                 # An item that could not be submitted (a bad key, metadata or iterator) stops
                 # the call where a sequential one would stop: the items before it keep their
                 # records. After a failed put, the items behind it get none.
                 if not recording:
-                    while pending:
-                        record_next()
+                    record_all()
                 raise
         return count
 

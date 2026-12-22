@@ -689,6 +689,30 @@ def test_parallel_put_many_skips_keys_put_earlier_in_the_same_call(store: Store)
     assert store.get("a") == b"first"
 
 
+@pytest.mark.parametrize("content", [b"the content", b"other content"])
+@pytest.mark.parametrize("skip_existing_keys", [False, True])
+@pytest.mark.parametrize("on_conflict", ["replace", "skip"])
+def test_parallel_put_many_sees_the_digest_keys_of_items_in_flight(
+    tmp_path: Path,
+    on_conflict: Literal["replace", "skip"],
+    skip_existing_keys: bool,
+    content: bytes,
+):
+    digest = Digest.of(b"the content")
+    items: list[_Item] = [
+        (None, b"the content", {"label": 1}),
+        (digest.hex(), content, {"label": 2}),
+    ]
+    outcomes = []
+    for threads in (1, 4):
+        s = blobhoard.create(tmp_path / f"t{threads}", schema={"label": int})
+        with s.writer(on_conflict=on_conflict) as w:
+            count = w.put_many(items, skip_existing_keys=skip_existing_keys, threads=threads)
+        s.refresh()
+        outcomes.append((count, _contents(s)))
+    assert outcomes[0] == outcomes[1]
+
+
 @pytest.mark.parametrize("shard_size", [1, 1 << 30])  # closed after every object, or never
 def test_a_skipped_parallel_put_keeps_content_another_item_relies_on(
     store: Store, monkeypatch: pytest.MonkeyPatch, shard_size: int
