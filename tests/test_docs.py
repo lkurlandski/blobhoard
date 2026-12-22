@@ -21,15 +21,17 @@ def _python_blocks(text: str) -> list[str]:
 
 def _make_input(root: Path) -> None:
     """
-    raw/<label>/<NNNN>.bin for labels 0 to 2, as the examples expect.
+    clips/<activity>/<video>/<clip>.mp4 and retake.mp4, as the examples expect.
     """
     rng = random.Random(0)
-    for label in range(3):
-        directory = root / "raw" / str(label)
-        directory.mkdir(parents=True)
-        for i in range(16):
-            size = 1_500_000 if i < 2 else rng.randrange(1_000, 300_000)
-            (directory / f"{i:04d}.bin").write_bytes(rng.randbytes(size))
+    for i, activity in enumerate(("cooking", "cycling", "swimming")):
+        for video in range(42 + 4 * i, 46 + 4 * i):
+            directory = root / "clips" / activity / f"v{video:04d}"
+            directory.mkdir(parents=True)
+            for clip in range(1, 9):
+                size = 1_500_000 if clip == 1 else rng.randrange(2_000, 300_000)
+                (directory / f"{clip:04d}.mp4").write_bytes(rng.randbytes(size))
+    (root / "retake.mp4").write_bytes(rng.randbytes(100_000))
 
 
 @pytest.mark.skipif(not README.is_file(), reason="the README is not part of this tree")

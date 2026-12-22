@@ -25,6 +25,16 @@ run here: the cluster's `uv` is 0.12.5, the project needs >= 0.13.15 (its scan p
 lmdb ingest lines kept from 1465493 report the old map as `allocated_bytes`; say so in the results, or use
 `disk_write_bytes`. Keep this clone clean until the job has ended. Then continue with "Next, in order" below.
 
+**README (approved by the user, 2026-12-22):** rewritten from the outline of 80c7d91; `tests/test_docs.py` creates its
+example data (video clips). This also repairs CI: since 80c7d91 the README had no Python examples, which was the only test
+failure on Linux and in the guard. The macOS job of that run got no machine from GitHub (not our code). Do not pull into
+the cluster's clone before the job has ended. Later: cluster results into the README's Performance section.
+
+**Other work while the job runs (user, 2026-12-22):** PyPI preparation (full URLs in the README, description); a
+generative-AI statement in the README; a documentation site instead of `docs/guide.md` (tool not chosen yet; most text for
+a guide is in 45a2baa). The raw result file is not published. The `zipfile` report is not filed. At some point: another
+round of bug hunting, polishing and tests where needed (replaces "no fourth round" under Milestone 9).
+
 ## Before that (2026-12-21)
 
 **Done:** the cluster analysis, the test suite, the two-node check (`agent/notes/m9-two-nodes.py`; R6 settled for
@@ -57,7 +67,7 @@ memory); cluster 256 GiB, 5 s, 64 GB, because real datasets usually do not fit i
 numbers between the machines. Then stop for the user's review.
 
 **Deadline:** `/scratch` is wiped on 2027-01-05. Afterwards remove the benchmark's directory and environment there.
-Commits on `dev` since b26ddad are not pushed; a push needs the user's approval.
+Every push needs the user's approval.
 
 ## The cluster session: the user's instructions (2026-12-18)
 
