@@ -1,0 +1,129 @@
+[project]
+name = "blobhoard"
+version = "0.1.0"
+description = "A fast and convenient storage system for machine learning on large, heterogeneous objects."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Luke Kurlandski" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+    "Intended Audience :: Science/Research",
+    "Topic :: System :: Archiving",
+]
+dependencies = [
+    "backports-zstd>=1.9 ; python_full_version < '3.14'",
+    "numpy>=2.0",
+]
+
+[project.urls]
+Documentation = "https://lukekurlandski.com/blobhoard/"
+Repository = "https://github.com/lkurlandski/blobhoard"
+
+[project.optional-dependencies]
+torch = ["torch>=2.4"]
+
+[project.scripts]
+blobhoard = "blobhoard.cli:run"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.100",
+    "pre-commit>=4.0",
+    "pytest>=8.3",
+    "ruff>=0.12",
+    "ty>=1.4",
+]
+# The PyTorch adapters' tests; on Linux from PyTorch's CPU-only index (see [tool.uv.sources]),
+# which avoids several GB of GPU libraries.
+torch = ["torch>=2.4"]
+# Other storage systems, for performance comparisons; not installed by default.
+benchmarks = ["lmdb>=3.0", "matplotlib>=3.9", "webdataset>=1.0.2", "wids>=0.1.11"]
+# The documentation site in docs/; not installed by default.
+docs = [
+    "furo>=2025.12.19",
+    "myst-parser>=5.2.1",
+    "sphinx>=9.1.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+# Keep local and CI builds on the same uv (setup-uv reads this too).
+required-version = ">=0.13.15,<0.14"
+default-groups = ["dev", "torch"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+# PyPI's Linux wheels are CUDA builds; other platforms' PyPI wheels are CPU-only already.
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[tool.uv.build-backend]
+module-name = "blobhoard"
+module-root = "src"
+# The sdist gets the package, the tests and the top-level public files; nothing else.
+source-include = ["tests/**"]
+source-exclude = ["**/__pycache__/**", "**/*.pyc"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "SIM", "RUF", "C4", "PT", "PTH", "PL", "TID", "N", "S", "BLE", "A",
+]
+ignore = [
+    "PLR2004", # magic numbers are normal in format code (offsets, sizes)
+    "PLR0913", # argument counts are reviewed by hand
+    "S101",    # assert is fine; tests rely on it and the library uses it for invariants only
+]
+
+[tool.ruff.lint.isort]
+force-single-line = true
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "PLR"]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.ty.environment]
+python-version = "3.12"
+extra-paths = ["tests"]
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.pytest.ini_options]
+minversion = "8.3"
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+xfail_strict = true
+filterwarnings = ["error"]
+markers = [
+    "slow: long-running tests (large objects); skipped unless --run-slow is given",
+    "real_data: benchmarks on a real dataset; needs BLOBHOARD_REAL_DATA=<path>",
+]
