@@ -625,8 +625,11 @@ class Stream(Iterable[Item]):
         """Position after the last item yielded; save it with the training checkpoint. Only
         the stream of a whole rank knows it (a single worker's stream raises ``ValueError``)."""
     def load_state_dict(self, state: StreamState) -> None:
-        """Continue exactly after the saved position; a worker's stream skips its share. The
-        selection, shuffle, window, seed, partitioning and ``uneven`` must match (checked)."""
+        """Continue after the saved position; a worker's stream skips its share. The selection,
+        shuffle, window, seed and ``uneven`` must match (checked). With the state's world size,
+        number of workers and batch size (1 for a plain stream) the order is exactly that of an
+        uninterrupted stream; with others, what is left of the epoch is shuffled and dealt again.
+        All ranks may load the same state, and must after a change of setup (#114)."""
     def set_epoch(self, epoch: int) -> None:
         """From the start of `epoch`; with the epoch of a state just loaded, keeps its position."""
 
@@ -641,7 +644,12 @@ class StreamState(TypedDict):
     num_workers: int
     uneven: str
     consumed: int
-    """Items yielded by this rank in this epoch (across its workers)."""
+    """Items yielded by this rank (across its workers) since the last change of setup."""
+    batch_size: int
+    steps: int
+    """Batches taken by this rank since the last change of setup."""
+    earlier: list[list[int]]
+    """Setups used before in this epoch: [world_size, num_workers, batch_size, steps] each."""
 
 # ----------------------------------------------------------------------------------------------
 # Reports and errors

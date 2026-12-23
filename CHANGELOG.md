@@ -4,6 +4,11 @@
 
 - `Store.get_many` reads many objects, or the same range of each, faster than one `get` or `read` after another.
   `MapDataset` reads the batches of a `DataLoader` the same way.
+- A stream can be resumed with another number of processes or workers or another batch size, in the middle of an epoch.
+  The objects that are left are shuffled again and dealt to the new setup. States saved by 0.1.0 still load, with the
+  number of processes and workers they were saved with.
+- Fixed: a state loaded with another batch size than it was saved with could repeat some objects and skip others without
+  an error.
 
 ## 0.1.0 (2026-12-22)
 

@@ -821,7 +821,8 @@ class Store:
 
         The order is a pure function of (selection, shuffle, window, seed, epoch, rank,
         world_size, num_workers, uneven): rerunning with the same arguments yields the same
-        items, on any machine.
+        items, on any machine. (A stream resumed with another world size, number of workers or
+        batch size continues in a new order: see `Stream.load_state_dict`.)
 
         Partitioning: `rank`/`world_size` default to the `RANK`/`WORLD_SIZE` environment
         variables (else 0/1). `num_workers` splits each rank's share between that many workers;
