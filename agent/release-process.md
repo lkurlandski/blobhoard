@@ -69,8 +69,8 @@ live in `agent/.gitignore` and `.claude/.gitignore`.
 GitHub setup: make `main` the default branch once it exists (until the first release only
 `dev` exists). Contributors open pull requests against `dev`.
 
-`release/publish.py` and `git push` are `ask` rules in `.claude/settings.json`: an agent may
-run them only after the user approves each time.
+`.claude/settings.json` allows an agent to run `git push origin dev`. `release/publish.py` and all
+other pushes (`main`, tags, with options) are `ask` rules: only after the user approves each time.
 
 ## Commit attribution settings (Claude Code)
 

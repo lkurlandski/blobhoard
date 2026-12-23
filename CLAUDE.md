@@ -30,8 +30,9 @@ One repository, two branches with **unrelated histories**:
   wording; change it only when the user asks.
 - A PostToolUse hook scans exported files after each edit; fix findings immediately.
 - Never add a path to `public-paths.txt` or an `[[allow]]` entry to `release/guard.toml`
-  without asking. `git push` and `release/publish.py` always need the user's explicit
-  approval (they are `ask` rules in `.claude/settings.json`); ask before running them.
+  without asking. `git push origin dev` is allowed. Any other push (`main`, tags, with
+  options) and `release/publish.py` need the user's explicit approval each time (they are `ask`
+  rules in `.claude/settings.json`); ask before running them.
 - Run the guard (`/guard`) before declaring any phase or milestone done.
 
 ## Commands

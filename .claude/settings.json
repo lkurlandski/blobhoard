@@ -11,11 +11,17 @@
       "Bash(uv sync:*)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
-      "Bash(git log:*)"
+      "Bash(git log:*)",
+      "Bash(git push origin dev)"
     ],
     "ask": [
       "Bash(uv run python release/publish.py:*)",
-      "Bash(git push:*)"
+      "Bash(git push)",
+      "Bash(git push -*)",
+      "Bash(git push * -*)",
+      "Bash(git push *main*)",
+      "Bash(git push * v*)",
+      "Bash(git -C * push*)"
     ]
   },
   "hooks": {
