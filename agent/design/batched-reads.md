@@ -62,7 +62,7 @@ of each object, since whole objects are announced.
 ## Details
 
 - Objects of a batch are looked up first, on the calling thread. The hints go out in pieces of 128 KiB.
-- Objects stored in more than 64 MiB get no hint, as in streams: reading one is already sequential.
+- Reads of more than 64 MiB get no hint, as in streams: they are already sequential. A small range of a larger object does.
 - A range of a compressed object gets no hint: which bytes it needs is known only after reading its frame table.
 - Neighbouring objects are **not** merged into one read, although I suggested that before. The writer places objects at
   random, so neighbours are rare: for 32 random objects of a 1 TiB store, about 0.001 pairs lie within 1 MiB.

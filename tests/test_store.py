@@ -621,7 +621,7 @@ def test_get_many_announces_compressed_objects_only_whole(store: Store, hints: l
     assert hints == _expected_hints(store, "t", 0, store.stat("t").stored_size)
 
 
-def test_get_many_does_not_announce_large_objects(
+def test_get_many_does_not_announce_large_reads(
     store: Store, hints: list[Hint], monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(store_module, "HINT_LARGEST", 5000)
@@ -632,6 +632,9 @@ def test_get_many_does_not_announce_large_objects(
     store.refresh()
     assert list(store.get_many(["k1", "k0"])) == contents[::-1]
     assert hints == _expected_hints(store, "k0", 0, 5000)
+    hints.clear()
+    assert list(store.get_many(["k1"], size=100)) == [contents[1][:100]]  # a small part of one
+    assert hints == _expected_hints(store, "k1", 0, 100)
 
 
 def test_get_many_reads_ahead_within_its_budget(store: Store, hints: list[Hint]):

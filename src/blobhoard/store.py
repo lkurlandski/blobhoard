@@ -98,7 +98,7 @@ DIGEST_KEY_LENGTH = 64  # a digest in hex, the key of an object put without one
 # Bytes per hint to the kernel. Linux cuts a longer hint off at the device's read-ahead size,
 # which is 128 KiB by default.
 HINT_BLOCK = 128 << 10
-# Objects stored in more bytes than this get no hint: reading one is already sequential.
+# Reads of more bytes than this get no hint: they are sequential already.
 HINT_LARGEST = 64 << 20
 # Objects looked up ahead of the one being read at most, whatever their size.
 MAX_AHEAD = 64
@@ -1021,14 +1021,14 @@ class Store:
         Tell the kernel that a range of an object will be read soon, so that it starts fetching it.
 
         Returns:
-            The bytes announced: 0 for objects above `HINT_LARGEST`, and for a part of a
+            The bytes announced: 0 for reads above `HINT_LARGEST`, and for a part of a
             compressed object, whose place is known only after reading the frame table.
         """
         whole = size is None and not offset
-        if loc.stored_size > HINT_LARGEST or (loc.method == _zip.METHOD_ZSTD and not whole):
+        if loc.method == _zip.METHOD_ZSTD and not whole:
             return 0
         stop = loc.stored_size if size is None else min(offset + size, loc.stored_size)
-        if offset >= stop:
+        if offset >= stop or stop - offset > HINT_LARGEST:
             return 0
         shard = self._open_shard(view, path)
         for start in range(offset, stop, HINT_BLOCK):
