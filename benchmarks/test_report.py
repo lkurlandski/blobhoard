@@ -1,52 +1,92 @@
 """
-Tests of the numbers derived from results, and of the datasets' shape.
+Tests of the numbers derived from results, of the choice of random reads, and of the datasets'
+shape.
 """
+
+import json
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
 import results
+from data import DATASET_BYTES
 from data import DATASETS
-from data import SPREAD
+from data import SPREADS
 from data import sizes_of
 
-
-def _line(system: str, seconds: float, **changed: object) -> results.Line:
-    return {
-        "suite": "stream",
-        "system": system,
-        "dataset": "2m",
-        "changed": changed,
-        "parameters": {"order": "shuffled", "workers": 8},
-        "result": {"measured_seconds": seconds},
-    }
+MiB = 1 << 20
 
 
-def test_names_show_changed_settings() -> None:
-    assert results.name_of(_line("blobhoard", 9)) == "blobhoard"
-    assert results.name_of(_line("blobhoard", 9, shuffle="exact")) == "blobhoard exact"
-    assert results.name_of(_line("sqlite", 9, page_size=4096)) == "sqlite page_size=4096"
+def _curve(seconds: int, speed: float, start: float = 0.0) -> results.Curve:
+    """
+    A stream that begins `start` seconds late and then runs at `speed` MiB/s.
+    """
+    times = np.arange(0.5, seconds + 0.1, 0.5)
+    return [(float(t), int(max(0.0, t - start) * speed * MiB)) for t in times]
 
 
-def test_short_streams_and_other_parameters_are_left_out() -> None:
-    assert results.too_short(_line("files", 4.9))
-    assert not results.too_short(_line("files", 5.1))
-    lines = [_line("files", 9), _line("lmdb", 9)]
-    assert len(results.group(lines, "stream", lambda x: (x["system"],), workers=8)) == 2
-    assert not results.group(lines, "stream", lambda x: (x["system"],), workers=16)
+def test_a_slow_start_does_not_count() -> None:
+    fast, slow = results.speeds_of([[_curve(20, 100, start=1.5)], [_curve(60, 10)]])
+    assert fast == pytest.approx(100)
+    assert slow == pytest.approx(10)
 
 
-def test_streams_repeated_with_a_shorter_warm_up_replace_the_others() -> None:
-    lines = [_line("files", 9), _line("files", 4), _line("files", 9)]
-    for line, workers, warm_up in zip(lines, (8, 32, 32), (10, 10, 5), strict=True):
-        line["parameters"] |= {"workers": workers, "warm_up": warm_up}
-    assert results.shortest_warm_up(lines) == [lines[0], lines[2]]
+def test_all_streams_get_the_shorter_warm_up_if_one_is_short() -> None:
+    late = [_curve(30, 10, start=4)]
+    assert results.speeds_of([late])[0] == pytest.approx(10)
+    # With 2 s instead of 5 s, some of the late start counts.
+    assert results.speeds_of([late, [_curve(8, 100)]])[0] < 9.5
+
+
+def test_subsets_are_added_up() -> None:
+    assert results.is_short([_curve(4, 100)])
+    assert not results.is_short([_curve(4, 100)] * 3)
+    assert results.speeds_of([[_curve(4, 100, start=1)] * 3], (2.0,))[0] == pytest.approx(100)
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_no_object_is_read_in_two_random_measurements(dataset: str) -> None:
+    sizes = sizes_of(dataset, 1)
+    seen: set[int] = set()
+    for what, cache, readers in results.random_kinds(dataset):
+        for repetition in range(results.REPETITIONS):
+            parameters = {"what": what, "cache": cache, "readers": readers}
+            parameters["repetition"] = repetition
+            work = results.random_work(dataset, sizes, parameters)
+            assert len(work) == readers
+            objects = {position for mine in work for position, _ in mine}
+            assert len(objects) >= 100
+            assert not objects & seen
+            seen |= objects
+
+
+def test_random_speeds_compare_the_reads_all_systems_made() -> None:
+    def line(latencies: list[float]) -> dict[str, Any]:
+        parameters = {"what": "whole", "cache": "cold", "readers": 1, "repetition": 0}
+        result = {"latencies_ms": [latencies]}
+        return {"dataset": "2m", "scale": 0.1, "parameters": parameters, "result": result}
+
+    slow, fast = results.random_speeds([line([20.0] * 10), line([10.0] * 10 + [500.0] * 5)])
+    assert fast == pytest.approx(2 * slow)
+
+
+def test_the_last_line_of_a_measurement_counts(tmp_path: Path) -> None:
+    file = tmp_path / "results.jsonl"
+    written = [{"environment": {}}, {"id": "a", "x": 1}, {"id": "b", "x": 2}, {"id": "a", "x": 3}]
+    file.write_text("\n".join(map(json.dumps, written)))
+    environments, lines = results.load([file])
+    assert len(environments) == 1
+    assert [line["x"] for line in lines] == [3, 2]
 
 
 @pytest.mark.parametrize("name", DATASETS)
 @pytest.mark.parametrize("scale", [0.1, 1])
 def test_sizes_have_the_intended_shape_at_every_scale(name: str, scale: float) -> None:
-    relative = np.log(sizes_of(name, scale) / DATASETS[name])
+    sizes = sizes_of(name, scale)
+    relative = np.log(sizes / DATASETS[name])
     assert abs(np.median(relative)) < 0.02
-    assert relative.std() == pytest.approx(SPREAD, rel=0.03)
-    assert sizes_of(name, scale).sum() == pytest.approx(120e9 * scale, rel=0.02)
+    assert relative.std() == pytest.approx(SPREADS[name], rel=0.03)
+    assert sizes.sum() == pytest.approx(DATASET_BYTES[name] * scale, rel=0.02)
+    assert sizes.max() < 1e9  # SQLite's limit

@@ -6,32 +6,37 @@ advice is followed, and where that leaves a choice, the options are fields that 
 measurement (README.md says which and why). The fields are recorded with every result.
 
 Common ground:
-    * Every read returns a complete `bytes` object, so nothing is left to be paged in later.
+    * Every read returns a complete copy of the object in memory, so nothing is left to be paged in
+      later.
     * An ingest may leave data in the page cache; the caller flushes it before stopping the clock.
     * Objects have string keys. `data.key_of` makes them, in ingestion order.
-    * Iteration comes in two forms: `iterate` in one process, as a plain Python loop would do it,
-      and `load` through PyTorch's `DataLoader` with worker processes. `shuffle` selects the
-      system's customary way of shuffling, which is not equally random in every system.
+    * `load` streams through PyTorch's `DataLoader`, always shuffled. The `shuffle` setting of a
+      system says how: "exact" (any object can come next), or the system's own approximation, which
+      gets about 256 MiB of objects per worker to draw from.
 """
 
 from __future__ import annotations
 
 import contextlib
 import functools
+import importlib
 import io
 import itertools
 import json
+import mmap
 import multiprocessing
 import os
+import pickle
 import sqlite3
 import threading
-from collections import deque
+import warnings
 from collections.abc import Callable
 from collections.abc import Iterable
-from collections.abc import Iterator
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from typing import BinaryIO
 from typing import ClassVar
 from typing import Literal
@@ -39,14 +44,18 @@ from typing import Protocol
 from typing import cast
 from typing import override
 
+import h5py
 import lmdb
 import numpy as np
 import torch
 import wids
 from torch.utils.data import DataLoader
 from torch.utils.data import Dataset
+from torch.utils.data import SubsetRandomSampler
 from webdataset import compat
 from webdataset import writer
+from wids import wids as wids_module
+from wids import wids_mmtar
 
 import blobhoard
 from blobhoard.torch import StreamDataset
@@ -58,7 +67,16 @@ GiB = 1 << 30
 MAX_BATCH = 32
 BATCH_BYTES = 64 * MiB
 
-type Decode[T] = Callable[[bytes], T]
+WINDOW_BYTES = 256 * MiB
+"""What an approximate shuffle draws from, per worker."""
+HINT = 128 << 10
+"""Bytes announced to the kernel at once: it cuts a hint off at the disk's read-ahead size."""
+
+type Data = bytes | memoryview
+type Name = int | bytes
+"""What a stream calls an object: its position in the source, or its SHA-256."""
+type Decode[T] = Callable[[Name, Data], T]
+type Batch = Literal["loop", "threads", "hints"]
 
 
 @dataclass(frozen=True)
@@ -90,8 +108,8 @@ class Reader(Protocol):
     An open store in one process and thread.
     """
 
-    def get(self, key: str, /) -> bytes: ...
-    def read(self, key: str, offset: int, size: int, /) -> bytes: ...
+    def get(self, key: str, /) -> Data: ...
+    def read(self, key: str, offset: int, size: int, /) -> Data: ...
     def close(self) -> None: ...
 
 
@@ -110,88 +128,120 @@ class System(Protocol):
     stored: ClassVar[tuple[str, ...]]
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None: ...
-    def reader(self, path: Path, *, random: bool = True) -> Reader: ...
-    def iterate(self, stored: Stored, *, shuffle: bool, seed: int) -> Iterator[bytes]: ...
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        """
+        A function that opens a reader for the thread that calls it.
+        """
+        ...
+
     def load[T](
-        self, stored: Stored, decode: Decode[T], *, shuffle: bool, seed: int, workers: int
-    ) -> Iterable[list[T]]: ...
+        self,
+        stored: Stored,
+        decode: Decode[T],
+        *,
+        seed: int,
+        workers: int,
+        positions: np.ndarray | None = None,
+    ) -> Iterable[list[T]]:
+        """
+        A shuffled pass over all objects, or over those at `positions`.
+        """
+        ...
 
 
 ################################################################################
-# Iteration over systems with random access
+# Many objects at once, and loading from systems with random access
 ################################################################################
+
+
+def many(
+    open_reader: Callable[[], Reader], batch: Batch, threads: int
+) -> Callable[[Sequence[str]], Iterable[Data]]:
+    """
+    A function that reads a batch of objects in one of three ways: one after another, with a pool of
+    threads, or one after another after announcing all of them to the kernel (raw files only).
+    """
+    if batch == "threads":
+        local = threading.local()
+
+        def initialize() -> None:
+            local.reader = open_reader()
+
+        pool = ThreadPoolExecutor(threads, initializer=initialize)
+        started = threading.Barrier(threads)
+        list(pool.map(lambda _: started.wait(), range(threads)))  # every thread opens its reader
+        return lambda keys: pool.map(lambda key: cast(Data, local.reader.get(key)), keys)
+    reader = open_reader()
+    if batch == "hints":
+        return cast(_FilesReader, reader).get_announced
+    return lambda keys: map(reader.get, keys)
 
 
 class _KeyedDataset[T](Dataset[T]):
     """
-    Map-style dataset over a `Reader`, opened by each worker for itself.
+    Map-style dataset over a `Reader`, opened by each worker for itself. The loader asks for whole
+    batches (`__getitems__`).
     """
 
-    def __init__(self, open_reader: Callable[[], Reader], count: int, decode: Decode[T]) -> None:
-        self._open_reader = open_reader
-        self._count = count
+    def __init__(self, system: Keyed, stored: Stored, decode: Decode[T]) -> None:
+        self._system = system
+        self._stored = stored
         self._decode = decode
-        self._reader: Reader | None = None
+        self._many: Callable[[Sequence[str]], Iterable[Data]] | None = None
 
     def __len__(self) -> int:
-        return self._count
+        return self._stored.count
 
     @override
     def __getitem__(self, index: int) -> T:
-        if self._reader is None:
-            self._reader = self._open_reader()
-        return self._decode(self._reader.get(key_of(index)))
+        return self.__getitems__([index])[0]
+
+    def __getitems__(self, indices: list[int]) -> list[T]:
+        if self._many is None:
+            system = self._system
+            self._many = many(system.opener(self._stored.path), system.batch, system.threads)
+        found = self._many([key_of(i) for i in indices])
+        return [self._decode(i, data) for i, data in zip(indices, found, strict=True)]
 
 
-def _load_keyed[T](
-    system: Files | Lmdb | Sqlite,
-    stored: Stored,
-    decode: Decode[T],
-    *,
-    shuffle: bool,
-    seed: int,
-    workers: int,
-) -> Iterable[list[T]]:
-    open_reader = functools.partial(system.reader, stored.path, random=shuffle)
-    loader = DataLoader(
-        _KeyedDataset(open_reader, stored.count, decode),
-        batch_size=stored.batch_size,
-        shuffle=shuffle,
-        generator=torch.Generator().manual_seed(seed),
-        num_workers=workers,
-        prefetch_factor=system.prefetch_factor if workers else None,
-        collate_fn=list,
-    )
-    return cast(Iterable[list[T]], loader)
-
-
-def _iterate_keyed(
-    open_reader: Callable[[], Reader], stored: Stored, *, shuffle: bool, seed: int, threads: int
-) -> Iterator[bytes]:
+@dataclass(frozen=True)
+class Keyed:
     """
-    Every object, read ahead by `threads` threads that each call `open_reader` once.
+    A system whose streams are random reads: PyTorch's sampler draws a new order of the keys.
+
+    Attributes:
+        batch: How a worker reads the objects of a batch (see `many`).
+        threads: Threads per worker, for `batch="threads"`.
+        prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
+            default.
     """
-    order = np.arange(stored.count)
-    if shuffle:
-        order = np.random.default_rng(seed).permutation(stored.count)
-    positions = iter(order.tolist())
-    local = threading.local()
-    readers: list[Reader] = []
 
-    def get(position: int) -> bytes:
-        reader = cast(Reader | None, getattr(local, "reader", None))
-        if reader is None:
-            reader = local.reader = open_reader()
-            readers.append(reader)
-        return reader.get(key_of(position))
+    batch: Batch = "loop"
+    threads: int = 8
+    prefetch_factor: int = 2
 
-    with ThreadPoolExecutor(threads) as pool:
-        pending = deque(pool.submit(get, p) for p in itertools.islice(positions, 2 * threads))
-        while pending:
-            yield pending.popleft().result()
-            pending.extend(pool.submit(get, p) for p in itertools.islice(positions, 1))
-    for reader in readers:
-        reader.close()
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        raise NotImplementedError
+
+    def load[T](
+        self,
+        stored: Stored,
+        decode: Decode[T],
+        *,
+        seed: int,
+        workers: int,
+        positions: np.ndarray | None = None,
+    ) -> Iterable[list[T]]:
+        chosen = range(stored.count) if positions is None else positions.tolist()
+        loader = DataLoader(
+            _KeyedDataset(self, stored, decode),
+            batch_size=stored.batch_size,
+            sampler=SubsetRandomSampler(chosen, generator=torch.Generator().manual_seed(seed)),
+            num_workers=workers,
+            prefetch_factor=self.prefetch_factor if workers else None,
+            collate_fn=list,
+        )
+        return cast(Iterable[list[T]], loader)
 
 
 ################################################################################
@@ -214,6 +264,15 @@ class _FilesReader:
         finally:
             os.close(fd)
 
+    def get_announced(self, keys: Sequence[str]) -> Iterable[bytes]:
+        files = [open(_file_path(self._root, key), "rb", buffering=0) for key in keys]  # noqa: SIM115 - closed below, after all were announced
+        for file in files:
+            for offset in range(0, os.fstat(file.fileno()).st_size, HINT):
+                os.posix_fadvise(file.fileno(), offset, HINT, os.POSIX_FADV_WILLNEED)
+        for file in files:
+            with file:
+                yield cast(bytes, file.read())
+
     def close(self) -> None:
         pass
 
@@ -223,22 +282,14 @@ def _file_path(root: str, key: str) -> str:
 
 
 @dataclass(frozen=True)
-class Files:
+class Files(Keyed):
     """
     One file per object, 1000 to a directory, written by a pool of threads.
-
-    Attributes:
-        read_threads: Threads that read ahead when iterating in one process.
-        prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
-            default.
     """
 
     name: ClassVar[str] = "files"
     parallel_ingest: ClassVar[bool] = True
     stored: ClassVar[tuple[str, ...]] = ()
-
-    read_threads: int = 4
-    prefetch_factor: int = 2
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         for first in range(0, len(source), 1000):
@@ -255,19 +306,9 @@ class Files:
             for _ in pool.map(write, range(0, len(source), 64)):
                 pass
 
-    def reader(self, path: Path, *, random: bool = True) -> Reader:
-        return _FilesReader(path)
-
-    def iterate(self, stored: Stored, *, shuffle: bool, seed: int) -> Iterator[bytes]:
-        open_reader = functools.partial(self.reader, stored.path)
-        return _iterate_keyed(
-            open_reader, stored, shuffle=shuffle, seed=seed, threads=self.read_threads
-        )
-
-    def load[T](
-        self, stored: Stored, decode: Decode[T], *, shuffle: bool, seed: int, workers: int
-    ) -> Iterable[list[T]]:
-        return _load_keyed(self, stored, decode, shuffle=shuffle, seed=seed, workers=workers)
+    @override
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        return functools.partial(_FilesReader, path)
 
 
 ################################################################################
@@ -275,22 +316,84 @@ class Files:
 ################################################################################
 
 
+def in_processes(
+    source: Source, workers: int, write: Callable[[int, tuple[int, int]], None]
+) -> None:
+    """
+    Call `write(worker, (start, stop))` in one process per worker, each for as many bytes.
+    """
+    bounds = np.searchsorted(
+        np.cumsum(source.objects["size"]), np.linspace(0, source.total_bytes, workers + 1)
+    ).tolist()
+    bounds[-1] = len(source)
+    context = multiprocessing.get_context("fork")
+    processes = [
+        context.Process(target=write, args=(worker, span))
+        for worker, span in enumerate(itertools.pairwise(bounds))
+    ]
+    for p in processes:
+        p.start()
+    for p in processes:
+        p.join()
+    if any(p.exitcode != 0 for p in processes):
+        raise RuntimeError("A writer process failed.")
+
+
+INDEX = "wids-index.pickle"
+
+
+def index_tar_shards(path: Path) -> None:
+    """
+    Scan the shards once and save where their objects are. `wids` keeps no index and would
+    scan each shard again in every process that opens it.
+    """
+    shards = {}
+    for file in sorted(path.glob("*.tar")):
+        with file.open("rb") as stream:
+            shard = wids_module.IndexedTarSamples(path=str(file), stream=stream)
+            reader = cast(wids_mmtar.MMIndexedTar, shard.reader)
+            shards[file.name] = reader.by_name, reader.by_index, shard.samples
+            shard.close()
+    (path / INDEX).write_bytes(pickle.dumps(shards))
+
+
+def _open_indexed(file: Path, index: tuple[Any, Any, Any]) -> object:
+    """
+    What `wids` keeps of an open shard, made from the saved index instead of a scan.
+    """
+    reader = wids_mmtar.MMIndexedTar.__new__(wids_mmtar.MMIndexedTar)
+    reader.cleanup_callback = None
+    reader.stream = file.open("rb")
+    reader.mmapped_file = mmap.mmap(reader.stream.fileno(), 0, access=mmap.ACCESS_READ)
+    reader.by_name, reader.by_index, samples = index
+    shard = wids_module.IndexedTarSamples.__new__(wids_module.IndexedTarSamples)
+    shard.path, shard.stream = str(file), reader.stream
+    shard.reader, shard.samples = reader, samples
+    return shard
+
+
 class _WidsReader:
     """
-    `wids` finds objects by number. Ours are numbered by their keys, so no table is needed.
+    `wids` finds objects by number. Ours are numbered by their keys, so no table is needed. Every
+    shard is opened at once and stays open.
     """
 
-    def __init__(self, path: Path, open_shards: int) -> None:
+    def __init__(self, path: Path) -> None:
         listed = json.loads((path / "index.json").read_text())["shardlist"]
         shards = [shard | {"url": str(path / shard["url"])} for shard in listed]
-        with contextlib.redirect_stderr(io.StringIO()):  # it announces every dataset
+        # It announces every dataset, and warns that many open shards need many file descriptors.
+        with contextlib.redirect_stderr(io.StringIO()), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
             self._dataset = wids.ShardListDataset(
                 shards,
                 localname=lambda name: name,  # the shards are local: read them in place
-                lru_size=open_shards,
+                lru_size=len(shards) + 1,
                 transformations=[],
                 keep=True,
             )
+        saved = pickle.loads((path / INDEX).read_bytes())  # noqa: S301 - written by `index_tar_shards`
+        for name, index in saved.items():
+            self._dataset.cache.lru[str(path / name)] = _open_indexed(path / name, index)
 
     def get(self, key: str) -> bytes:
         return cast(bytes, self._dataset[int(key)][".bin"].getvalue())
@@ -318,10 +421,7 @@ class WebDataset:
         shard_divisor: Shards are this many times smaller than asked for. A worker process reads
             whole shards, so with more of them the work is spread more evenly.
         shuffle_bytes: Expected content of the shuffle buffer of one process. The library counts
-            items, so this is divided by the mean object size. The default is what blobhoard's
-            default window holds.
-        open_shards: Shards `wids` keeps open; its default of 10 would open one for nearly every
-            random read.
+            items, so this is divided by the mean object size.
         read_buffer: Bytes per read of a stream (GOPEN_BUFFER); -1 leaves it to Python.
         prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
             default.
@@ -333,33 +433,17 @@ class WebDataset:
 
     write_buffer: int = 1 * MiB
     shard_divisor: int = 2
-    shuffle_bytes: int = 256 * MiB
-    open_shards: int = 128
+    shuffle_bytes: int = WINDOW_BYTES
     read_buffer: int = -1
     prefetch_factor: int = 2
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         path.mkdir(parents=True)
-        if workers == 1:
-            self._write(source, path, 0, (0, len(source)), shard_size)
-            self._write_index(path)
-            return
-        bounds = np.searchsorted(
-            np.cumsum(source.objects["size"]), np.linspace(0, source.total_bytes, workers + 1)
-        ).tolist()
-        bounds[-1] = len(source)
-        processes = [
-            multiprocessing.get_context("fork").Process(
-                target=self._write, args=(source, path, worker, (start, stop), shard_size)
-            )
-            for worker, (start, stop) in enumerate(itertools.pairwise(bounds))
-        ]
-        for p in processes:
-            p.start()
-        for p in processes:
-            p.join()
-        if any(p.exitcode != 0 for p in processes):
-            raise RuntimeError("A WebDataset writer process failed.")
+        in_processes(
+            source,
+            workers,
+            lambda worker, span: self._write(source, path, worker, span, shard_size),
+        )
         self._write_index(path)
 
     def _write_index(self, path: Path) -> None:
@@ -400,31 +484,28 @@ class WebDataset:
                 shards.write({"__key__": key, "bin": data})
         (path / f"{worker:02d}.part").write_text(json.dumps(finished))
 
-    def reader(self, path: Path, *, random: bool = True) -> Reader:
-        return _WidsReader(path, self.open_shards)
-
-    def _dataset(self, stored: Stored, *, shuffle: bool, seed: int) -> compat.WebDataset:
-        os.environ["GOPEN_BUFFER"] = str(self.read_buffer)
-        shards = sorted(str(p) for p in stored.path.glob("*.tar"))
-        dataset = compat.WebDataset(
-            shards, shardshuffle=len(shards) if shuffle else False, seed=seed, empty_check=False
-        )
-        if shuffle:
-            mean = stored.total_bytes / stored.count
-            items = max(2, round(self.shuffle_bytes / mean))
-            return cast(compat.WebDataset, dataset.shuffle(items, seed=seed))
-        return dataset
-
-    def iterate(self, stored: Stored, *, shuffle: bool, seed: int) -> Iterator[bytes]:
-        for sample in self._dataset(stored, shuffle=shuffle, seed=seed):
-            yield cast(bytes, sample["bin"])
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        return functools.partial(_WidsReader, path)
 
     def load[T](
-        self, stored: Stored, decode: Decode[T], *, shuffle: bool, seed: int, workers: int
+        self,
+        stored: Stored,
+        decode: Decode[T],
+        *,
+        seed: int,
+        workers: int,
+        positions: np.ndarray | None = None,
     ) -> Iterable[list[T]]:
+        os.environ["GOPEN_BUFFER"] = str(self.read_buffer)
+        shards = sorted(str(p) for p in stored.path.glob("*.tar"))
+        dataset = compat.WebDataset(shards, shardshuffle=len(shards), seed=seed, empty_check=False)
+        if positions is not None:
+            chosen = frozenset(positions.tolist())
+            dataset = dataset.select(lambda sample: int(sample["__key__"]) in chosen)
+        items = max(2, round(self.shuffle_bytes * stored.count / stored.total_bytes))
         dataset = (
-            self._dataset(stored, shuffle=shuffle, seed=seed)
-            .map(lambda sample: decode(sample["bin"]))
+            dataset.shuffle(items, seed=seed)
+            .map(lambda sample: decode(int(sample["__key__"]), sample["bin"]))
             .batched(stored.batch_size, collation_fn=None)
         )
         loader = compat.WebLoader(
@@ -472,7 +553,7 @@ class _LmdbReader:
 
 
 @dataclass(frozen=True)
-class Lmdb:
+class Lmdb(Keyed):
     """
     One LMDB environment, loaded in key order without syncing until the end.
 
@@ -480,11 +561,7 @@ class Lmdb:
         engine: The major version of LMDB: 0 (0.9, the binding's default) or 1.
         writemap: Write through a writable memory map instead of `write` calls.
         transaction_bytes: Bytes written per transaction during ingest.
-        random_readahead: Keep the kernel's read-ahead on for random reads too (streams always
-            have it).
-        read_threads: Threads that read ahead when iterating in one process.
-        prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
-            default.
+        readahead: Keep the kernel's read-ahead on.
     """
 
     name: ClassVar[str] = "lmdb"
@@ -494,9 +571,7 @@ class Lmdb:
     engine: int = 0
     writemap: bool = True
     transaction_bytes: int = 64 * MiB
-    random_readahead: bool = True
-    read_threads: int = 4
-    prefetch_factor: int = 2
+    readahead: bool = True
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -528,26 +603,14 @@ class Lmdb:
                         item = next(items, None)
             env.sync(True)
 
-    def _open(self, path: Path, *, random: bool) -> lmdb.Environment:
+    @override
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        # A process may open an environment only once, so its threads share it.
         # NOTE: lock=False is safe because nothing writes, and needed where locks do not work.
-        readahead = self.random_readahead or not random
-        return lmdb.open(
-            str(path), readonly=True, lock=False, readahead=readahead, max_spare_txns=8
+        env = lmdb.open(
+            str(path), readonly=True, lock=False, readahead=self.readahead, max_spare_txns=64
         )
-
-    def reader(self, path: Path, *, random: bool = True) -> Reader:
-        return _LmdbReader(self._open(path, random=random))
-
-    def iterate(self, stored: Stored, *, shuffle: bool, seed: int) -> Iterator[bytes]:
-        env = self._open(stored.path, random=shuffle)  # at most one per process
-        return _iterate_keyed(
-            lambda: _LmdbReader(env), stored, shuffle=shuffle, seed=seed, threads=self.read_threads
-        )
-
-    def load[T](
-        self, stored: Stored, decode: Decode[T], *, shuffle: bool, seed: int, workers: int
-    ) -> Iterable[list[T]]:
-        return _load_keyed(self, stored, decode, shuffle=shuffle, seed=seed, workers=workers)
+        return functools.partial(_LmdbReader, env)
 
 
 ################################################################################
@@ -579,16 +642,13 @@ class _SqliteReader:
 
 
 @dataclass(frozen=True)
-class Sqlite:
+class Sqlite(Keyed):
     """
     One database with the objects in a blob column, loaded in one transaction.
 
     Attributes:
         page_size: The database page size.
         auto_vacuum: INCREMENTAL keeps a map of pages that also speeds up seeking within a blob.
-        read_threads: Threads that read ahead when iterating in one process.
-        prefetch_factor: Batches that each worker of a data loader prepares ahead; 2 is PyTorch's
-            default.
     """
 
     name: ClassVar[str] = "sqlite"
@@ -597,8 +657,6 @@ class Sqlite:
 
     page_size: int = 16384
     auto_vacuum: Literal["NONE", "INCREMENTAL"] = "INCREMENTAL"
-    read_threads: int = 4
-    prefetch_factor: int = 2
 
     def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -620,19 +678,189 @@ class Sqlite:
         db.execute("COMMIT")
         db.close()
 
-    def reader(self, path: Path, *, random: bool = True) -> Reader:
-        return _SqliteReader(path)
+    @override
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        return functools.partial(_SqliteReader, path)
 
-    def iterate(self, stored: Stored, *, shuffle: bool, seed: int) -> Iterator[bytes]:
-        open_reader = functools.partial(self.reader, stored.path)
-        return _iterate_keyed(
-            open_reader, stored, shuffle=shuffle, seed=seed, threads=self.read_threads
+
+################################################################################
+# HDF5
+################################################################################
+
+
+class _Hdf5Reader:
+    def __init__(self, path: Path) -> None:
+        self._file: Any = h5py.File(path, "r", locking=False)
+        self._ends = self._file["ends"][:] if "ends" in self._file else None
+        self._data: Any = self._file["data"] if "ends" in self._file else None
+
+    def get(self, key: str) -> memoryview:
+        if self._ends is None:
+            return self._copy(self._file[f"{key[:-3]}/{key}"], 0, None)
+        position = int(key)
+        start = int(self._ends[position - 1]) if position else 0
+        return self._copy(self._data, start, int(self._ends[position]))
+
+    def read(self, key: str, offset: int, size: int) -> memoryview:
+        if self._ends is None:
+            found = self._file[f"{key[:-3]}/{key}"]
+            return self._copy(found, offset, min(offset + size, len(found)))
+        position = int(key)
+        start = (int(self._ends[position - 1]) if position else 0) + offset
+        return self._copy(self._data, start, min(start + size, int(self._ends[position])))
+
+    @staticmethod
+    def _copy(data: h5py.Dataset, start: int, stop: int | None) -> memoryview:
+        return memoryview(data[start:stop])
+
+    def close(self) -> None:
+        self._file.close()
+
+
+@dataclass(frozen=True)
+class Hdf5(Keyed):
+    """
+    One HDF5 file, uncompressed and contiguous. `h5py` runs one call at a time in a process, so
+    threads would not help.
+
+    Attributes:
+        layout: "array" puts all objects into one byte array, with a second array of where each
+            ends; "objects" makes a dataset for each, 1000 to a group.
+    """
+
+    name: ClassVar[str] = "hdf5"
+    parallel_ingest: ClassVar[bool] = False
+    stored: ClassVar[tuple[str, ...]] = ("layout",)
+
+    layout: Literal["array", "objects"] = "array"
+
+    def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with h5py.File(path, "w", libver="latest") as file:
+            if self.layout == "objects":
+                for key, data in source.items():
+                    file.create_dataset(f"{key[:-3]}/{key}", data=np.frombuffer(data, np.uint8))
+                return
+            ends = np.cumsum(source.objects["size"])
+            file.create_dataset("ends", data=ends)
+            array = file.create_dataset("data", (source.total_bytes,), np.uint8)
+            start = 0
+            for (_, data), end in zip(source.items(), ends.tolist(), strict=True):
+                array[start:end] = np.frombuffer(data, np.uint8)
+                start = end
+
+    @override
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        return functools.partial(_Hdf5Reader, path)
+
+
+################################################################################
+# MosaicML Streaming
+################################################################################
+
+
+def _streaming() -> Any:
+    """
+    The package. It needs an older NumPy than the others get, so it has an environment of its own
+    and is imported only where it is used.
+    """
+    return importlib.import_module("streaming")
+
+
+class _MdsReader:
+    def __init__(self, path: Path) -> None:
+        self._dataset = _streaming().LocalDataset(str(path))
+
+    def get(self, key: str) -> bytes:
+        return cast(bytes, self._dataset[int(key)]["data"])
+
+    def read(self, key: str, offset: int, size: int) -> bytes:
+        # NOTE: there are no partial reads; the library copies the whole object.
+        return self.get(key)[offset : offset + size]
+
+    def close(self) -> None:
+        pass
+
+
+def _write_mds(source: Source, path: Path, span: tuple[int, int], shard_size: int) -> None:
+    columns = {"key": "str", "data": "bytes"}
+    with _streaming().MDSWriter(out=str(path), columns=columns, size_limit=shard_size) as writer:
+        for key, data in source.items(*span):
+            writer.write({"key": key, "data": bytes(data)})
+
+
+@dataclass(frozen=True)
+class Mds(Keyed):
+    """
+    MosaicML Streaming's shards, stored and read locally. Parallel ingest gives each process its own
+    shards. A part of the objects is streamed with random reads, for which the package has a dataset
+    class; its streaming dataset only takes whole shards.
+
+    Attributes:
+        shard_bytes: Size of a shard, or of the largest object if that is more. 64 MiB is the
+            package's default; 1 GiB was not faster.
+        shuffle: "window" is the package's default algorithm with a block as large as the windows of
+            all workers together, "exact" its global shuffle.
+    """
+
+    name: ClassVar[str] = "mds"
+    parallel_ingest: ClassVar[bool] = True
+    stored: ClassVar[tuple[str, ...]] = ("shard_bytes",)
+
+    shard_bytes: int = 64 * MiB
+    shuffle: Literal["window", "exact"] = "window"
+
+    def ingest(self, source: Source, path: Path, *, workers: int, shard_size: int) -> None:
+        # An object that does not fit into a shard makes the library write an empty one before it.
+        largest = int(source.objects["size"].max()) + MiB
+        limit = max(min(self.shard_bytes, shard_size), largest)
+        in_processes(
+            source,
+            workers,
+            lambda worker, span: _write_mds(source, path / f"{worker:02d}", span, limit),
+        )
+        _streaming().base.util.merge_index(str(path), keep_local=True)
+
+    @override
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        return functools.partial(_MdsReader, path)
+
+    @override
+    def load[T](
+        self,
+        stored: Stored,
+        decode: Decode[T],
+        *,
+        seed: int,
+        workers: int,
+        positions: np.ndarray | None = None,
+    ) -> Iterable[list[T]]:
+        if positions is not None:
+            return super().load(stored, decode, seed=seed, workers=workers, positions=positions)
+        streaming = _streaming()
+        streaming.base.util.clean_stale_shared_memory()  # what an interrupted run left behind
+        window = WINDOW_BYTES * max(1, workers) * stored.count / stored.total_bytes
+        dataset = streaming.StreamingDataset(
+            local=str(stored.path),
+            batch_size=stored.batch_size,
+            shuffle=True,
+            shuffle_seed=seed,
+            shuffle_algo="naive" if self.shuffle == "exact" else "py1e",
+            shuffle_block_size=max(2, round(window)),
+            num_canonical_nodes=1,
         )
 
-    def load[T](
-        self, stored: Stored, decode: Decode[T], *, shuffle: bool, seed: int, workers: int
-    ) -> Iterable[list[T]]:
-        return _load_keyed(self, stored, decode, shuffle=shuffle, seed=seed, workers=workers)
+        def collate(samples: list[dict[str, Any]]) -> list[T]:
+            return [decode(int(sample["key"]), sample["data"]) for sample in samples]
+
+        loader = DataLoader(
+            dataset,
+            batch_size=stored.batch_size,
+            num_workers=workers,
+            prefetch_factor=self.prefetch_factor if workers else None,
+            collate_fn=collate,
+        )
+        return cast(Iterable[list[T]], loader)
 
 
 ################################################################################
@@ -697,30 +925,30 @@ class Blobhoard:
             if self.optimize:
                 writer.optimize()
 
-    def reader(self, path: Path, *, random: bool = True) -> Reader:
-        return blobhoard.open(path)
-
-    def iterate(self, stored: Stored, *, shuffle: bool, seed: int) -> Iterator[bytes]:
-        with blobhoard.open(stored.path) as store:
-            for item in store.stream(
-                shuffle=self.shuffle if shuffle else "none",
-                seed=seed,
-                window=self.window,
-                prefetch_bytes=self.prefetch_bytes,
-                prefetch_threads=self.prefetch_threads,
-                read_size=self.read_size,
-            ):
-                yield item.read()
+    def opener(self, path: Path) -> Callable[[], Reader]:
+        return functools.partial(blobhoard.open, path)
 
     def load[T](
-        self, stored: Stored, decode: Decode[T], *, shuffle: bool, seed: int, workers: int
+        self,
+        stored: Stored,
+        decode: Decode[T],
+        *,
+        seed: int,
+        workers: int,
+        positions: np.ndarray | None = None,
     ) -> Iterable[list[T]]:
+        store = blobhoard.open(stored.path)
+        selection = None
+        if positions is not None:
+            selection = store.select(keys=map(key_of, positions.tolist()))
         dataset = StreamDataset(
-            blobhoard.open(stored.path),
-            decode=lambda item: decode(item.read()),
+            store,
+            selection,
+            # The key would need a lookup in the catalog, the digest is at hand.
+            decode=lambda item: decode(bytes(item.digest), item.read()),
             batch_size=stored.batch_size,
             num_workers=workers,
-            shuffle=self.shuffle if shuffle else "none",
+            shuffle=self.shuffle,
             seed=seed,
             window=self.window,
             prefetch_bytes=self.prefetch_bytes,
@@ -734,5 +962,5 @@ class Blobhoard:
 
 
 SYSTEMS: dict[str, type[System]] = {
-    cls.name: cls for cls in (Blobhoard, Files, WebDataset, Lmdb, Sqlite)
+    cls.name: cls for cls in (Blobhoard, Files, WebDataset, Lmdb, Sqlite, Hdf5, Mds)
 }

@@ -115,10 +115,8 @@ def stream(
         start = time.perf_counter()
         if fraction < 1:
             sizes = stream_part(stored, fraction, seed)
-        elif workers == 0:
-            sizes = ([len(d)] for d in system.iterate(stored, shuffle=True, seed=seed))
         else:
-            sizes = system.load(stored, len, shuffle=True, seed=seed, workers=workers)
+            sizes = system.load(stored, lambda _, data: len(data), seed=seed, workers=workers)
         for batch in sizes:
             now = time.perf_counter() - start
             first = first or now

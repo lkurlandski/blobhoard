@@ -1,86 +1,231 @@
 """
-Reading result files, and the numbers that the tables and figures share.
+Which random reads are made, reading result files, and the numbers derived from them.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import statistics
 from collections import defaultdict
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-type Line = dict[str, Any]
+import numpy as np
 
+from data import sizes_of
+
+type Line = dict[str, Any]
+type Curve = list[tuple[float, int]]
+"""(seconds, bytes that had arrived by then) of a stream."""
+
+MiB = 1 << 20
+
+WARM_UPS = (5.0, 2.0)
+"""Seconds left out at the start of a stream: the second value if the first leaves too little."""
 MIN_MEASURED = 5.0
 """Seconds. A shorter stream says more about its first moments than about its speed."""
 
-ORDER = ("blobhoard", "blobhoard exact", "files", "webdataset", "lmdb", "sqlite")
+REPETITIONS = 5
+RANGE_SIZE = 64 << 10
+READS = 20_000
+WARM_READS = 2000
+CACHED = ("32k", "2m")
+RANGES = "128m"
+BATCHES = ("batch", "batch 2")
+BATCH = 32
+
+ORDER = ("blobhoard", "files", "webdataset", "lmdb", "sqlite", "hdf5", "mds")
+
+################################################################################
+# Streams
+################################################################################
+
+
+def _after(curves: list[Curve], warm_up: float) -> tuple[float, int]:
+    """
+    (seconds, bytes) without the first `warm_up` seconds of each curve.
+    """
+    seconds, delivered = 0.0, 0
+    for curve in curves:
+        rest = [point for point in curve if point[0] >= warm_up]
+        if rest:
+            seconds += rest[-1][0] - rest[0][0]
+            delivered += rest[-1][1] - rest[0][1]
+    return seconds, delivered
+
+
+def is_short(curves: list[Curve]) -> bool:
+    """
+    Whether a stream ended too early to say how fast it was.
+    """
+    return _after(curves, WARM_UPS[-1])[0] < MIN_MEASURED
+
+
+def speeds_of(runs: list[list[Curve]], warm_ups: tuple[float, ...] = WARM_UPS) -> list[float]:
+    """
+    The steady speeds of streams that are to be compared, in MiB/s. All get the same warm-up: the
+    first that leaves enough of each. A stream that is too short for any counts from its start.
+    """
+    chosen = warm_ups[-1]
+    for warm_up in warm_ups:
+        if all(_after(curves, warm_up)[0] >= MIN_MEASURED for curves in runs):
+            chosen = warm_up
+            break
+    speeds = []
+    for curves in runs:
+        seconds, delivered = _after(curves, chosen)
+        if seconds < 1:
+            seconds = sum(curve[-1][0] for curve in curves)
+            delivered = sum(curve[-1][1] for curve in curves)
+        speeds.append(delivered / seconds / MiB)
+    return speeds
+
+
+################################################################################
+# Random reads
+################################################################################
+
+
+def random_kinds(dataset: str) -> list[tuple[str, str, int]]:
+    """
+    (what, cache, readers) of the random reads of a dataset.
+    """
+    kinds = [("whole", "cold", 1), ("whole", "cold", 8)]
+    if dataset == RANGES:
+        return [*kinds, ("range", "cold", 1)]
+    # Of objects of 128 MiB there are too few, and a batch of them would be several GB.
+    kinds += [(what, "cold", 1) for what in BATCHES]
+    return kinds + ([("whole", "warm", 1)] if dataset in CACHED else [])
+
+
+def random_work(
+    dataset: str, sizes: np.ndarray, parameters: dict[str, Any]
+) -> list[list[tuple[int, int]]]:
+    """
+    The reads of each reader process: (position of the object, offset). The same for every system.
+
+    Every kind of read and every repetition has its own part of one random order of the objects, so
+    that no object of a store is read twice: a file server may still have it in memory.
+    """
+    kinds = random_kinds(dataset)
+    what, cache, readers = (parameters[k] for k in ("what", "cache", "readers"))
+    part = parameters["repetition"] * len(kinds) + kinds.index((what, cache, readers))
+    order = np.random.default_rng(0).permutation(len(sizes))
+    mine = np.array_split(order, REPETITIONS * len(kinds))[part]
+    rng = np.random.default_rng(part)
+    if what == "range":
+        mine = rng.choice(mine, READS)
+        offsets = rng.integers(0, np.maximum(1, sizes[mine] - RANGE_SIZE))
+    else:
+        mine = mine[: WARM_READS if cache == "warm" else READS]
+        offsets = np.zeros(len(mine), dtype=np.int64)
+    work = list(zip(mine.tolist(), offsets.tolist(), strict=True))
+    return [work[reader::readers] for reader in range(readers)]
+
+
+@functools.cache
+def _sizes(dataset: str, scale: float) -> np.ndarray:
+    return sizes_of(dataset, scale)
+
+
+def random_speeds(lines: list[Line]) -> list[float]:
+    """
+    MiB/s of random reads by several systems of the same objects, over those that all of them read
+    in the time they had.
+    """
+    first = lines[0]
+    sizes = _sizes(first["dataset"], first["scale"])
+    work = random_work(first["dataset"], sizes, first["parameters"])
+    per_call = BATCH if first["parameters"]["what"] in BATCHES else 1
+    latencies = [line["result"]["latencies_ms"] for line in lines]
+    counts = [min(len(found[reader]) for found in latencies) for reader in range(len(work))]
+    if first["parameters"]["what"] == "range":
+        delivered = RANGE_SIZE * sum(counts)
+    else:
+        read = [p for mine, n in zip(work, counts, strict=True) for p, _ in mine[: n * per_call]]
+        delivered = int(sizes[read].sum())
+    return [
+        delivered / MiB / (max(sum(x[:n]) for x, n in zip(found, counts, strict=True)) / 1000)
+        for found in latencies
+    ]
+
+
+################################################################################
+# Result files
+################################################################################
 
 
 def load(paths: list[Path]) -> tuple[list[Line], list[Line]]:
     """
-    (environments, measurements) of result files.
+    (environments, measurements) of result files. Only the last of each measurement counts: the
+    earlier ones failed or were disturbed.
     """
-    environments, lines = [], []
+    environments: list[Line] = []
+    lines: dict[str, Line] = {}
     for path in paths:
         for text in path.read_text().splitlines():
             line = json.loads(text)
             if "environment" in line:
                 environments.append(line["environment"])
             else:
-                lines.append(line)
-    return environments, shortest_warm_up(lines)
-
-
-def shortest_warm_up(lines: list[Line]) -> list[Line]:
-    """
-    Without the streams that were measured again with a shorter warm-up. That is done for all
-    systems if one of them was too fast to be measured, so that they stay comparable.
-    """
-
-    def case(line: Line) -> tuple[Any, ...]:
-        return line["dataset"], line["parameters"]["order"], line["parameters"]["workers"]
-
-    shortest: dict[tuple[Any, ...], float] = {}
-    for line in lines:
-        if line["suite"] == "stream":
-            warm_up = line["parameters"]["warm_up"]
-            shortest[case(line)] = min(warm_up, shortest.get(case(line), warm_up))
-    return [
-        line
-        for line in lines
-        if line["suite"] != "stream" or line["parameters"]["warm_up"] == shortest[case(line)]
-    ]
+                lines[line["id"]] = line
+    return environments, list(lines.values())
 
 
 def name_of(line: Line) -> str:
-    changed = dict(line["changed"])
-    exact = changed.pop("shuffle", "chunks") == "exact"
-    name = line["system"] + (" exact" if exact else "")
-    return " ".join([name, *(f"{k}={v}" for k, v in changed.items())])
+    exact = line["settings"].get("shuffle") == "exact"
+    method = line["parameters"].get("method", "")
+    return " ".join(filter(None, [line["system"], "exact" if exact else "", method]))
 
 
-def too_short(line: Line) -> bool:
-    return bool(line["suite"] == "stream" and line["result"]["measured_seconds"] < MIN_MEASURED)
-
-
-def group(
-    lines: list[Line], suite: str, key: Callable[[Line], tuple[Any, ...]], **parameters: Any
-) -> dict[tuple[Any, ...], list[Line]]:
+def group_of(line: Line) -> tuple[str, str, str]:
     """
-    The successful measurements of `suite` with these parameters, by `key`, in the systems' order.
+    (suite, dataset, kind) of the measurements that are compared with each other.
     """
-    groups: dict[tuple[Any, ...], list[Line]] = defaultdict(list)
+    parameters = line["parameters"]
+    kind = ""
+    if line["suite"] == "random":
+        what = "batch" if parameters["what"] in BATCHES else parameters["what"]
+        kind = f"{what}, {parameters['cache']}, {parameters['readers']} readers"
+    elif line["suite"] == "ingest":
+        kind = f"{parameters['workers']} workers"
+    return str(line["suite"]), str(line["dataset"]), kind
+
+
+def speeds(lines: list[Line]) -> dict[tuple[str, str, str], dict[str, list[float]]]:
+    """
+    MiB/s of every run, by group and system.
+    """
+    groups: dict[tuple[str, str, str], list[Line]] = defaultdict(list)
     for line in lines:
-        if (
-            line["suite"] == suite
-            and "error" not in line["result"]
-            and all(line["parameters"].get(k) == v for k, v in parameters.items())
-        ):
-            groups[key(line)].append(line)
-    return groups
+        if "error" not in line["result"]:
+            groups[group_of(line)].append(line)
+    found: dict[tuple[str, str, str], dict[str, list[float]]] = {}
+    for key, members in groups.items():
+        values: list[float]
+        if key[0] in ("stream", "subset"):
+            curves: list[list[Curve]] = [line["result"]["curves"] for line in members]
+            values = speeds_of(curves, WARM_UPS if key[0] == "stream" else WARM_UPS[-1:])
+        elif key[0] == "random":
+            values = []
+            ordered: list[Line] = []
+            same: dict[tuple[str, int], list[Line]] = defaultdict(list)
+            for line in members:
+                same[line["parameters"]["what"], line["parameters"]["repetition"]].append(line)
+            for compared in same.values():
+                ordered += compared
+                values += random_speeds(compared)
+            groups[key] = ordered
+        elif key[0] in ("ingest", "storage"):
+            values = [line["result"]["mib_per_second"] for line in members]
+        else:
+            continue
+        by_name: dict[str, list[float]] = defaultdict(list)
+        for line, value in zip(groups[key], values, strict=True):
+            by_name["storage" if key[0] == "storage" else name_of(line)].append(value)
+        found[key] = dict(sorted(by_name.items(), key=lambda item: rank(item[0])))
+    return found
 
 
 def spread(values: list[float]) -> tuple[float, float, float]:
@@ -88,5 +233,5 @@ def spread(values: list[float]) -> tuple[float, float, float]:
 
 
 def rank(name: str) -> tuple[int, str]:
-    known = [i for i, system in enumerate(ORDER) if name == system]
-    return (known[0] if known else len(ORDER), name)
+    system = name.split(maxsplit=1)[0]
+    return ORDER.index(system) if system in ORDER else len(ORDER), name

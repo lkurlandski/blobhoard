@@ -1,5 +1,22 @@
 # Status
 
+## Start here: the second benchmark (2026-12-23)
+
+`agent/plans/benchmark-2.md` is approved (#118 to #121). **Step 2 is under way:** the harness is changed (`benchmarks/`),
+its tests, all checks and the guard pass, and a rehearsal at 1-4% ran through for all datasets. Now the rehearsal of `2m` at full size
+on the workstation: `/scratch/lk3591/blobhoard-bench2/full` (`log`, `results.jsonl`), started on 2026-12-23 at 15:00 from a frozen
+copy of the code in `../code`. Environments: `env-main`, `env-mds` next to it. Killed runs continue with the same command
+(`benchmarks/README.md`, step 4). **Then stop: the real runs need the user's go-ahead**, and on the workstation the metadata
+helper, which needs their sudo; the rehearsal runs without it. Delete the rehearsal's data afterwards.
+- Chosen by a short comparison (2 runs each): HDF5 as one byte array (faster at `2m`; at `32k` with 32 workers a dataset per object
+  was 15% faster), MDS with its default shards of 64 MiB.
+- Settled by the user: equal physical hardware with light tuning (fewer workers than CPUs can be faster); CPU and memory use
+  are not results; no multi-node runs; SQLite stays, MDS and HDF5 are added; the range of sizes is not narrowed; one system at a
+  time, not alternating; an Arm node on cluster B is fine.
+- MDS works on Python 3.12 on the workstation; on Arm it only resolves. Not checked: on cluster B, whether the compute nodes
+  mount Lustre, the quota, the charging and the memory limit. The numbers under "Time" are calculated, not measured.
+- Job 1467929 on cluster A continues as a pilot; its state was not looked at in this session. `/scratch` there is wiped on 2027-01-05.
+
 ## Two features after 0.1.0 (2026-12-23)
 
 While the cluster job runs, the user chose elastic resume and batched random reads. Both are built, reviewed and merged

@@ -15,14 +15,10 @@ import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 
 from data import DATASETS
-from results import Line
-from results import group
 from results import load
-from results import name_of
+from results import speeds
 from results import spread
-from results import too_short
 
-SIZES = dict(zip(DATASETS, ("32 KiB", "256 KiB", "2 MiB", "16 MiB", "128 MiB"), strict=True))
 #: The systems in the figures, by the names used there.
 LABELS = {
     "blobhoard": "blobhoard",
@@ -30,21 +26,12 @@ LABELS = {
     "webdataset": "WebDataset (tar)",
     "lmdb": "LMDB",
     "sqlite": "SQLite",
+    "hdf5": "HDF5",
+    "mds": "MDS",
 }
 OUTSIDE: dict[str, Any] = {"frameon": False, "loc": "upper left", "bbox_to_anchor": (1, 1)}
-SIZES = dict(zip(DATASETS, ("32 KiB", "256 KiB", "2 MiB", "16 MiB", "128 MiB"), strict=True))
-
-
-def _speed(result: Line) -> float:
-    return float(result["mib_per_second"])
-
-
-def _random_speed(result: Line) -> float:
-    # The wall time misses the first moments if the readers start before the clock does, which
-    # shows when all reads together take a few milliseconds.
-    readers_ms = sum(result["latencies_ms"]) / result["readers"]
-    seconds = max(result["operations"] / result["operations_per_second"], readers_ms / 1000)
-    return float(result["requested_bytes"] / 2**20 / seconds)
+NAMES = ("32 KiB", "256 KiB", "2 MiB", "16 MiB", "128 MiB", "mixed sizes")
+SIZES = dict(zip(DATASETS, NAMES, strict=True))
 
 
 def _bars(ax: Axes, title: str, speeds: dict[str, float], *, wide: bool) -> None:
@@ -80,8 +67,8 @@ def _figure(path: Path, panels: list[tuple[str, dict[str, float]]], columns: int
         sharey=True,
         squeeze=False,
     )
-    for ax, (title, speeds) in zip(axes.flat, panels, strict=True):
-        _bars(ax, title, speeds, wide=columns == 2)
+    for ax, (title, values) in zip(axes.flat, panels, strict=True):
+        _bars(ax, title, values, wide=columns == 2)
     axes[0, 0].invert_yaxis()  # shared
     figure.tight_layout(w_pad=1.5, h_pad=2)
     figure.savefig(path, bbox_inches="tight")
@@ -96,45 +83,33 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     _, lines = load(args.results)
-    lines = [line for line in lines if not (too_short(line) or "error" in line["result"])]
+    found = speeds(lines)
     args.out.mkdir(parents=True, exist_ok=True)
 
-    def medians(suite: str, dataset: str, **parameters: Any) -> dict[str, float]:
-        chosen = [line for line in lines if line["dataset"] == dataset]
-        groups = group(chosen, suite, lambda line: (name_of(line),), **parameters)
-        speeds: dict[str, float] = {}
-        for (name,), found in groups.items():
-            results = [{**line["result"], **line["parameters"]} for line in found]
-            speed = _random_speed if suite == "random" else _speed
-            speeds[str(name)] = spread([speed(result) for result in results])[0]
-        return speeds
+    def medians(suite: str, dataset: str, kind: str = "") -> dict[str, float]:
+        systems = found.get((suite, dataset, kind), {})
+        return {name: spread(values)[0] for name, values in systems.items()}
 
-    def stream(dataset: str, workers: int) -> dict[str, float]:
-        return medians("stream", dataset, order="shuffled", workers=workers)
-
-    def random(dataset: str, cache: str, readers: int) -> dict[str, float]:
-        return medians("random", dataset, what="whole", cache=cache, readers=readers)
+    def panels(suite: str, kind: str = "") -> list[tuple[str, dict[str, float]]]:
+        sizes = [(size, medians(suite, dataset, kind)) for dataset, size in SIZES.items()]
+        return [(size, values) for size, values in sizes if values]
 
     front = [
-        ("Shuffled streaming", stream("2m", 8)),
-        ("Random access", random("2m", "cold", 1)),
+        ("Shuffled streaming", medians("stream", "2m")),
+        ("Random access", medians("random", "2m", "whole, cold, 1 readers")),
     ]
-    _figure(args.out / "performance.svg", front, 2)
-    sizes = [(size, stream(dataset, 8)) for dataset, size in SIZES.items()]
-    _figure(args.out / "streaming.svg", sizes, 5)
-    workers = [(f"{n} workers", stream("2m", n)) for n in (0, 8, 16, 32)]
-    _figure(args.out / "streaming-workers.svg", workers, 4)
-    for name, cache, readers in (
-        ("random", "cold", 1),
-        ("random-parallel", "cold", 8),
-        ("random-cached", "warm", 1),
+    if all(values for _, values in front):
+        _figure(args.out / "performance.svg", front, 2)
+    for name, suite, kind in (
+        ("streaming", "stream", ""),
+        ("streaming-subset", "subset", ""),
+        ("random", "random", "whole, cold, 1 readers"),
+        ("random-parallel", "random", "whole, cold, 8 readers"),
+        ("random-cached", "random", "whole, warm, 1 readers"),
+        ("writing", "ingest", "1 workers"),
     ):
-        panels = [(size, random(dataset, cache, readers)) for dataset, size in SIZES.items()]
-        _figure(args.out / f"{name}.svg", panels, 5)
-    writing = [
-        (SIZES[dataset], medians("ingest", dataset, workers=1)) for dataset in ("256k", "2m")
-    ]
-    _figure(args.out / "writing.svg", writing, 2)
+        if chosen := panels(suite, kind):
+            _figure(args.out / f"{name}.svg", chosen, len(chosen))
 
 
 if __name__ == "__main__":

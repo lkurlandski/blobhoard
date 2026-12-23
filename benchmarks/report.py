@@ -1,54 +1,24 @@
 """
 Print results as Markdown tables: `python benchmarks/report.py results/*.jsonl`.
 
-Each cell is the median of the repetitions, with the smallest and largest value in brackets. Streams
-whose measured part was shorter than 5 seconds are counted as missing.
+Speeds are in MiB/s: the median of the repetitions, with the smallest and largest in brackets.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections import defaultdict
 from pathlib import Path
 
-import numpy as np
-
+from data import DATASETS
 from results import Line
-from results import group
+from results import is_short
 from results import load
 from results import name_of
 from results import rank
+from results import speeds
+from results import speeds_of
 from results import spread
-from results import too_short
-
-MiB = 1 << 20
-
-#: Columns of each suite: title, value from a result, number format.
-COLUMNS: dict[str, list[tuple[str, Callable[[Line], float], str]]] = {
-    "stream": [
-        ("MiB/s", lambda r: r["mib_per_second"], ".0f"),
-        ("CPU s/GiB", lambda r: r["cpu_seconds_per_gib"], ".2f"),
-        ("peak memory MiB", lambda r: r["peak_memory_bytes"] / MiB, ".0f"),
-        ("first object s", lambda r: r["first_item_seconds"], ".2f"),
-        ("measured s", lambda r: r["measured_seconds"], ".0f"),
-        ("disk/delivered", lambda r: r["disk_read_bytes"] / r["delivered_bytes"], ".2f"),
-    ],
-    "random": [
-        ("mean ms", lambda r: float(np.mean(r["latencies_ms"])), ".3f"),
-        ("median ms", lambda r: float(np.percentile(r["latencies_ms"], 50)), ".3f"),
-        ("p90 ms", lambda r: float(np.percentile(r["latencies_ms"], 90)), ".3f"),
-        ("reads/s", lambda r: r["operations_per_second"], ".0f"),
-        ("disk/asked", lambda r: r["disk_read_bytes"] / r["requested_bytes"], ".2f"),
-    ],
-    "ingest": [
-        ("MiB/s", lambda r: r["mib_per_second"], ".0f"),
-        ("CPU s/GiB", lambda r: r["cpu_seconds"] / (r["payload_bytes"] / 2**30), ".2f"),
-        ("peak memory MiB", lambda r: r["peak_memory_bytes"] / MiB, ".0f"),
-        ("files", lambda r: r["files"], ".0f"),
-        ("space/payload", lambda r: r["allocated_bytes"] / r["payload_bytes"], ".4f"),
-    ],
-    "open": [("ms", lambda r: r["seconds"] * 1000, ".2f")],
-}
 
 
 def main() -> None:
@@ -57,63 +27,118 @@ def main() -> None:
     environments, lines = load(parser.parse_args().results)
     for environment in environments:
         print("- " + ", ".join(f"{k} {v}" for k, v in environment.items()))
+    disturbed = sum(line["disturbed"] for line in lines)
+    print(f"- {len(lines)} measurements; {disturbed} still disturbed when repeated.")
     for line in lines:
         if "error" in line["result"]:
-            print(f"- FAILED: {_case(line)} {name_of(line)}: {line['result']['error']}")
-    short = [line for line in lines if "error" not in line["result"] and too_short(line)]
+            print(f"- FAILED: {line['id']}: {line['result']['error']}")
+    lines = [line for line in lines if "error" not in line["result"]]
+    streams = [line for line in lines if line["suite"] in ("stream", "subset")]
+    short = sum(is_short(line["result"]["curves"]) for line in streams)
     if short:
-        print(f"- {len(short)} streams were too short to measure.")
-    lines = [line for line in lines if line not in short]
-    for suite, columns in COLUMNS.items():
-        _print_table(suite, columns, lines)
-    _print_calls(lines)
+        print(f"- {short} streams were too short to say much.")
+    _print_speeds(lines)
+    _print_search([line for line in lines if line["suite"] == "search"])
+    _print_mixing([line for line in lines if line["suite"] == "stream"])
+    _print_stores([line for line in lines if line["suite"] in ("delete", "index")])
+    _print_open([line for line in lines if line["suite"] == "open"])
+    _print_calls([line for line in lines if line["suite"] == "calls"])
 
 
-def _case(line: Line) -> str:
-    hidden = ("repetition", "warm_up")
-    options = " ".join(f"{k}={v}" for k, v in line["parameters"].items() if k not in hidden)
-    return f"{line['dataset']} {options}"
+def _cell(values: list[float], form: str = ".0f") -> str:
+    median, low, high = spread(values)
+    return f"{median:{form}} [{low:{form}}-{high:{form}}]"
 
 
-def _print_table(
-    suite: str, columns: list[tuple[str, Callable[[Line], float], str]], lines: list[Line]
-) -> None:
-    groups = group(lines, suite, lambda line: (_case(line), name_of(line)))
-    if not groups:
-        return
-    print(f"\n### {suite}\n")
-    _print_row(["case", "system", "runs", *(title for title, _, _ in columns)])
-    _print_row(["---"] * (3 + len(columns)))
-    cases = list(dict.fromkeys(_case(line) for line in lines))
-    for case, name in sorted(groups, key=lambda k: (cases.index(k[0]), rank(k[1]))):
-        chosen = groups[case, name]
-        cells = [case, name, str(len(chosen))]
-        for _, value, form in columns:
-            median, low, high = spread([value(line["result"]) for line in chosen])
-            cells.append(f"{median:{form}} [{low:{form}}-{high:{form}}]")
-        _print_row(cells)
+def _print_speeds(lines: list[Line]) -> None:
+    """
+    One table for each kind of measurement, with a column for each dataset.
+    """
+    tables: dict[tuple[str, str], dict[str, dict[str, str]]] = defaultdict(
+        lambda: defaultdict(dict)
+    )
+    for (suite, dataset, kind), systems in speeds(lines).items():
+        for name, values in systems.items():
+            tables[suite, kind][name][dataset] = _cell(values)
+    for (suite, kind), rows in sorted(tables.items()):
+        datasets = [d for d in DATASETS if any(d in row for row in rows.values())]
+        _print_table(
+            f"{suite} {kind} (MiB/s)",
+            ["system", *datasets],
+            [[n, *(rows[n].get(d, "") for d in datasets)] for n in sorted(rows, key=rank)],
+        )
+
+
+def _print_search(lines: list[Line]) -> None:
+    rows = []
+    entries: dict[tuple[str, str], list[Line]] = defaultdict(list)
+    for line in lines:
+        entries[line["dataset"], name_of(line)].append(line)
+    for (dataset, name), tried in entries.items():
+        found = speeds_of([line["result"]["curves"] for line in tried])
+        for line, speed in zip(tried, found, strict=True):
+            settings = {k: v for k, v in line["settings"].items() if k != "shuffle"}
+            chosen = "yes" if speed == max(found) else ""
+            workers = str(line["parameters"]["workers"])
+            shown = ", ".join(f"{k}={v}" for k, v in settings.items())
+            rows.append([dataset, name, workers, shown, f"{speed:.0f}", chosen])
+    _print_table(
+        "Search (single runs)",
+        ["dataset", "system", "workers", "settings", "MiB/s", "chosen"],
+        rows,
+    )
+
+
+def _print_mixing(lines: list[Line]) -> None:
+    found: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for line in lines:
+        found[line["dataset"], name_of(line)].append(line["result"]["mixing"])
+    rows = [[dataset, name, _cell(values, ".2f")] for (dataset, name), values in found.items()]
+    _print_table("Shuffling (1 is a random order)", ["dataset", "system", "mixing"], rows)
+
+
+def _print_stores(lines: list[Line]) -> None:
+    rows = [
+        [
+            line["dataset"],
+            name_of(line),
+            line["suite"],
+            f"{line['result']['seconds']:.1f}",
+            str(line["result"].get("files", "")),
+        ]
+        for line in lines
+    ]
+    _print_table("Stores", ["dataset", "system", "step", "seconds", "files"], rows)
+
+
+def _print_open(lines: list[Line]) -> None:
+    found: dict[tuple[int, str], list[float]] = defaultdict(list)
+    for line in lines:
+        key = line["parameters"]["objects"], line["parameters"]["cache"]
+        found[key].append(line["result"]["seconds"] * 1000)
+    rows = [[f"{n:,}", cache, _cell(values, ".2f")] for (n, cache), values in found.items()]
+    _print_table("Opening a store and reading one object", ["objects", "cache", "ms"], rows)
 
 
 def _print_calls(lines: list[Line]) -> None:
     """
     System calls per 1,000 random reads. Memory-mapped files are read without any.
     """
-    groups = group(lines, "calls", lambda line: (name_of(line),))
-    if not groups:
-        return
-    print("\n### System calls per 1,000 random reads, including opening the store\n")
-    _print_row(["system", "all", "most frequent"])
-    _print_row(["---"] * 3)
-    for (name,) in sorted(groups, key=lambda k: rank(k[0])):
-        result = groups[name,][0]["result"]
-        per = 1000 / result["objects"]
-        calls = sorted(result["calls"].items(), key=lambda item: -item[1])
+    rows = []
+    for line in lines:
+        per = 1000 / line["result"]["objects"]
+        calls = sorted(line["result"]["calls"].items(), key=lambda item: -item[1])
         top = ", ".join(f"{k} {n * per:.0f}" for k, n in calls[:6])
-        _print_row([name, f"{sum(n for _, n in calls) * per:.0f}", top])
+        rows.append([name_of(line), f"{sum(n for _, n in calls) * per:.0f}", top])
+    _print_table("System calls per 1,000 random reads", ["system", "all", "most frequent"], rows)
 
 
-def _print_row(cells: list[str]) -> None:
-    print("| " + " | ".join(cells) + " |")
+def _print_table(title: str, header: list[str], rows: list[list[str]]) -> None:
+    if not rows:
+        return
+    print(f"\n### {title}\n")
+    for cells in (header, ["---"] * len(header), *rows):
+        print("| " + " | ".join(cells) + " |")
 
 
 if __name__ == "__main__":
