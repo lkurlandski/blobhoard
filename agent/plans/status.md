@@ -3,9 +3,11 @@
 ## Two features after 0.1.0 (2026-12-23)
 
 While the cluster job runs, the user chose elastic resume and batched random reads. Both are built, reviewed and merged
-into the local `dev` (2026-12-23): `agent/design/elastic-resume.md` (#114), `agent/design/batched-reads.md` (#115).
+into `dev` (2026-12-23): `agent/design/elastic-resume.md` (#114), `agent/design/batched-reads.md` (#115).
 Reviewed by the user, who had the guide's text on both cut to a few sentences.
-**0.2.0 is prepared; `publish.py` and the push of `main` and the tag wait for the user's approval.** The cluster's clone must not get these changes before its job has ended.
+**0.2.0 is released (2026-12-23)**, built from dev at fcfb2e4: on PyPI, tag `v0.2.0`, site published; an installation from
+PyPI was tested. Next: the cluster benchmarks, step 5 below.
+**The cluster's clone must not get these changes before job 1467929 has ended.**
 `CHANGELOG.md` is new and public (#116).
 
 - Checked beyond the suite: 808 random stores for batched reads; 4,464 random epochs with 2,269 changes of setup for
