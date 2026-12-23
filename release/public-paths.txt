@@ -9,6 +9,7 @@ src/
 tests/
 docs/
 README.md
+CHANGELOG.md
 LICENSE
 CITATION.cff
 pyproject.toml

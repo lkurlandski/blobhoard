@@ -1,5 +1,13 @@
 # Status
 
+## Two features after 0.1.0 (2026-12-23)
+
+While the cluster job runs, the user chose elastic resume and batched random reads. Both designs are accepted:
+`agent/design/elastic-resume.md` (#114), `agent/design/batched-reads.md` (#115). One agent per feature implements it in its
+own worktree, on the branches `elastic-resume` and `batched-reads`; then review and merge into `dev`, batched reads first,
+and stop for the user's review. No push without approval. The cluster's clone must not get these changes before its job
+has ended. `CHANGELOG.md` is new and public (#116).
+
 ## Resume here: the way to 0.1.0 (handoff of 2026-12-22)
 
 The user decided (#105): 0.1.0 does not wait for the cluster results. The format and the documentation come first, then the
