@@ -67,10 +67,11 @@ class StreamDataset[T](IterableDataset[T]):
     @override
     def __iter__(self) -> Iterator[T]: ...
     def __len__(self) -> int:
-        """Items this rank yields per epoch (across its workers)."""
+        """Items this rank yields per epoch (across its workers), since the last change of setup."""
     def steps_per_epoch(self) -> int:
         """Loader steps this rank yields this epoch (sum over workers of ceil(items / batch));
-        ``len(loader)`` undercounts by up to ``num_workers - 1``."""
+        ``len(loader)`` undercounts by up to ``num_workers - 1``. After a change of setup: the
+        steps before it plus those after it."""
     def set_epoch(self, epoch: int) -> None: ...
     def state_dict(self, consumed: int) -> StreamState:
         """State to resume after the loop's first ``consumed`` loader steps of this epoch
@@ -79,9 +80,11 @@ class StreamDataset[T](IterableDataset[T]):
         The training loop passes the count because only it knows how many steps were actually
         consumed (loader workers prefetch ahead). The loader takes whole batches from workers
         in turn, which makes the per-worker positions derivable from this one number and the
-        batch size. The saved ``consumed`` counts items, like ``Stream`` states.
+        batch size. The count includes the steps before a change of setup.
         """
-    def load_state_dict(self, state: StreamState) -> None: ...
+    def load_state_dict(self, state: StreamState) -> None:
+        """Continue after the saved position, also in another setup (world size, workers, batch
+        size; at most 64 changes per epoch). See ``Stream.load_state_dict``."""
 
 class MapDataset[T](Dataset[T]):
     """Map-style ``Dataset``: item ``i`` is the selection's ``i``-th object in its own order (#63).

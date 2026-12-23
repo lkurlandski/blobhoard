@@ -401,9 +401,9 @@ for epoch in range(2):
             checkpoint = {"epoch": epoch, "data": dataset.state_dict(step + 1)}
 ```
 
-`StreamDataset` needs the loader's batch size and number of workers to know how far each worker has got. Keep them in one
-place, as `options` does here, because a wrong batch size is not noticed until you resume. Call `set_epoch` before each
-epoch to get a new order.
+`StreamDataset` needs the loader's batch size and number of workers to know how far each worker has got. Keep them in
+one place, as `options` does here. If the dataset has another batch size than the loader, nothing tells you, but a
+resumed job will skip some objects and repeat others. Call `set_epoch` before each epoch to get a new order.
 
 Use `dataset.steps_per_epoch()` when you need the number of steps, for a learning rate schedule for example.
 `len(loader)` can be a few steps short.
@@ -431,6 +431,39 @@ remaining = list(loader)
 ```
 
 This works only with the loader's default settings `drop_last=False` and `in_order=True`.
+
+### Resuming with Other Resources
+
+A job does not have to continue with the resources it started with. You can load the same state into a dataset with
+another number of processes, another number of workers or another batch size:
+
+```python
+options = {"batch_size": 4, "num_workers": 3}
+dataset = StreamDataset(store, train, decode=decode, seed=0, **options)
+dataset.set_epoch(checkpoint["epoch"])
+dataset.load_state_dict(checkpoint["data"])
+for step, (data, activity) in enumerate(DataLoader(dataset, **options), start=3):
+    state = dataset.state_dict(step + 1)
+```
+
+The objects that nobody has used yet are shuffled again and divided between the new processes and workers. The job goes
+on without repeating what it has already seen and without losing what it has not. As in any epoch, the shares of the
+processes can then be made equal in the way described under [Several Nodes](#several-nodes).
+
+The order is a new one, so you do not get the sequence that the uninterrupted job would have seen. If you need that
+sequence, resume with the same number of processes and workers and the same batch size. You can change them up to 64
+times within one epoch. The selection, the seed, `shuffle`, `window` and `uneven` have to stay as they were.
+
+Every process has to load the same state. It is enough to save that of the first process: all of them take their steps
+together, so the position of one tells the position of all. With `uneven="allow"`, some processes finish an epoch
+earlier than others. Save the state of one that is still running then, because the state of a process that has finished
+says that the epoch is over.
+
+Go on counting the steps from the start of the epoch, as the loop above does with `start=3`. The number of steps in the
+epoch changes with the resources: with twice as many processes, the rest takes about half as many steps. If your
+learning rate schedule depends on the number of steps, call `dataset.steps_per_epoch()` again after loading the state.
+It returns the steps before the change plus those after it. From the next epoch on, everything is as if the job had
+always run with the new resources.
 
 ### Several Nodes
 
