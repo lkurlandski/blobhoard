@@ -128,3 +128,12 @@ without that assumption, but every checkpoint then needs a gather or one file pe
 **E3. Automatic or on request?** Today a wrong `num_workers` on resume is an error. If any setup is accepted, a mistake
 goes unnoticed; it costs the exact order, never objects. An option such as `elastic=True` keeps the error, but a job that
 may be restarted anywhere must always set it. *Recommendation: automatic.*
+
+## Settled while building it
+
+- `consumed` and `steps` in a state count from the last change of setup; `state_dict(consumed)` takes the count from the
+  start of the epoch.
+- Iterating again without `set_epoch` after a change of setup repeats only the part after the change.
+- A finished epoch adds no segment: its state is passed on unchanged.
+- A 0.1.0 state also loads on another rank of the same setup.
+- Planning a resume of 20 million objects took 0.08 s after 8 ranks with 8 workers, 1.4 s after 256 ranks with 8 workers.

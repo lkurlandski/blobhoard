@@ -2,11 +2,15 @@
 
 ## Two features after 0.1.0 (2026-12-23)
 
-While the cluster job runs, the user chose elastic resume and batched random reads. Both designs are accepted:
-`agent/design/elastic-resume.md` (#114), `agent/design/batched-reads.md` (#115). One agent per feature implements it in its
-own worktree, on the branches `elastic-resume` and `batched-reads`; then review and merge into `dev`, batched reads first,
-and stop for the user's review. No push without approval. The cluster's clone must not get these changes before its job
-has ended. `CHANGELOG.md` is new and public (#116).
+While the cluster job runs, the user chose elastic resume and batched random reads. Both are built, reviewed and merged
+into the local `dev` (2026-12-23): `agent/design/elastic-resume.md` (#114), `agent/design/batched-reads.md` (#115).
+**Waiting for the user's review; not pushed.** The cluster's clone must not get these changes before its job has ended.
+`CHANGELOG.md` is new and public (#116).
+
+- Checked beyond the suite: 808 random stores for batched reads; 4,464 random epochs with 2,269 changes of setup for
+  resume (written from the design alone); stream orders equal to 0.1.0 in 288 configurations.
+- Not measured: `get_many` on the cluster's file system. A candidate for the next visit.
+- Known, from 0.1.0, not changed: `store.stream(worker=0, num_workers=1).state_dict()` always reports position 0.
 
 ## Resume here: the way to 0.1.0 (handoff of 2026-12-22)
 
