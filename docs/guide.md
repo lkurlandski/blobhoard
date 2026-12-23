@@ -162,6 +162,9 @@ reads only those bytes from disk:
 header = store.read(key, 0, 4096)
 ```
 
+If you need many objects, `store.get_many(keys)` gives you one after another, faster than a loop over `get` because it
+reads ahead. With `size=4096`, for example, you get only the first 4096 bytes of each.
+
 Many libraries expect a file rather than bytes. `open` returns a read-only file object that you can pass to them. It
 supports `seek`, and reads from disk only what is asked for, so it also suits objects larger than memory:
 
@@ -401,9 +404,9 @@ for epoch in range(2):
             checkpoint = {"epoch": epoch, "data": dataset.state_dict(step + 1)}
 ```
 
-`StreamDataset` needs the loader's batch size and number of workers to know how far each worker has got. Keep them in one
-place, as `options` does here, because a wrong batch size is not noticed until you resume. Call `set_epoch` before each
-epoch to get a new order.
+`StreamDataset` needs the loader's batch size and number of workers to know how far each worker has got. Keep them in
+one place, as `options` does here. If the dataset has another batch size than the loader, nothing tells you, but a
+resumed job will skip some objects and repeat others. Call `set_epoch` before each epoch to get a new order.
 
 Use `dataset.steps_per_epoch()` when you need the number of steps, for a learning rate schedule for example.
 `len(loader)` can be a few steps short.
@@ -412,7 +415,7 @@ From Python 3.14, PyTorch's workers start as fresh processes that import your co
 has to be defined at the top level of a module, not inside another function or in a notebook.
 
 If you want to use a sampler of your own, there is also `MapDataset`. It reads one object per index, which is slower for
-small objects.
+small objects. If your `decode` function needs only a small part of each object, pass `prefetch_bytes=0`.
 
 ### Resuming
 
@@ -431,6 +434,9 @@ remaining = list(loader)
 ```
 
 This works only with the loader's default settings `drop_last=False` and `in_order=True`.
+
+You can also resume with another number of processes or workers, or another batch size, as long as every process loads the
+same state. The remaining objects are then divided anew and come in a new order, and `steps_per_epoch()` changes.
 
 ### Several Nodes
 

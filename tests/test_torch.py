@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import collections
 import json
+import os
 import socket
 from pathlib import Path
+from typing import Any
+from typing import cast
+from typing import override
 
 import pytest
 
@@ -21,6 +25,7 @@ from torch.utils.data import DataLoader  # noqa: E402 (needs the importorskip ab
 import blobhoard  # noqa: E402 (needs the importorskip above)
 from blobhoard import Selection  # noqa: E402 (needs the importorskip above)
 from blobhoard import Store  # noqa: E402 (needs the importorskip above)
+from blobhoard import StreamState  # noqa: E402 (needs the importorskip above)
 from blobhoard.torch import MapDataset  # noqa: E402 (needs the importorskip above)
 from blobhoard.torch import StreamDataset  # noqa: E402 (needs the importorskip above)
 from loader_probes import EpochProbe  # noqa: E402 (needs the importorskip above)
@@ -181,14 +186,14 @@ def _expected(
     return _batch_turns(sequences, batch_size or 1)
 
 
-def _loader(
-    ds: StreamDataset[str] | MapDataset[str],
+def _loader[T](
+    ds: StreamDataset[T] | MapDataset[T],
     *,
     start_method: str = "fork",
     persistent: bool = False,
     num_workers: int | None = None,
     batch_size: int | None = None,
-) -> DataLoader[str]:
+) -> DataLoader[T]:
     if isinstance(ds, StreamDataset):
         num_workers = ds.num_workers if num_workers is None else num_workers
         batch_size = ds.batch_size
@@ -202,7 +207,21 @@ def _loader(
     )
 
 
-def _as_batches(steps) -> list[list[str]]:
+def _refused_by_a_worker(loader: DataLoader[Any], error: type[Exception], match: str) -> None:
+    """
+    Check that iterating over `loader` raises `error`.
+    """
+    with pytest.raises(error, match=match) as caught:
+        list(loader)
+    # NOTE: PyTorch's frame that raises a worker's error also refers to the error, and this frame
+    # refers to `caught`. Both cycles run through the traceback and would keep the loader's queues
+    # until a garbage collection, which can close their pipes at the same time as the queues' own
+    # threads do ("Bad file descriptor").
+    caught.value.__traceback__ = None
+    del caught
+
+
+def _as_batches(steps) -> list[list[Any]]:
     return [list(step) if isinstance(step, list) else [step] for step in steps]
 
 
@@ -288,8 +307,7 @@ def test_persistent_workers_follow_set_epoch_and_load_state_dict(store: Store, s
 
 def test_a_different_worker_count_in_the_loader_is_refused(store: Store):
     ds = StreamDataset(store, decode=digest_hex, num_workers=2)
-    with pytest.raises(ValueError, match="pass the same number"):
-        list(_loader(ds, num_workers=1))
+    _refused_by_a_worker(_loader(ds, num_workers=1), ValueError, "pass the same number")
 
 
 def test_bad_positions_and_batch_sizes_are_refused(store: Store):
@@ -299,11 +317,159 @@ def test_bad_positions_and_batch_sizes_are_refused(store: Store):
         with pytest.raises(ValueError, match="consumed must be between"):
             ds.state_dict(consumed)
     state = ds.state_dict(1)  # 4 items: no whole number of steps of 3
+    new = ("batch_size", "steps", "earlier")  # fields that states of version 0.1.0 lack
+    old = cast("StreamState", {k: v for k, v in state.items() if k not in new})
     other = StreamDataset(store, decode=digest_hex, batch_size=3, num_workers=3)
     with pytest.raises(ValueError, match="another batch_size"):
-        other.load_state_dict(state)
-    with pytest.raises(ValueError, match="does not match"):
-        StreamDataset(store, decode=digest_hex, batch_size=4, num_workers=2).load_state_dict(state)
+        other.load_state_dict(old)
+    ds.load_state_dict(old)
+    assert ds.state_dict(1) == state
+
+
+################################################################################
+# Resuming into another setup
+################################################################################
+
+
+@pytest.mark.parametrize("resumed_with", [8, 16, 4, "stream"])
+def test_a_changed_batch_size_loses_and_repeats_nothing(store: Store, resumed_with: int | str):
+    def make(batch_size: int) -> StreamDataset[str]:
+        return StreamDataset(
+            store, decode=digest_hex, uneven="allow", batch_size=batch_size, num_workers=2
+        )
+
+    ds = make(8)
+    full = _as_batches(_loader(ds))
+    state = ds.state_dict(3)
+    if isinstance(resumed_with, int):
+        resumed = make(resumed_with)
+        resumed.load_state_dict(state)
+        rest = _as_batches(_loader(resumed))
+        steps = resumed.steps_per_epoch()
+    else:
+        stream = store.stream(uneven="allow", num_workers=2)
+        stream.load_state_dict(state)
+        rest = [[item.digest.hex()] for item in stream]
+        steps = 3 + len(stream)
+    seen = [d for batch in full[:3] + rest for d in batch]
+    assert len(seen) == N
+    assert set(seen) == {d.hex() for d in store.all()}
+    assert steps == 3 + len(rest)
+    if resumed_with == 8:
+        assert rest == full[3:]
+
+
+@pytest.mark.parametrize("num_workers", [0, 1, 2, 3])
+def test_a_job_changes_its_setup_twice(
+    store: Store, num_workers: int, monkeypatch: pytest.MonkeyPatch
+):
+    # One rank with 2 workers, then two ranks, then one rank with yet another batch size.
+    def make(rank: int, world_size: int, batch_size: int, workers: int) -> StreamDataset[str]:
+        monkeypatch.setenv("RANK", str(rank))
+        monkeypatch.setenv("WORLD_SIZE", str(world_size))
+        return StreamDataset(
+            store,
+            decode=digest_hex,
+            uneven="allow",
+            seed=6,
+            batch_size=batch_size,
+            num_workers=workers,
+        )
+
+    seen: list[str] = []
+
+    def run(ds: StreamDataset[str], loader: DataLoader[str], first: int, stop: int | None) -> int:
+        step = first
+        for step, batch in enumerate(loader, start=first + 1):
+            seen.extend(batch)
+            if step == stop:
+                break
+        return step
+
+    everything = sorted(d.hex() for d in store.all())
+    ds = make(0, 1, 4, 2)
+    ds.set_epoch(1)
+    step = run(ds, _loader(ds), 0, 11)
+    state = json.loads(json.dumps(ds.state_dict(step)))
+
+    # The loaders of both ranks were already used for another epoch, so persistent workers have to
+    # learn about the change.
+    ranks = [make(rank, 2, 3, num_workers) for rank in range(2)]
+    loaders = [_loader(ds, persistent=num_workers > 0) for ds in ranks]
+    for ds, loader in zip(ranks, loaders, strict=True):
+        list(loader)
+        ds.load_state_dict(state)
+        ds.set_epoch(1)
+        assert ds.steps_per_epoch() > 11
+        assert run(ds, loader, 11, 25) == 25
+        with pytest.raises(ValueError, match="11 came before the last change"):
+            ds.state_dict(10)
+    state = json.loads(json.dumps(ranks[0].state_dict(25)))
+    assert state["earlier"] == [[1, 2, 4, 11]]
+
+    ds = make(0, 1, 5, num_workers)
+    loader = _loader(ds, persistent=num_workers > 0)
+    list(loader)
+    ds.load_state_dict(state)
+    assert run(ds, loader, 25, None) == ds.steps_per_epoch()
+    assert sorted(seen) == everything
+    for epoch in (2, 1):
+        ds.set_epoch(epoch)  # another epoch forgets the changes
+        seen.clear()
+        assert run(ds, loader, 0, None) == ds.steps_per_epoch()
+        assert sorted(seen) == everything
+
+
+def test_a_restart_in_the_same_setup_continues_a_resumed_epoch(store: Store):
+    def make(num_workers: int) -> StreamDataset[str]:
+        return StreamDataset(
+            store, decode=digest_hex, seed=6, batch_size=4, num_workers=num_workers
+        )
+
+    state = make(1).state_dict(9)
+    ds = make(3)
+    ds.load_state_dict(state)
+    rest = _as_batches(_loader(ds))
+    for cut in (9, 10, 14, 9 + len(rest)):  # the loop goes on counting
+        state = ds.state_dict(cut)
+        assert state["earlier"] == [[1, 1, 4, 9]]
+        again = make(3)
+        again.load_state_dict(state)
+        assert _as_batches(_loader(again)) == rest[cut - 9 :]
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_a_finished_epoch_stays_finished(store: Store, num_workers: int):
+    ds = StreamDataset(store, decode=digest_hex, batch_size=4, num_workers=1)
+    steps = ds.steps_per_epoch()
+    state = ds.state_dict(steps)
+    resumed = StreamDataset(store, decode=digest_hex, batch_size=6, num_workers=num_workers)
+    loader = _loader(resumed, persistent=num_workers > 0)
+    list(loader)
+    resumed.load_state_dict(state)
+    # NOTE: not `list(loader)`, which asks for the length; the loader remembers it and would warn in
+    # the next epoch that it is exceeded.
+    assert [batch for batch in loader] == []  # noqa: C416 - see above
+    assert (len(resumed), resumed.steps_per_epoch()) == (0, steps)
+    assert resumed.state_dict(steps) == state
+    resumed.set_epoch(1)
+    assert sum(map(len, loader)) == N
+
+
+def test_an_epoch_can_change_its_setup_64_times(store: Store):
+    datasets = [StreamDataset(store, decode=digest_hex, batch_size=b) for b in (1, 2)]
+    state = datasets[0].state_dict(1)
+    for change in range(1, 65):
+        ds = datasets[change % 2]
+        ds.load_state_dict(state)
+        state = ds.state_dict(1 + change)
+    assert len(state["earlier"]) == 64
+    datasets[0].load_state_dict(state)  # the same setup: not a change
+    assert len(list(_loader(datasets[0]))) == datasets[0].steps_per_epoch() - 65
+    position = datasets[1].state_dict(64)
+    with pytest.raises(ValueError, match="at most 64"):
+        datasets[1].load_state_dict(state)
+    assert datasets[1].state_dict(64) == position  # a refused state changes nothing
 
 
 def _free_port() -> int:
@@ -358,3 +524,70 @@ def test_map_dataset_refuses_a_selection_of_another_snapshot(store: Store, tmp_p
     other.refresh()
     with pytest.raises(ValueError, match="another store"):
         MapDataset(store, other.all(), decode=digest_hex)
+
+
+def test_map_dataset_gives_the_same_samples_with_and_without_batches(store: Store):
+    sel = store.select("label != 1")
+    expected = [store.get(digest) for digest in sel]
+    ds = MapDataset(store, sel, decode=content)
+    for num_workers in (0, 1, 2):
+        assert list(_loader(ds, num_workers=num_workers)) == expected
+        for batch_size in (1, 7):
+            batches = _as_batches(_loader(ds, num_workers=num_workers, batch_size=batch_size))
+            assert [len(b) for b in batches[:-1]] == [batch_size] * (len(batches) - 1)
+            assert [sample for batch in batches for sample in batch] == expected
+
+
+@pytest.mark.parametrize("num_workers", [0, 1, 2])
+def test_a_batch_can_have_negative_and_repeated_indices(store: Store, num_workers: int):
+    expected = [store.get(digest) for digest in store.all()]
+    ds = MapDataset(store, decode=content)
+    batches = [[5, -1, 5], [-N, N - 1, 0]]
+    loader = DataLoader(ds, batch_sampler=batches, num_workers=num_workers)
+    assert [list(b) for b in loader] == [[expected[i] for i in batch] for batch in batches]
+
+
+@pytest.mark.parametrize("num_workers", [0, 1, 2])
+@pytest.mark.parametrize("index", [N, -N - 1])
+def test_a_batch_with_an_index_out_of_range_is_refused(store: Store, num_workers: int, index: int):
+    ds = MapDataset(store, decode=content)
+    loader = DataLoader(ds, batch_sampler=[[0, index]], num_workers=num_workers)
+    _refused_by_a_worker(loader, IndexError, f"Index {index} is out of range")
+
+
+def test_a_batch_is_announced_unless_prefetch_bytes_is_0(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    announced = 0
+    advise = os.posix_fadvise
+
+    def spy(fd: int, offset: int, length: int, advice: int) -> None:
+        nonlocal announced
+        announced += length
+        advise(fd, offset, length, advice)
+
+    monkeypatch.setattr(os, "posix_fadvise", spy)
+    samples = MapDataset(store, decode=content).__getitems__(list(range(8)))
+    assert announced == sum(map(len, samples))
+    announced = 0
+    assert MapDataset(store, decode=content, prefetch_bytes=0).__getitems__(range(8)) == samples
+    assert announced == 0
+    with pytest.raises(ValueError, match="prefetch_bytes must be non-negative"):
+        MapDataset(store, decode=content, prefetch_bytes=-1)
+
+
+class _WithIndex(MapDataset[bytes]):
+    """
+    Samples that start with their index.
+    """
+
+    @override
+    def __getitem__(self, index: int) -> bytes:
+        return b"%d:" % index + super().__getitem__(index)
+
+
+def test_a_subclass_that_changes_samples_changes_them_in_batches_too(store: Store):
+    ds = _WithIndex(store, decode=content)
+    (batch,) = DataLoader(ds, batch_sampler=[[3, 1]])
+    assert batch == [ds[3], ds[1]]
+    assert batch[0].startswith(b"3:")

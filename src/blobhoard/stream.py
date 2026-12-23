@@ -21,10 +21,16 @@ selected objects of one chunk:
    `read_size` cuts these reads into smaller ones.
    Objects larger than 64 MiB are never prefetched: they are read when used.
 4. *Resume.* The order is a pure function of (selection, shuffle, window, seed, epoch, rank,
-   world_size, num_workers, uneven). The state is that plus the number of items the rank
-   consumed. A consumer that takes items from its workers round-robin (PyTorch's `DataLoader`
-   does) has consumed a known number from each worker, so every worker recomputes its plan and
+   world_size, num_workers, uneven). A consumer takes batches from the workers of its rank
+   round-robin (PyTorch's `DataLoader` does; a plain stream has batches of one item), so the
+   number of steps it took says how far each worker got, and every worker recomputes its plan and
    skips its own share.
+5. *Another setup.* A state may be loaded with another world size, number of workers or batch
+   size. An epoch is therefore a list of **segments**, one per setup. The ranks take their steps
+   together, so the steps of one rank tell what every worker of every rank has used. What is left
+   is dealt to the next setup like a smaller selection: units that nobody started, and the unused
+   objects of the windows that were in progress. This replay reads no data, and each process does
+   it alone from the state, so all of them must reach the same result.
 
 Permutations come from `_random`, so orders do not change with the NumPy version.
 """
@@ -32,6 +38,7 @@ Permutations come from `_random`, so orders do not change with the NumPy version
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 from collections import deque
@@ -43,8 +50,10 @@ from collections.abc import Mapping
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import Literal
+from typing import NamedTuple
 from typing import TypedDict
 from typing import override
 
@@ -98,7 +107,13 @@ class StreamState(TypedDict):
         rank: This rank.
         num_workers: Workers per rank.
         uneven: How unequal shares of the ranks are handled.
-        consumed: Items yielded by this rank in this epoch (across its workers).
+        consumed: Items yielded by this rank (across its workers) since the last change of setup,
+            or since the start of the epoch if there was none.
+        batch_size: Items taken from a worker at a time (1 for a plain `Stream`).
+        steps: Batches taken by this rank in the same time as `consumed`. The position on every
+            rank follows from it.
+        earlier: The setups used before in this epoch, each as `[world_size, num_workers,
+            batch_size, steps]`; empty unless a state was loaded into another setup.
     """
 
     selection: SelectionSpec
@@ -111,6 +126,9 @@ class StreamState(TypedDict):
     num_workers: int
     uneven: str
     consumed: int
+    batch_size: int
+    steps: int
+    earlier: list[list[int]]
 
 
 ################################################################################
@@ -160,6 +178,47 @@ def _turn_order(lengths: np.ndarray, consumed: int) -> list[int]:
     return in_round[rest:] + [w for w in done if lengths[w] > rounds + 1]
 
 
+def _steps_in(lengths: np.ndarray, batch_size: int) -> np.ndarray:
+    """
+    Steps (batches) each worker gives; its last batch may be partial.
+    """
+    return -(-lengths // batch_size)
+
+
+def _items_after(lengths: np.ndarray, batch_size: int, steps: int) -> np.ndarray:
+    """
+    Items each worker gave in the first `steps` steps, which take whole batches from the workers
+    in turn. More steps than there are count as all of them.
+    """
+    quota = _round_robin_quota(_steps_in(lengths, batch_size), steps)
+    return np.minimum(quota * batch_size, lengths)
+
+
+def _steps_of_items(lengths: np.ndarray, batch_size: int, items: int) -> int:
+    """
+    The steps that gave `items` items: the inverse of the sum of `_items_after`.
+
+    Raises:
+        ValueError: No number of steps gives that many items.
+    """
+    total = int(lengths.sum())
+    if not 0 <= items <= total:
+        raise ValueError(f"The saved position {items} is beyond the end of the epoch ({total}).")
+    lo, hi = 0, int(_steps_in(lengths, batch_size).sum())
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if int(_items_after(lengths, batch_size, mid).sum()) < items:
+            lo = mid + 1
+        else:
+            hi = mid
+    if int(_items_after(lengths, batch_size, lo).sum()) != items:
+        raise ValueError(
+            f"The saved position ({items} items) is not a whole number of steps with "
+            f"batch_size={batch_size}; the state was saved with another batch_size."
+        )
+    return lo
+
+
 def _padded_lengths(lengths: np.ndarray, target: int) -> np.ndarray:
     """
     Per-worker lengths, each at least the worker's own, summing to `target`, as even as
@@ -183,22 +242,119 @@ def _padded_lengths(lengths: np.ndarray, target: int) -> np.ndarray:
     return out
 
 
+class _Segment(NamedTuple):
+    """
+    The part of an epoch that was streamed with one setup.
+
+    Attributes:
+        world_size: Number of ranks.
+        num_workers: Workers per rank.
+        batch_size: Items taken from a worker at a time.
+        steps: Steps every rank took (fewer if its share ended before).
+    """
+
+    world_size: int
+    num_workers: int
+    batch_size: int
+    steps: int
+
+
 @dataclass(frozen=True, slots=True)
 class _Units:
     """
-    The selection's units in physical order: the members of one chunk each.
+    Units in physical order: selected objects of one chunk each.
 
     Attributes:
         index: Index file number of each unit.
-        start: Position of the unit's first member in the selection.
+        start: Position of the first member of the unit's chunk in the selection.
         count: Members per unit (at least 1).
         length: Bytes the unit's chunk spans.
+        members: For units that hold only a part of their chunk's selected objects: the members'
+            positions in the selection, increasing.
     """
 
     index: np.ndarray
     start: np.ndarray
     count: np.ndarray
     length: np.ndarray
+    members: dict[int, np.ndarray] = field(default_factory=dict)
+
+    def positions(self, unit: int) -> np.ndarray:
+        """
+        The positions in the selection of the unit's members.
+        """
+        members = self.members.get(unit)
+        if members is not None:
+            return members
+        return np.arange(self.start[unit], self.start[unit] + self.count[unit])
+
+    def reduced(self, count: np.ndarray, members: dict[int, np.ndarray]) -> _Units:
+        """
+        The units with the new `count` and `members`, without those that have none left.
+        """
+        keep = np.flatnonzero(count)
+        return _Units(
+            index=self.index[keep],
+            start=self.start[keep],
+            count=count[keep],
+            length=self.length[keep],
+            members={i: members[u] for i, u in enumerate(keep.tolist()) if u in members},
+        )
+
+    def halved(self, wanted: int) -> _Units:
+        """
+        The units with the largest one cut in half until there are `wanted` units or none has
+        more than one member.
+        """
+        # The largest piece is on top of the heap; of equal ones, the first.
+        heap = [(-n, u, 0) for u, n in enumerate(self.count.tolist())]
+        heapq.heapify(heap)
+        while heap and len(heap) < wanted and heap[0][0] < -1:
+            negated, u, first = heapq.heappop(heap)
+            half = -negated // 2
+            heapq.heappush(heap, (-half, u, first))
+            heapq.heappush(heap, (negated + half, u, first + half))
+        pieces = sorted((u, first, -negated) for negated, u, first in heap)
+        unit = np.array([u for u, _, _ in pieces], dtype=np.int64)
+        return _Units(
+            index=self.index[unit],
+            start=self.start[unit],
+            count=np.array([n for _, _, n in pieces], dtype=np.int64),
+            length=self.length[unit],
+            members={
+                i: self.positions(u)[first : first + n]
+                for i, (u, first, n) in enumerate(pieces)
+                if u in self.members or n < self.count[u]
+            },
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Positions:
+    """
+    Positions of an exact shuffle's permutation: a short list, then a range.
+
+    Attributes:
+        listed: The positions that come before the range.
+        start: Start of the range.
+        stop: End of the range.
+    """
+
+    listed: np.ndarray
+    start: int
+    stop: int
+
+    def __len__(self) -> int:
+        return len(self.listed) + self.stop - self.start
+
+    def at(self, places: np.ndarray) -> np.ndarray:
+        """
+        The positions at `places` of the list and the range put together.
+        """
+        out = places - len(self.listed) + self.start
+        listed = places < len(self.listed)
+        out[listed] = self.listed[places[listed]]
+        return out
 
 
 def _units(selection: Selection) -> _Units:
@@ -232,15 +388,43 @@ def _units(selection: Selection) -> _Units:
 @dataclass(frozen=True, slots=True)
 class _Plan:
     """
-    One epoch's assignment of work to slots.
+    The assignment of work to slots in one segment of an epoch.
 
     Attributes:
+        epoch: The epoch.
+        segment: Number of the segment in the epoch.
+        world_size: Number of ranks.
+        num_workers: Workers per rank.
+        work: What is dealt: units for "chunks" and "none", positions of the permutation for
+            "exact".
         lengths: Items per slot (slot = rank + world_size * worker).
         unit_order: For "chunks" and "none": the units, in the order they are dealt.
     """
 
+    epoch: int
+    segment: int
+    world_size: int
+    num_workers: int
+    work: _Units | _Positions
     lengths: np.ndarray
     unit_order: np.ndarray
+
+
+def _positions_left(positions: _Positions, used: np.ndarray) -> _Positions:
+    """
+    The positions without the first `used[slot]` ones of every slot.
+    """
+    # Slots advance almost in step: only the places between the slowest and the fastest one need a
+    # list, and everything behind the fastest one is still a range.
+    slots = len(used)
+    end = min(slots * int(used.max()), len(positions))
+    places = np.arange(slots * int(used.min()), end, dtype=np.int64)
+    places = places[places // slots >= used[places % slots]]
+    return _Positions(
+        listed=np.concatenate([positions.at(places), positions.listed[end:]]),
+        start=positions.start + max(0, end - len(positions.listed)),
+        stop=positions.stop,
+    )
 
 
 def _slot(rank: int, worker: int, world_size: int) -> int:
@@ -468,15 +652,21 @@ class Stream(Iterable[Item]):
         self._prefetch_bytes = prefetch_bytes
         self._prefetch_threads = prefetch_threads
         self._read_size = read_size
-        # Rank-level items consumed before the next iteration starts.
-        self._consumed = 0
+        # Items taken from a worker at a time by the consumer (set by adapters that batch).
+        self._batch_size = 1
+        # The setups this epoch was streamed with before the present one.
+        self._earlier: tuple[_Segment, ...] = ()
+        # If the epoch was finished with the last of `_earlier`: the rank whose state said so.
+        self._ended_rank: int | None = None
+        # Steps the rank took, with the present setup, before the next iteration starts.
+        self._steps = 0
         # Whether the position was loaded and no iteration has started from it yet.
         self._resumed = False
         # For a worker's stream: where its next iteration starts in its own sequence, set by a
-        # consumer that maps its position to workers itself (overrides `_consumed`).
+        # consumer that maps its position to workers itself (overrides `_steps`).
         self._start: int | None = None
         self._units: _Units | None = None
-        self._plan: tuple[int, _Plan] | None = None
+        self._plan: _Plan | None = None
 
     ############################################################################
     # Plan
@@ -488,35 +678,84 @@ class Stream(Iterable[Item]):
         return self._units
 
     def _get_plan(self) -> _Plan:
-        if self._plan is not None and self._plan[0] == self._epoch:
-            return self._plan[1]
-        slots = self._world_size * self._num_workers
+        if self._plan is None:
+            self._plan = self._replay(
+                self._epoch, self._earlier, self._world_size, self._num_workers
+            )
+        return self._plan
+
+    def _replay(
+        self, epoch: int, earlier: tuple[_Segment, ...], world_size: int, num_workers: int
+    ) -> _Plan:
+        """
+        The plan of a setup for what the `earlier` segments of the epoch left.
+        """
+        work: _Units | _Positions
         if self._shuffle == "exact":
-            n = len(self._selection)
+            work = _Positions(np.zeros(0, np.int64), 0, len(self._selection))
+        else:
+            work = self._get_units()
+        for number, past in enumerate(earlier):
+            plan = self._deal(work, epoch, number, past.world_size, past.num_workers)
+            work = self._left(plan, past)
+        return self._deal(work, epoch, len(earlier), world_size, num_workers)
+
+    def _deal(
+        self,
+        work: _Units | _Positions,
+        epoch: int,
+        segment: int,
+        world_size: int,
+        num_workers: int,
+    ) -> _Plan:
+        slots = world_size * num_workers
+        order = np.zeros(0, np.int64)
+        if isinstance(work, _Positions):
+            n = len(work)
             lengths = np.full(slots, n // slots, dtype=np.int64)
             lengths[: n % slots] += 1
-            plan = _Plan(lengths=lengths, unit_order=np.zeros(0, np.int64))
         else:
-            units = self._get_units()
-            u = len(units.count)
+            if segment and len(work.count) < slots:
+                work = work.halved(slots)
+            u = len(work.count)
             order = np.arange(u, dtype=np.int64)
             if self._shuffle == "chunks":
-                key = _random.derive_key("units", self._seed, self._epoch)
-                order = _random.Permutation(u, key)(order)
+                order = _random.Permutation(u, self._key("units", epoch, segment))(order)
+                if work.members:
+                    # The units differ in size after a resume. Dealing the partial ones first and
+                    # by size keeps the ranks' shares close, so truncation cuts little.
+                    partial = np.isin(order, np.array(list(work.members), dtype=np.int64))
+                    first = order[partial]
+                    first = first[np.argsort(-work.count[first], kind="stable")]
+                    order = np.concatenate([first, order[~partial]])
             slot_of = np.arange(u, dtype=np.int64) % slots
-            counts = units.count[order]
+            counts = work.count[order]
             lengths = np.bincount(slot_of, weights=counts, minlength=slots).astype(np.int64)
-            plan = _Plan(lengths=lengths, unit_order=order)
-        self._plan = (self._epoch, plan)
-        return plan
+        return _Plan(
+            epoch=epoch,
+            segment=segment,
+            world_size=world_size,
+            num_workers=num_workers,
+            work=work,
+            lengths=lengths,
+            unit_order=order,
+        )
 
-    def _effective(self, plan: _Plan) -> np.ndarray:
+    def _key(self, purpose: str, epoch: int, segment: int, *parts: int) -> int:
         """
-        Items each worker of this rank yields per epoch, after balancing ranks.
+        The key of a permutation. The first segment's keys do not name the segment: they are
+        those of an epoch that never changed its setup.
         """
-        w, n = self._world_size, self._num_workers
-        per_rank = plan.lengths.reshape(n, w)  # [worker, rank]
-        mine = per_rank[:, self._rank]
+        if segment:
+            parts = (*parts, segment)
+        return _random.derive_key(purpose, self._seed, epoch, *parts)
+
+    def _effective(self, plan: _Plan, rank: int) -> np.ndarray:
+        """
+        Items each worker of `rank` yields under `plan`, after balancing ranks.
+        """
+        per_rank = plan.lengths.reshape(plan.num_workers, plan.world_size)  # [worker, rank]
+        mine = per_rank[:, rank]
         totals = per_rank.sum(axis=0)
         match self._uneven:
             case "allow":
@@ -524,25 +763,102 @@ class Stream(Iterable[Item]):
             case "truncate":
                 return _round_robin_quota(mine, int(totals.min()))
             case "repeat":
-                target = int(totals.max())
-                if target and not mine.sum():
-                    raise ValueError(
-                        f"Rank {self._rank} has no items to repeat (the selection has "
-                        f"{len(self._selection)} objects for {w * n} slots); use uneven='allow'."
-                    )
-                return _padded_lengths(mine, target)
+                if plan.segment and not totals.min():
+                    # Too few objects are left for every rank to have one to repeat.
+                    return np.zeros_like(mine)
+                return _padded_lengths(mine, int(totals.max()))
 
     def _worker_lengths(self) -> np.ndarray:
         """
-        Items each worker of this rank yields in the current epoch.
+        Items each worker of this rank yields in the current epoch, since the last change of
+        setup.
         """
-        return self._effective(self._get_plan())
+        if self._ended_rank is not None:
+            return np.zeros(self._num_workers, dtype=np.int64)
+        plan = self._get_plan()
+        lengths = self._effective(plan, self._rank)
+        idle = plan.lengths.any() and not lengths.any()
+        if self._uneven == "repeat" and not plan.segment and idle:
+            raise ValueError(
+                f"Rank {self._rank} has no items to repeat (the selection has "
+                f"{len(self._selection)} objects for {len(plan.lengths)} slots); use "
+                f"uneven='allow'."
+            )
+        return lengths
+
+    def _windows(
+        self, plan: _Plan, units: _Units, slot: int
+    ) -> tuple[list[np.ndarray], np.ndarray]:
+        """
+        The windows of units of one slot, and the position in the slot's sequence at which each
+        of them starts, followed by the sequence's end.
+        """
+        mine = plan.unit_order[slot :: len(plan.lengths)]
+        window = self._window if self._shuffle == "chunks" else 1
+        firsts = np.arange(0, len(mine), window)
+        counts = np.add.reduceat(units.count[mine], firsts) if len(mine) else []
+        starts = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+        return [mine[i : i + window] for i in firsts.tolist()], starts
+
+    def _mixed(self, plan: _Plan, units: _Units, window: np.ndarray) -> np.ndarray:
+        """
+        The order in which a window's objects are yielded, as numbers that count through the
+        members of its units.
+
+        Reading and replaying both use it: if their orders differed, a resume into another setup
+        would silently lose and repeat objects.
+        """
+        size = int(units.count[window].sum())
+        order = np.arange(size, dtype=np.int64)
+        if self._shuffle == "chunks":
+            key = self._key("window", plan.epoch, plan.segment, int(window[0]))
+            order = _random.Permutation(size, key)(order)
+        return order
+
+    def _left(self, plan: _Plan, past: _Segment) -> _Units | _Positions:
+        """
+        What no rank had used when each had taken the steps of `past` under `plan`.
+        """
+        own = plan.lengths.reshape(plan.num_workers, plan.world_size)
+        used = np.zeros_like(own)
+        for rank in range(plan.world_size):
+            lengths = self._effective(plan, rank)
+            used[:, rank] = _items_after(lengths, past.batch_size, past.steps)
+        # Items beyond a worker's own length repeat its first ones.
+        used = np.minimum(used, own).ravel()
+        if isinstance(plan.work, _Positions):
+            return _positions_left(plan.work, used)
+        return self._units_left(plan, plan.work, used)
+
+    def _units_left(self, plan: _Plan, units: _Units, used: np.ndarray) -> _Units:
+        """
+        The units without the first `used[slot]` items of every slot.
+        """
+        count = units.count.copy()
+        members = dict(units.members)
+        for slot in np.flatnonzero(used).tolist():
+            windows, starts = self._windows(plan, units, slot)
+            done = int(np.searchsorted(starts, used[slot], side="right")) - 1
+            for window in windows[:done]:
+                count[window] = 0
+            if used[slot] == starts[done]:
+                continue
+            window = windows[done]
+            rest = np.sort(self._mixed(plan, units, window)[int(used[slot] - starts[done]) :])
+            ends = np.cumsum(units.count[window])
+            parts = np.split(rest, np.searchsorted(rest, ends[:-1]))
+            for u, end, part in zip(window.tolist(), ends.tolist(), parts, strict=True):
+                if len(part) < units.count[u]:
+                    members[u] = units.positions(u)[part - (end - int(units.count[u]))]
+                    count[u] = len(part)
+        return units.reduced(count, members)
 
     def __len__(self) -> int:
         """
-        Items this stream yields in one epoch (its worker's, or the whole rank's).
+        Items this stream yields in one epoch (its worker's, or the whole rank's). After a state
+        of another setup was loaded: in the part of the epoch that was left then.
         """
-        effective = self._effective(self._get_plan())
+        effective = self._worker_lengths()
         return int(effective.sum() if self._worker is None else effective[self._worker])
 
     ############################################################################
@@ -553,12 +869,28 @@ class Stream(Iterable[Item]):
         """
         Use epoch `epoch` (a different order) from its start. Calling it with the epoch of a
         state just loaded keeps that state's position.
+
+        If the epoch was resumed with another world size, number of workers or batch size, it
+        starts for this stream where the setup changed, until another epoch is set.
         """
         if self._resumed and int(epoch) == self._epoch:
             return
         self._resumed = False
-        self._epoch = int(epoch)
-        self._consumed = 0
+        if int(epoch) == self._epoch:
+            self._enter(self._epoch, self._earlier, self._ended_rank)
+        else:
+            self._enter(int(epoch), (), None)
+
+    def _enter(self, epoch: int, earlier: tuple[_Segment, ...], ended_rank: int | None) -> None:
+        """
+        Go to the start of the segment of `epoch` that follows the `earlier` ones.
+        """
+        if (epoch, earlier) != (self._epoch, self._earlier):
+            self._plan = None
+        self._epoch = epoch
+        self._earlier = earlier
+        self._ended_rank = ended_rank
+        self._steps = 0
         self._start = None
 
     def state_dict(self) -> StreamState:
@@ -574,51 +906,109 @@ class Stream(Iterable[Item]):
                 "A single worker's stream does not know its rank's position; take the state "
                 "from the stream of the whole rank (worker=None) or from the data loader."
             )
-        return self._state(self._consumed)
+        return self._state(self._steps)
 
-    def _state(self, consumed: int) -> StreamState:
+    def _state(self, steps: int) -> StreamState:
+        """
+        The state of this rank after `steps` steps with the present setup.
+        """
+        earlier, rank = self._earlier, self._rank
+        now = _Segment(self._world_size, self._num_workers, self._batch_size, steps)
+        plan = self._get_plan()
+        if self._ended_rank is not None:
+            # Nothing was dealt to the present setup: the state that ended the epoch still holds.
+            earlier, now, rank = earlier[:-1], earlier[-1], self._ended_rank
+            plan = self._replay(self._epoch, earlier, now.world_size, now.num_workers)
+        items = _items_after(self._effective(plan, rank), now.batch_size, now.steps)
         return {
             "selection": self._selection.spec(),
             "shuffle": self._shuffle,
             "window": self._window,
             "seed": self._seed,
             "epoch": self._epoch,
-            "world_size": self._world_size,
-            "rank": self._rank,
-            "num_workers": self._num_workers,
+            "world_size": now.world_size,
+            "rank": rank,
+            "num_workers": now.num_workers,
             "uneven": self._uneven,
-            "consumed": consumed,
+            "consumed": int(items.sum()),
+            "batch_size": now.batch_size,
+            "steps": now.steps,
+            "earlier": [list(segment) for segment in earlier],
         }
 
     def load_state_dict(self, state: StreamState) -> None:
         """
-        Continue exactly after the saved position: the next iteration skips what was consumed,
-        and yields nothing if that was the whole epoch. The selection, shuffle, window, seed,
-        partitioning and `uneven` must match.
+        Continue after the saved position: the next iteration skips what was consumed, and yields
+        nothing if the rank that saved the state had finished its epoch. The selection, shuffle,
+        window, seed and `uneven` must match.
+
+        With the world size, number of workers and batch size of the state (a plain stream has
+        batches of 1), the stream continues exactly as if it had not been interrupted. With
+        others, the objects that are left in the epoch are shuffled again and dealt to the new
+        ranks and workers.
+
+        The ranks are taken to have made the same number of steps, so the state of any rank can be
+        loaded on all of them. After a change of setup, all must load the same one.
 
         Raises:
-            ValueError: The state belongs to a different stream.
+            ValueError: The state belongs to a different stream, or was saved by version 0.1.0
+                with another world size or number of workers.
         """
-        mine: dict[str, object] = dict(self._state(0))
         theirs: dict[str, object] = dict(state)
+        mine: dict[str, object] = {
+            "selection": self._selection.spec(),
+            "shuffle": self._shuffle,
+            "window": self._window,
+            "seed": self._seed,
+            "uneven": self._uneven,
+        }
         diffs = [
             k
             for k, v in mine.items()
-            if k not in ("epoch", "consumed")
-            and json.dumps(v, sort_keys=True) != json.dumps(theirs.get(k), sort_keys=True)
+            if json.dumps(v, sort_keys=True) != json.dumps(theirs.get(k), sort_keys=True)
         ]
         if diffs:
             raise ValueError(
                 f"The saved stream state does not match this stream ({', '.join(diffs)} differ). "
-                f"Resuming onto a different selection or partitioning is not supported."
+                f"Make the stream with the arguments it had when the state was saved; only the "
+                f"world size, number of workers and batch size may change."
             )
-        self._epoch = int(state["epoch"])
-        consumed = int(state["consumed"])
-        if not 0 <= consumed <= int(self._effective(self._get_plan()).sum()):
-            raise ValueError(f"The saved position {consumed} is beyond the end of the epoch.")
-        self._consumed = consumed
+        epoch, rank = int(state["epoch"]), int(state["rank"])
+        world_size, num_workers = int(state["world_size"]), int(state["num_workers"])
+        present = (self._world_size, self._num_workers, self._batch_size)
+        if "steps" in theirs:
+            earlier = tuple(_Segment(*map(int, segment)) for segment in state["earlier"])
+            batch_size, steps = int(state["batch_size"]), int(state["steps"])
+            plan = self._replay(epoch, earlier, world_size, num_workers)
+            lengths = self._effective(plan, rank)
+        else:
+            if (world_size, num_workers) != present[:2]:
+                raise ValueError(
+                    f"The saved stream state does not match this stream: it was saved by "
+                    f"blobhoard 0.1.0, whose states do not hold the batch size, so it loads only "
+                    f"with the world_size={world_size} and num_workers={num_workers} it was saved "
+                    f"with (here: {present[0]} and {present[1]})."
+                )
+            earlier, batch_size = (), self._batch_size
+            plan = self._replay(epoch, earlier, world_size, num_workers)
+            lengths = self._effective(plan, rank)
+            steps = _steps_of_items(lengths, batch_size, int(state["consumed"]))
+        total = int(_steps_in(lengths, batch_size).sum())
+        if not 0 <= steps <= total:
+            raise ValueError(
+                f"The saved position {steps} is beyond the end of the epoch ({total})."
+            )
+        ended = steps == total
+        if (world_size, num_workers, batch_size) == present:
+            # Another rank's share may end some steps before or after that of the state's rank.
+            own = int(_steps_in(self._effective(plan, self._rank), batch_size).sum())
+            self._enter(epoch, earlier, None)
+            self._plan = plan
+            self._steps = own if ended else min(steps, own)
+        else:
+            past = _Segment(world_size, num_workers, batch_size, steps)
+            self._enter(epoch, (*earlier, past), rank if ended else None)
         self._resumed = True
-        self._start = None
 
     ############################################################################
     # Iteration
@@ -626,15 +1016,16 @@ class Stream(Iterable[Item]):
 
     @override
     def __iter__(self) -> Iterator[Item]:
+        effective = self._worker_lengths()
         plan = self._get_plan()
-        effective = self._effective(plan)
-        if self._consumed >= int(effective.sum()) and not self._resumed:
-            self._consumed = 0  # a finished epoch starts again
+        total = int(_steps_in(effective, self._batch_size).sum())
+        if self._steps >= total and not self._resumed:
+            self._steps = 0  # a finished epoch starts again
         self._resumed = False
-        skips = _round_robin_quota(effective, self._consumed)
+        skips = _items_after(effective, self._batch_size, self._steps)
         if self._worker is not None:
             start = int(skips[self._worker]) if self._start is None else self._start
-            self._consumed = 0
+            self._steps = 0
             self._start = None
             yield from self._iter_worker(plan, self._worker, int(effective[self._worker]), start)
             return
@@ -645,14 +1036,14 @@ class Stream(Iterable[Item]):
         ]
         # NOTE: the same round-robin order a data loader gives, so the rank's count is a
         # position that `_round_robin_quota` maps back to each worker's.
-        active = deque(_turn_order(effective, self._consumed))
+        active = deque(_turn_order(effective, self._steps))
         try:
             while active:
                 w = active.popleft()
                 item = next(streams[w], None)
                 if item is None:
                     continue
-                self._consumed += 1
+                self._steps += 1
                 yield item
                 active.append(w)
         finally:
@@ -700,28 +1091,23 @@ class Stream(Iterable[Item]):
         """
         Items [begin, stop) of the worker's own (unpadded) sequence.
         """
-        if self._shuffle == "exact":
-            yield from self._iter_exact(worker, begin, stop, pool, budget)
+        slot = _slot(self._rank, worker, self._world_size)
+        units = plan.work
+        if isinstance(units, _Positions):
+            yield from self._iter_exact(plan, units, slot, begin, stop, pool=pool, budget=budget)
             return
-        units = self._get_units()
-        slots = self._world_size * self._num_workers
-        mine = plan.unit_order[_slot(self._rank, worker, self._world_size) :: slots]
-        counts = units.count[mine]
-        window = self._window if self._shuffle == "chunks" else 1
-        # Windows of this worker's units, with the sequence position each starts at.
-        windows = [mine[i : i + window] for i in range(0, len(mine), window)]
-        window_counts = (
-            np.add.reduceat(counts, np.arange(0, len(mine), window)) if len(mine) else []
-        )
-        firsts = np.concatenate([[0], np.cumsum(window_counts)]).astype(np.int64)
+        windows, firsts = self._windows(plan, units, slot)
         first_window = int(np.searchsorted(firsts, begin, side="right")) - 1
         last_window = int(np.searchsorted(firsts, stop, side="left"))
         requests = (
             _Request(
                 int(units.index[u]),
-                np.arange(units.start[u], units.start[u] + units.count[u]),
-                # A lone object above LARGE is read when used, not prefetched.
-                0 if units.count[u] == 1 and units.length[u] > LARGE else int(units.length[u]),
+                units.positions(u),
+                # A lone object above LARGE is read when used, not prefetched. The last one left of
+                # a chunk that spans as much may be smaller.
+                0
+                if units.count[u] == 1 and units.length[u] > LARGE and u not in units.members
+                else int(units.length[u]),
             )
             for w in range(first_window, last_window)
             for u in windows[w].tolist()
@@ -730,10 +1116,7 @@ class Stream(Iterable[Item]):
         for w in range(first_window, last_window):
             fetched = [fetcher.next() for _ in windows[w]]
             size = int(firsts[w + 1] - firsts[w])
-            order = np.arange(size, dtype=np.int64)
-            if self._shuffle == "chunks":
-                key = _random.derive_key("window", self._seed, self._epoch, int(windows[w][0]))
-                order = _random.Permutation(size, key)(order)
+            order = self._mixed(plan, units, windows[w])
             # Map each mixed position to (unit in window, member in unit).
             ends = np.cumsum([len(f.locs) for f in fetched])
             lo = max(begin - int(firsts[w]), 0)
@@ -745,12 +1128,20 @@ class Stream(Iterable[Item]):
             del fetched  # a resume skips items: free theirs before the next window arrives
 
     def _iter_exact(
-        self, worker: int, begin: int, stop: int, pool: ThreadPoolExecutor, budget: int
+        self,
+        plan: _Plan,
+        left: _Positions,
+        slot: int,
+        begin: int,
+        stop: int,
+        *,
+        pool: ThreadPoolExecutor,
+        budget: int,
     ) -> Iterator[Item]:
-        slots = self._world_size * self._num_workers
-        slot = _slot(self._rank, worker, self._world_size)
+        slots = len(plan.lengths)
         n = len(self._selection)
-        permutation = _random.Permutation(n, _random.derive_key("exact", self._seed, self._epoch))
+        # One permutation for the whole epoch: a change of setup deals its unused positions anew.
+        permutation = _random.Permutation(n, self._key("exact", plan.epoch, 0))
         view = self._selection._view
         bases = view.row_bases
 
@@ -758,8 +1149,8 @@ class Stream(Iterable[Item]):
 
         def requests() -> Iterator[_Request]:
             for start in range(begin, stop, _BLOCK):
-                positions = slot + slots * np.arange(start, min(stop, start + _BLOCK))
-                members = permutation(positions)
+                places = slot + slots * np.arange(start, min(stop, start + _BLOCK))
+                members = permutation(left.at(places))
                 rows = self._selection._rows_at(members)
                 index_of = np.searchsorted(bases, rows, side="right") - 1
                 for member, row, i in zip(

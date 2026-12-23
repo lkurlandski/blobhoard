@@ -95,6 +95,13 @@ SOURCE_BLOCK = 8 << 20
 SEEK_TABLE_CACHE = 1024
 DEFAULT_OPEN_SHARDS = 16
 DIGEST_KEY_LENGTH = 64  # a digest in hex, the key of an object put without one
+# Bytes per hint to the kernel. Linux cuts a longer hint off at the device's read-ahead size,
+# which is 128 KiB by default.
+HINT_BLOCK = 128 << 10
+# Reads of more bytes than this get no hint: they are sequential already.
+HINT_LARGEST = 64 << 20
+# Objects looked up ahead of the one being read at most, whatever their size.
+MAX_AHEAD = 64
 
 # NOTE: one cache per process, shared by every Store, so that many stores (or many reopenings
 # of one) never hold more than its capacity of descriptors.
@@ -619,8 +626,10 @@ class Store:
             return bytes(ref), None
         raise TypeError(f"A ref is a key (str) or a Digest, got {type(ref).__name__}.")
 
-    def _locate(self, ref: Ref) -> tuple[View, bytes, Record | None, str, _shard.Location]:
-        view = self._view
+    def _locate(
+        self, ref: Ref, view: View | None = None
+    ) -> tuple[View, bytes, Record | None, str, _shard.Location]:
+        view = self._view if view is None else view
         digest, record = self._resolve(view, ref)
         found = view.locate(digest)
         if found is None:
@@ -812,7 +821,8 @@ class Store:
 
         The order is a pure function of (selection, shuffle, window, seed, epoch, rank,
         world_size, num_workers, uneven): rerunning with the same arguments yields the same
-        items, on any machine.
+        items, on any machine. (A stream resumed with another world size, number of workers or
+        batch size continues in a new order: see `Stream.load_state_dict`.)
 
         Partitioning: `rank`/`world_size` default to the `RANK`/`WORLD_SIZE` environment
         variables (else 0/1). `num_workers` splits each rank's share between that many workers;
@@ -881,6 +891,9 @@ class Store:
             IntegrityError: With verify_reads, the content does not match its digest.
         """
         view, digest, _, path, loc = self._locate(ref)
+        return self._read_whole(view, digest, path, loc)
+
+    def _read_whole(self, view: View, digest: bytes, path: str, loc: _shard.Location) -> bytes:
         shard = self._open_shard(view, path)
         data = _shard.read_object(shard.fd, loc)
         if self._verify_reads and hashlib.sha256(data).digest() != digest:
@@ -897,11 +910,132 @@ class Store:
         if offset < 0 or size < 0:
             raise ValueError(f"offset and size must be non-negative, got {offset} and {size}.")
         view, _, _, path, loc = self._locate(ref)
+        return self._read_part(view, path, loc, offset, size)
+
+    def _read_part(
+        self, view: View, path: str, loc: _shard.Location, offset: int, size: int
+    ) -> bytes:
         shard = self._open_shard(view, path)
         table = None
         if loc.method == _zip.METHOD_ZSTD and offset < loc.size and size:
             table = self._seek_table(shard.fd, path, loc)
         return _shard.read_range(shard.fd, loc, offset, offset + size, table=table)
+
+    def get_many(
+        self,
+        refs: Iterable[Ref],
+        /,
+        *,
+        offset: int = 0,
+        size: int | None = None,
+        prefetch_bytes: int = 64 << 20,
+    ) -> Iterator[bytes]:
+        """
+        The objects of `refs`, or the same range of each, one after another in the order given.
+
+        >>> for key, data in zip(keys, store.get_many(keys), strict=True):
+        ...     print(key, len(data))
+
+        Faster than one `get` or `read` after another when the data is not in memory yet: the
+        next objects are looked up ahead and announced to the kernel, which fetches them in
+        parallel. A repeated ref gives a repeated result.
+
+        Only one object at a time is held in memory; what is read ahead is in the kernel's page
+        cache. `refs` can be a generator of any length. It is consumed as reading proceeds, up to
+        64 refs ahead of the results. All objects come from the snapshot the store is at when
+        this is called.
+
+        Args:
+            refs: Keys or digests.
+            offset: Where to start in every object.
+            size: Bytes to read of every object, clipped to its end (None: up to the end).
+            prefetch_bytes: About how much is read ahead; the last object read ahead can exceed
+                it. 0 reads nothing ahead and takes each ref only when its turn comes.
+
+        Raises:
+            ValueError: An argument is negative.
+            KeyError: The snapshot has no such key or object. Raised while iterating, when the
+                ref is looked up, which can be before the results of the refs in front of it.
+            IntegrityError: With verify_reads, a whole object does not match its digest. Raised
+                when its turn comes.
+        """
+        if offset < 0 or (size is not None and size < 0):
+            raise ValueError(f"offset and size must be non-negative, got {offset} and {size}.")
+        if prefetch_bytes < 0:
+            raise ValueError(f"prefetch_bytes must be non-negative, got {prefetch_bytes}.")
+        return self._iter_many(self._view, refs, offset, size, prefetch_bytes)
+
+    def _iter_many(
+        self, view: View, refs: Iterable[Ref], offset: int, size: int | None, prefetch_bytes: int
+    ) -> Iterator[bytes]:
+        def locate(ref: Ref) -> tuple[bytes, View, str, _shard.Location]:
+            _, digest, _, path, loc = self._locate(ref, view)
+            return digest, view, path, loc
+
+        # NOTE: no result is kept in a variable, which would hold it while the next one is read.
+        for digest, _, path, loc in self._read_ahead(
+            map(locate, refs), prefetch_bytes, offset, size
+        ):
+            if size is None and not offset:
+                yield self._read_whole(view, digest, path, loc)
+            else:
+                yield self._read_part(view, path, loc, offset, loc.size if size is None else size)
+
+    def _read_ahead[T](
+        self,
+        objects: Iterable[tuple[T, View, str, _shard.Location]],
+        prefetch_bytes: int,
+        offset: int = 0,
+        size: int | None = None,
+    ) -> Iterator[tuple[T, View, str, _shard.Location]]:
+        """
+        Yield `objects` unchanged, each after telling the kernel to fetch it and those after it,
+        about `prefetch_bytes` in all. The caller reads each one when it gets it.
+
+        Args:
+            objects: Anything that stands for an object, with its view, shard and location.
+            prefetch_bytes: Objects are taken ahead until this many bytes are announced.
+            offset, size: The range of each object that will be read.
+        """
+        objects = iter(objects)
+        pending: deque[tuple[tuple[T, View, str, _shard.Location], int]] = deque()
+        ahead = 0
+        while True:
+            while not pending or (ahead < prefetch_bytes and len(pending) < MAX_AHEAD):
+                found = next(objects, None)
+                if found is None:
+                    break
+                _, view, path, loc = found
+                announced = self._announce(view, path, loc, offset, size) if prefetch_bytes else 0
+                pending.append((found, announced))
+                ahead += announced
+            if not pending:
+                return
+            found, announced = pending.popleft()
+            ahead -= announced
+            yield found
+
+    def _announce(
+        self, view: View, path: str, loc: _shard.Location, offset: int, size: int | None
+    ) -> int:
+        """
+        Tell the kernel that a range of an object will be read soon, so that it starts fetching it.
+
+        Returns:
+            The bytes announced: 0 for reads above `HINT_LARGEST`, and for a part of a
+            compressed object, whose place is known only after reading the frame table.
+        """
+        whole = size is None and not offset
+        if loc.method == _zip.METHOD_ZSTD and not whole:
+            return 0
+        stop = loc.stored_size if size is None else min(offset + size, loc.stored_size)
+        if offset >= stop or stop - offset > HINT_LARGEST:
+            return 0
+        shard = self._open_shard(view, path)
+        for start in range(offset, stop, HINT_BLOCK):
+            n = min(HINT_BLOCK, stop - start)
+            os.posix_fadvise(shard.fd, loc.data_offset + start, n, os.POSIX_FADV_WILLNEED)
+        return stop - offset
 
     def readinto(self, ref: Ref, buffer: Buffer, /, offset: int = 0) -> int:
         """

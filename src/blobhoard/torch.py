@@ -22,18 +22,21 @@ Streaming a saved selection on every rank of a job, with checkpoints::
             if want_checkpoint:
                 checkpoint = {"model": ..., "data": ds.state_dict(step + 1)}
         first_step = 0
+
+The job may continue with another number of ranks or workers, or another batch size: every rank
+then loads the same state, for example the one that rank 0 saved.
 """
 
 from __future__ import annotations
 
 import operator
 from collections.abc import Callable
+from collections.abc import Iterable
 from collections.abc import Iterator
 from typing import Any
 from typing import Literal
 from typing import override
 
-import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import Dataset
@@ -46,17 +49,26 @@ from blobhoard.stream import Item
 from blobhoard.stream import Stream
 from blobhoard.stream import StreamState
 from blobhoard.stream import _item_at
-from blobhoard.stream import _round_robin_quota
+from blobhoard.stream import _items_after
+from blobhoard.stream import _Segment
+from blobhoard.stream import _steps_in
 from blobhoard.stream import _turn_order
 
 __all__ = ["MapDataset", "StreamDataset"]
 
+# Changes of setup within one epoch that fit into the shared state.
+_MAX_CHANGES = 64
 # Fields of the shared state tensor: the epoch, the loader steps a resume skips, a counter that
-# grows with every `load_state_dict`, and then per worker the counter value it last applied.
+# grows with every `load_state_dict`, the number of earlier setups in this epoch, 1 + the rank whose
+# state ended the epoch before the last change of setup (else 0), the earlier setups, and then per
+# worker the counter value it last applied.
 _EPOCH = 0
 _CONSUMED = 1
 _RESUME = 2
-_APPLIED = 3
+_CHANGES = 3
+_ENDED = 4
+_EARLIER = 5
+_APPLIED = _EARLIER + _MAX_CHANGES * len(_Segment._fields)
 
 
 ################################################################################
@@ -68,14 +80,14 @@ class StreamDataset[T](IterableDataset[T]):
     """
     `IterableDataset` over `Store.stream`: each `DataLoader` worker streams its own share of this
     rank's part of the selection, and `state_dict`/`load_state_dict` resume exactly where the
-    training loop stopped.
+    training loop stopped, also with another number of ranks or workers or another batch size.
 
     Pass the loader's `batch_size` and `num_workers` here too. The loader takes a whole batch
     from each worker in turn, so the number of steps the training loop has taken says how far
     each worker got only if the batch size is known; and the worker count decides which objects
     each worker streams. A wrong `num_workers` is detected when iteration starts; a wrong
     `batch_size` is not (only a resume would go wrong), so keep the two in one variable. Resume
-    is exact with the loader's default `drop_last=False` and `in_order=True`. Size learning-rate
+    works with the loader's default `drop_last=False` and `in_order=True`. Size learning-rate
     schedules with `steps_per_epoch`: `len(loader)` undercounts (see there).
 
     Rank and world size come from `torch.distributed` if its process group is initialized when
@@ -157,7 +169,7 @@ class StreamDataset[T](IterableDataset[T]):
         self._rank, self._world_size = stream._rank, stream._world_size
 
     def _make_stream(self, worker: int | None) -> Stream:
-        return self._store.stream(
+        stream = self._store.stream(
             self._selection,
             shuffle=self._shuffle,
             seed=self._seed,
@@ -171,6 +183,20 @@ class StreamDataset[T](IterableDataset[T]):
             prefetch_threads=self._prefetch_threads,
             read_size=self._read_size,
         )
+        stream._batch_size = self.batch_size or 1
+        return stream
+
+    def _follow(self, stream: Stream) -> Stream:
+        """
+        Bring `stream` to the epoch and the changes of setup in shared memory.
+        """
+        size = len(_Segment._fields)
+        end = _EARLIER + size * int(self._shared[_CHANGES])
+        table = self._shared[_EARLIER:end].reshape(-1, size).tolist()
+        ended = int(self._shared[_ENDED])
+        earlier = tuple(_Segment(*row) for row in table)
+        stream._enter(int(self._shared[_EPOCH]), earlier, ended - 1 if ended else None)
+        return stream
 
     def _get_rank_stream(self) -> Stream:
         """
@@ -178,42 +204,22 @@ class StreamDataset[T](IterableDataset[T]):
         """
         if self._rank_stream is None:
             self._rank_stream = self._make_stream(None)
-        self._rank_stream.set_epoch(int(self._shared[_EPOCH]))
-        return self._rank_stream
+        return self._follow(self._rank_stream)
 
-    def _get_stream(self, worker: int, epoch: int) -> Stream:
+    def _get_stream(self, worker: int) -> Stream:
         """
         The stream of one worker of the rank (kept: it caches its plan for the epoch).
         """
         stream = self._worker_streams.get(worker)
         if stream is None:
             stream = self._worker_streams[worker] = self._make_stream(worker)
-        stream.set_epoch(epoch)
-        return stream
+        return self._follow(stream)
 
     @override
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_rank_stream"], state["_worker_streams"] = None, {}  # rebuilt where needed
         return state
-
-    ############################################################################
-    # Steps and items
-    ############################################################################
-
-    def _steps(self, lengths: np.ndarray) -> np.ndarray:
-        """
-        Loader steps each worker gives in an epoch (its last batch may be partial).
-        """
-        step = self.batch_size or 1
-        return -(-lengths // step)
-
-    def _items(self, lengths: np.ndarray, steps: int) -> np.ndarray:
-        """
-        Items each worker gave in the loader's first `steps` steps.
-        """
-        quota = _round_robin_quota(self._steps(lengths), steps)
-        return np.minimum(quota * (self.batch_size or 1), lengths)
 
     ############################################################################
     # Epochs and state
@@ -223,7 +229,8 @@ class StreamDataset[T](IterableDataset[T]):
         """
         Items this rank yields in the current epoch, across its loader workers. With
         `uneven="truncate"` it can differ slightly between epochs. For the number of batches
-        use `steps_per_epoch`, not `len(loader)`.
+        use `steps_per_epoch`, not `len(loader)`. After a resume with another world size, number
+        of workers or batch size it counts only the items since then.
         """
         return len(self._get_rank_stream())
 
@@ -239,17 +246,36 @@ class StreamDataset[T](IterableDataset[T]):
         between epochs, since each epoch deals chunks to workers differently; to size a
         schedule for several epochs, sum it over the epochs (after each `set_epoch`) or allow
         a margin of `num_workers` steps.
+
+        After a resume with another world size, number of workers or batch size, this is the number
+        of steps before the change plus those after it. It then differs from the value the job
+        started with: with twice the ranks, the rest of the epoch takes about half the steps.
         """
-        return int(self._steps(self._get_rank_stream()._worker_lengths()).sum())
+        before, after = self._step_counts()
+        return before + after
+
+    def _step_counts(self) -> tuple[int, int]:
+        """
+        The steps of the current epoch before the last change of setup, and this rank's steps
+        after it.
+        """
+        stream = self._get_rank_stream()
+        before = sum(segment.steps for segment in stream._earlier)
+        return before, int(_steps_in(stream._worker_lengths(), stream._batch_size).sum())
 
     def set_epoch(self, epoch: int) -> None:
         """
         Use epoch `epoch` (a different order) from its start. Calling it with the epoch of a
         state just loaded keeps that state's position.
+
+        If the epoch was resumed with another world size, number of workers or batch size,
+        iterating again without setting another epoch repeats only the part after the change.
         """
         if int(epoch) != int(self._shared[_EPOCH]):
             self._shared[_EPOCH] = int(epoch)
             self._shared[_CONSUMED] = 0
+            self._shared[_CHANGES] = 0
+            self._shared[_ENDED] = 0
 
     def state_dict(self, consumed: int) -> StreamState:
         """
@@ -260,50 +286,52 @@ class StreamDataset[T](IterableDataset[T]):
 
         Args:
             consumed: Steps taken from the loader in the current epoch: batches when
-                `batch_size` is set, items otherwise.
+                `batch_size` is set, items otherwise. Steps before a resume count too.
 
         Raises:
-            ValueError: `consumed` is negative or beyond the end of the epoch.
+            ValueError: `consumed` is negative or beyond the end of the epoch, or before the
+                step at which the epoch was resumed with another setup.
         """
-        stream = self._get_rank_stream()
-        lengths = stream._worker_lengths()
-        total = int(self._steps(lengths).sum())
-        if not 0 <= consumed <= total:
+        before, after = self._step_counts()
+        if not before <= consumed <= before + after:
+            note = f"; {before} came before the last change of world size, workers or batch size"
             raise ValueError(
-                f"consumed must be between 0 and {total} (the loader's steps in epoch "
-                f"{int(self._shared[_EPOCH])} on this rank), got {consumed}."
+                f"consumed must be between {before} and {before + after} (the loader's steps in "
+                f"epoch {int(self._shared[_EPOCH])} on this rank{note if before else ''}), got "
+                f"{consumed}."
             )
-        # NOTE: the state counts items, as `Stream` states do; `load_state_dict` maps them back
-        # to steps. Items grow with every step, so the mapping is one to one.
-        return stream._state(int(self._items(lengths, consumed).sum()))
+        return self._get_rank_stream()._state(consumed - before)
 
     def load_state_dict(self, state: StreamState) -> None:
         """
         Continue after the saved position on the next iteration over the loader.
 
+        With the same world size, number of workers and batch size the loader continues exactly as
+        if it had not been interrupted. With others, the objects that are left in the epoch are
+        shuffled again and dealt to the new ranks and workers. Any rank may load the state of any
+        other; after such a change, all ranks must load the same one.
+
         Raises:
-            ValueError: The state belongs to a different stream (see `Stream.load_state_dict`)
-                or was saved with a different `batch_size`.
+            ValueError: The state belongs to a different stream (see `Stream.load_state_dict`),
+                or its epoch has changed its setup more than 64 times.
         """
         stream = self._get_rank_stream()
         stream.load_state_dict(state)
-        lengths = stream._worker_lengths()
-        items = int(state["consumed"])
-        lo, hi = 0, int(self._steps(lengths).sum())
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if int(self._items(lengths, mid).sum()) < items:
-                lo = mid + 1
-            else:
-                hi = mid
-        if int(self._items(lengths, lo).sum()) != items:
+        changes = len(stream._earlier)
+        if changes > _MAX_CHANGES:
             raise ValueError(
-                f"The saved position ({items} items) is not a whole number of loader steps with "
-                f"batch_size={self.batch_size}; the state was saved with another batch_size."
+                f"The epoch was resumed with another world size, number of workers or batch size "
+                f"{changes} times, and at most {_MAX_CHANGES} are supported. Resume with those "
+                f"of the saved state, or start the next epoch."
             )
-        self._shared[_EPOCH] = int(state["epoch"])
-        self._shared[_CONSUMED] = lo
-        self._shared[_RESUME] += 1
+        shared = self._shared
+        end = _EARLIER + changes * len(_Segment._fields)
+        shared[_EPOCH] = stream._epoch
+        shared[_CONSUMED] = stream._steps
+        shared[_CHANGES] = changes
+        shared[_ENDED] = 0 if stream._ended_rank is None else 1 + stream._ended_rank
+        shared[_EARLIER:end] = torch.tensor(stream._earlier, dtype=torch.int64).flatten()
+        shared[_RESUME] += 1
 
     ############################################################################
     # Iteration
@@ -318,21 +346,21 @@ class StreamDataset[T](IterableDataset[T]):
                 f"The DataLoader runs {num_workers} worker processes, but the StreamDataset was "
                 f"made with num_workers={self.num_workers}; pass the same number to both."
             )
-        epoch = int(self._shared[_EPOCH])
         start = 0
         resume = int(self._shared[_RESUME])
         if int(self._shared[_APPLIED + worker]) != resume:
             # The first iteration after a `load_state_dict` skips what the loop consumed.
             self._shared[_APPLIED + worker] = resume
-            lengths = self._get_stream(worker, epoch)._worker_lengths()
+            lengths = self._get_stream(worker)._worker_lengths()
+            batch_size = self.batch_size or 1
             consumed = int(self._shared[_CONSUMED])
             # NOTE: the loader always asks its worker 0 first, while the saved position may be
             # in the middle of a round. Its workers take turns in a fixed cycle, so rotating the
             # work makes loader worker k play the part of the k-th worker whose turn comes next.
-            upcoming = _turn_order(self._steps(lengths), consumed)
+            upcoming = _turn_order(_steps_in(lengths, batch_size), consumed)
             worker = (worker + (upcoming[0] if upcoming else 0)) % max(1, self.num_workers)
-            start = int(self._items(lengths, consumed)[worker])
-        stream = self._get_stream(worker, epoch)
+            start = int(_items_after(lengths, batch_size, consumed)[worker])
+        stream = self._get_stream(worker)
         stream._start = start
         decode = self._decode
         for item in stream:
@@ -349,35 +377,62 @@ class MapDataset[T](Dataset[T]):
     Map-style `Dataset`: item `i` is the selection's `i`-th object in the selection's own
     order (the order `iter(selection)` gives).
 
-    Use it with any sampler (`DistributedSampler` and so on). Each `__getitem__` is one random
-    read with no catalog access, which suits large objects; for higher throughput on small
-    ones prefer `StreamDataset`, which reads adjacent objects with one request.
+    Use it with any sampler (`DistributedSampler` and so on). Each object is one random read with
+    no catalog access, which suits large objects; for higher throughput on small ones prefer
+    `StreamDataset`, which reads adjacent objects with one request. When a `DataLoader` asks for
+    a whole batch, the kernel is told about its objects first, so it can fetch them in parallel.
 
     Args:
         store: The store to read.
         selection: The objects (default: every object).
         decode: Turns each `Item` into a sample; it runs in the worker.
+        prefetch_bytes: About how much of a batch each worker reads ahead, into the kernel's page
+            cache. Whole objects are read ahead, so use 0 (nothing) if `decode` reads only a
+            small part of each.
 
     Raises:
-        ValueError: The selection belongs to another store or snapshot.
+        ValueError: The selection belongs to another store or snapshot, or `prefetch_bytes` is
+            negative.
     """
 
     def __init__(
-        self, store: Store, selection: Selection | None = None, *, decode: Callable[[Item], T]
+        self,
+        store: Store,
+        selection: Selection | None = None,
+        *,
+        decode: Callable[[Item], T],
+        prefetch_bytes: int = 64 << 20,
     ) -> None:
+        if prefetch_bytes < 0:
+            raise ValueError(f"prefetch_bytes must be non-negative, got {prefetch_bytes}.")
         selection = store.all() if selection is None else selection
         selection._check_store(store)
         self._store = store
         self._selection = selection
         self._decode = decode
+        self._prefetch_bytes = prefetch_bytes
 
     def __len__(self) -> int:
         return len(self._selection)
 
-    @override
-    def __getitem__(self, index: int) -> T:
+    def _item(self, index: int) -> Item:
         n = len(self._selection)
         index = operator.index(index)
         if not -n <= index < n:
             raise IndexError(f"Index {index} is out of range for {n} objects.")
-        return self._decode(_item_at(self._store, self._selection, index % n))
+        return _item_at(self._store, self._selection, index % n)
+
+    @override
+    def __getitem__(self, index: int) -> T:
+        return self._decode(self._item(index))
+
+    def __getitems__(self, indices: Iterable[int]) -> list[T]:
+        """
+        The samples of a batch, in the order of `indices` (a `DataLoader` calls this).
+        """
+        if next(c for c in type(self).__mro__ if "__getitem__" in vars(c)) is not MapDataset:
+            # A subclass changed what a sample is, and the loader calls only this method.
+            return [self[index] for index in indices]
+        objects = ((i, i._view, i._path, i._loc) for i in map(self._item, indices))
+        ahead = self._store._read_ahead(objects, self._prefetch_bytes)
+        return [self._decode(item) for item, *_ in ahead]

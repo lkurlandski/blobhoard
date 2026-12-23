@@ -17,6 +17,8 @@ import tracemalloc
 from collections.abc import Callable
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
+from typing import NamedTuple
 from typing import cast
 
 import numpy as np
@@ -34,6 +36,8 @@ from blobhoard._random import Permutation
 from blobhoard._random import derive_key
 from blobhoard._snapshot import Column
 from blobhoard._view import View
+from blobhoard.stream import Stream
+from blobhoard.stream import _Units
 
 OBJECT_SIZE = 100_000
 SHARD_ROWS = 20_000  # about 2 GB shards of 100 KB objects
@@ -282,6 +286,21 @@ def test_catalog_at_scale(tmp_path: Path):
 ################################################################################
 
 
+class _SyntheticStore(NamedTuple):
+    """
+    What a stream asks of its store before it reads, and what a selection asks of its manifest.
+
+    Attributes:
+        store_id: Id of the store.
+        snapshot: Number of the snapshot, for the store.
+        number: Number of the snapshot, for the manifest.
+    """
+
+    store_id: str = ""
+    snapshot: int = 0
+    number: int = 0
+
+
 class _SyntheticView:
     """
     The parts of a snapshot view that planning uses, over one synthetic index file.
@@ -291,6 +310,7 @@ class _SyntheticView:
         row_bases: Global row of each index file's first row, and the total.
         deleted_global_rows: Global rows of deleted objects (none).
         deleted: Digests of deleted objects (none).
+        manifest: The id of the store and the number of the snapshot.
     """
 
     def __init__(self, index: _index.Index) -> None:
@@ -298,6 +318,7 @@ class _SyntheticView:
         self.row_bases = np.array([0, len(index)], dtype=np.int64)
         self.deleted_global_rows = np.zeros(0, dtype=np.int64)
         self.deleted = np.zeros(0, dtype="V32")
+        self.manifest = _SyntheticStore()
 
 
 def _selection(view: _SyntheticView, rows: np.ndarray | None) -> Selection:
@@ -330,6 +351,79 @@ def test_planning_memory_does_not_grow_with_rows(tmp_path: Path):
         peaks.append(_peak(lambda view=view: _plan(_selection(view, None), 64)))
     # Only per-chunk arrays (about 80 bytes per 640 rows) grow.
     assert peaks[1] < peaks[0] + (1 << 20)
+
+
+def _stream(
+    selection: Selection,
+    *,
+    shuffle: Literal["chunks", "exact"] = "chunks",
+    seed: int = 0,
+    rank: int = 0,
+    world_size: int,
+    num_workers: int,
+) -> Stream:
+    return Stream(
+        cast("Store", _SyntheticStore()),  # planning reads no objects
+        selection,
+        shuffle=shuffle,
+        seed=seed,
+        epoch=0,
+        rank=rank,
+        world_size=world_size,
+        worker=None,
+        num_workers=num_workers,
+        uneven="truncate",
+        window=4,
+        prefetch_bytes=0,
+        prefetch_threads=1,
+        read_size=None,
+    )
+
+
+@pytest.mark.parametrize("shuffle", ["chunks", "exact"])
+@pytest.mark.parametrize("every", [1, 10])
+def test_memory_of_a_resume_does_not_grow_with_rows(
+    tmp_path: Path, shuffle: Literal["chunks", "exact"], every: int
+):
+    peaks = []
+    for rows in (64_000, 512_000):
+        _write_synthetic(tmp_path / f"{rows}.idx", rows, 0, 1, block=1 << 14)
+        view = _SyntheticView(_index.Index(tmp_path / f"{rows}.idx"))
+        selection = _selection(view, None if every == 1 else np.arange(0, rows, every))
+
+        def resume(selection: Selection = selection) -> None:
+            state = _stream(selection, shuffle=shuffle, world_size=4, num_workers=4)._state(500)
+            for world_size in (2, 3):
+                s = _stream(selection, shuffle=shuffle, world_size=world_size, num_workers=2)
+                s.load_state_dict(state)
+                assert len(s) > 0
+                state = s._state(200)
+
+        peaks.append(_peak(resume))
+    # Only per-chunk arrays grow, and the unused objects of the 16 windows in progress are the same.
+    assert peaks[1] < peaks[0] + (1 << 20)
+
+
+@pytest.mark.parametrize(("old", "new"), [((16, 4), (8, 4)), ((8, 8), (16, 4)), ((5, 3), (12, 2))])
+def test_ranks_stay_balanced_after_a_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old: tuple[int, int], new: tuple[int, int]
+):
+    chunk = 640
+    monkeypatch.setitem(globals(), "SHARD_ROWS", 30 * chunk)  # no smaller chunk at a shard's end
+    _write_synthetic(tmp_path / "s.idx", 30 * 30 * chunk, 0, 1, block=1 << 16)
+    selection = _selection(_SyntheticView(_index.Index(tmp_path / "s.idx")), None)
+    partly_used = 0
+    for seed in range(20):
+        before = _stream(selection, seed=seed, world_size=old[0], num_workers=old[1])
+        state = before._state(len(before) * (seed + 1) // 25)
+        s = _stream(selection, seed=seed, world_size=new[0], num_workers=new[1])
+        s.load_state_dict(state)
+        plan = s._get_plan()
+        assert isinstance(plan.work, _Units)
+        partly_used += len(plan.work.members)
+        shares = plan.lengths.reshape(new[1], new[0]).sum(axis=0)
+        assert shares.max() - shares.min() <= 3 * chunk
+    assert partly_used
 
 
 @pytest.mark.slow
