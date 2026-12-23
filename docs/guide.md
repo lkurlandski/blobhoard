@@ -162,31 +162,8 @@ reads only those bytes from disk:
 header = store.read(key, 0, 4096)
 ```
 
-If you need many objects, ask for them together with `get_many`. It takes any iterable of keys and gives you the objects
-one after another, in the same order:
-
-```python
-keys = [record.key for record in store.records(prefix="cooking/")]
-for key, clip in zip(keys, store.get_many(keys), strict=True):
-    print(key, len(clip))
-```
-
-This is faster than a loop over `get`, which has to wait for the disk once per object. `get_many` looks a few objects
-ahead and tells the operating system which data comes next, so that several objects are fetched at the same time. If the
-data is in memory already, both take about the same time. Your program holds only one object at a time, so the list of
-keys can be as long as you like, or a generator.
-
-With `offset` and `size` you get the same part of every object, for example all the headers:
-
-```python
-headers = list(store.get_many(keys, size=4096))
-```
-
-What is read ahead waits in the operating system's file cache, about 64 MiB of it. `prefetch_bytes` changes that amount,
-and 0 turns reading ahead off. A key that does not exist raises `KeyError`, and because of the looking ahead this can
-happen a little before its turn.
-
-To go through a large part of the store in any order, a stream is faster still. See [Streaming](#streaming).
+If you need many objects, `store.get_many(keys)` gives you one after another, faster than a loop over `get` because it
+reads ahead. With `size=4096`, for example, you get only the first 4096 bytes of each.
 
 Many libraries expect a file rather than bytes. `open` returns a read-only file object that you can pass to them. It
 supports `seek`, and reads from disk only what is asked for, so it also suits objects larger than memory:
@@ -438,8 +415,7 @@ From Python 3.14, PyTorch's workers start as fresh processes that import your co
 has to be defined at the top level of a module, not inside another function or in a notebook.
 
 If you want to use a sampler of your own, there is also `MapDataset`. It reads one object per index, which is slower for
-small objects. When the loader asks for a batch, the dataset reads ahead within it, as `get_many` does. It always reads
-ahead whole objects, so if your `decode` function needs only a small part of each, pass `prefetch_bytes=0`.
+small objects. If your `decode` function needs only a small part of each object, pass `prefetch_bytes=0`.
 
 ### Resuming
 
@@ -459,38 +435,8 @@ remaining = list(loader)
 
 This works only with the loader's default settings `drop_last=False` and `in_order=True`.
 
-### Resuming with Other Resources
-
-A job does not have to continue with the resources it started with. You can load the same state into a dataset with
-another number of processes, another number of workers or another batch size:
-
-```python
-options = {"batch_size": 4, "num_workers": 3}
-dataset = StreamDataset(store, train, decode=decode, seed=0, **options)
-dataset.set_epoch(checkpoint["epoch"])
-dataset.load_state_dict(checkpoint["data"])
-for step, (data, activity) in enumerate(DataLoader(dataset, **options), start=3):
-    state = dataset.state_dict(step + 1)
-```
-
-The objects that nobody has used yet are shuffled again and divided between the new processes and workers. The job goes
-on without repeating what it has already seen and without losing what it has not. As in any epoch, the shares of the
-processes can then be made equal in the way described under [Several Nodes](#several-nodes).
-
-The order is a new one, so you do not get the sequence that the uninterrupted job would have seen. If you need that
-sequence, resume with the same number of processes and workers and the same batch size. You can change them up to 64
-times within one epoch. The selection, the seed, `shuffle`, `window` and `uneven` have to stay as they were.
-
-Every process has to load the same state. It is enough to save that of the first process: all of them take their steps
-together, so the position of one tells the position of all. With `uneven="allow"`, some processes finish an epoch
-earlier than others. Save the state of one that is still running then, because the state of a process that has finished
-says that the epoch is over.
-
-Go on counting the steps from the start of the epoch, as the loop above does with `start=3`. The number of steps in the
-epoch changes with the resources: with twice as many processes, the rest takes about half as many steps. If your
-learning rate schedule depends on the number of steps, call `dataset.steps_per_epoch()` again after loading the state.
-It returns the steps before the change plus those after it. From the next epoch on, everything is as if the job had
-always run with the new resources.
+You can also resume with another number of processes or workers, or another batch size, as long as every process loads the
+same state. The remaining objects are then divided anew and come in a new order, and `steps_per_epoch()` changes.
 
 ### Several Nodes
 

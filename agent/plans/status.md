@@ -4,7 +4,8 @@
 
 While the cluster job runs, the user chose elastic resume and batched random reads. Both are built, reviewed and merged
 into the local `dev` (2026-12-23): `agent/design/elastic-resume.md` (#114), `agent/design/batched-reads.md` (#115).
-**Waiting for the user's review; not pushed.** The cluster's clone must not get these changes before its job has ended.
+Reviewed by the user, who had the guide's text on both cut to a few sentences.
+**0.2.0 is prepared; `publish.py` and the push of `main` and the tag wait for the user's approval.** The cluster's clone must not get these changes before its job has ended.
 `CHANGELOG.md` is new and public (#116).
 
 - Checked beyond the suite: 808 random stores for batched reads; 4,464 random epochs with 2,269 changes of setup for
