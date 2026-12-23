@@ -198,6 +198,22 @@ class Store:
         For compressed objects only the zstd frames that overlap the range are read and
         decompressed (frames are 2 MiB by default).
         """
+    def get_many(
+        self,
+        refs: Iterable[Ref],
+        /,
+        *,
+        offset: int = 0,
+        size: int | None = None,
+        prefetch_bytes: int = 64 << 20,
+    ) -> Iterator[bytes]:
+        """The objects of ``refs`` (or bytes ``[offset, offset + size)`` of each), in order.
+
+        Upcoming objects are looked up ahead and announced to the kernel, about
+        ``prefetch_bytes`` in all, so that it fetches them in parallel; 0 turns this off. One
+        object at a time is held in memory, and ``refs`` is consumed lazily. Raises ``KeyError``
+        for a missing ref, no later than when its turn comes.
+        """
     def readinto(self, ref: Ref, buffer: Buffer, /, offset: int = 0) -> int:
         """Read into a caller-provided writable buffer (for example a pinned tensor)."""
     def view(self, ref: Ref, /) -> memoryview:

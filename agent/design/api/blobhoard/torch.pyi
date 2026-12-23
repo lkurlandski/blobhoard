@@ -25,6 +25,7 @@ Streaming a shuffled subset on 4 nodes x 8 GPUs, 8 loader workers each, with che
 """
 
 from collections.abc import Callable
+from collections.abc import Iterable
 from collections.abc import Iterator
 from typing import Literal
 from typing import override
@@ -92,8 +93,16 @@ class MapDataset[T](Dataset[T]):
     """
 
     def __init__(
-        self, store: Store, selection: Selection | None = None, *, decode: Callable[[Item], T]
+        self,
+        store: Store,
+        selection: Selection | None = None,
+        *,
+        decode: Callable[[Item], T],
+        prefetch_bytes: int = 64 << 20,
     ) -> None: ...
     def __len__(self) -> int: ...
     @override
     def __getitem__(self, index: int) -> T: ...
+    def __getitems__(self, indices: Iterable[int]) -> list[T]:
+        """The samples of a batch, which a ``DataLoader`` asks for with one call. The objects are
+        announced to the kernel first, about ``prefetch_bytes`` at a time."""

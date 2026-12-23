@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import operator
 from collections.abc import Callable
+from collections.abc import Iterable
 from collections.abc import Iterator
 from typing import Any
 from typing import Literal
@@ -349,35 +350,62 @@ class MapDataset[T](Dataset[T]):
     Map-style `Dataset`: item `i` is the selection's `i`-th object in the selection's own
     order (the order `iter(selection)` gives).
 
-    Use it with any sampler (`DistributedSampler` and so on). Each `__getitem__` is one random
-    read with no catalog access, which suits large objects; for higher throughput on small
-    ones prefer `StreamDataset`, which reads adjacent objects with one request.
+    Use it with any sampler (`DistributedSampler` and so on). Each object is one random read with
+    no catalog access, which suits large objects; for higher throughput on small ones prefer
+    `StreamDataset`, which reads adjacent objects with one request. When a `DataLoader` asks for
+    a whole batch, the kernel is told about its objects first, so it can fetch them in parallel.
 
     Args:
         store: The store to read.
         selection: The objects (default: every object).
         decode: Turns each `Item` into a sample; it runs in the worker.
+        prefetch_bytes: About how much of a batch each worker reads ahead, into the kernel's page
+            cache. Whole objects are read ahead, so use 0 (nothing) if `decode` reads only a
+            small part of each.
 
     Raises:
-        ValueError: The selection belongs to another store or snapshot.
+        ValueError: The selection belongs to another store or snapshot, or `prefetch_bytes` is
+            negative.
     """
 
     def __init__(
-        self, store: Store, selection: Selection | None = None, *, decode: Callable[[Item], T]
+        self,
+        store: Store,
+        selection: Selection | None = None,
+        *,
+        decode: Callable[[Item], T],
+        prefetch_bytes: int = 64 << 20,
     ) -> None:
+        if prefetch_bytes < 0:
+            raise ValueError(f"prefetch_bytes must be non-negative, got {prefetch_bytes}.")
         selection = store.all() if selection is None else selection
         selection._check_store(store)
         self._store = store
         self._selection = selection
         self._decode = decode
+        self._prefetch_bytes = prefetch_bytes
 
     def __len__(self) -> int:
         return len(self._selection)
 
-    @override
-    def __getitem__(self, index: int) -> T:
+    def _item(self, index: int) -> Item:
         n = len(self._selection)
         index = operator.index(index)
         if not -n <= index < n:
             raise IndexError(f"Index {index} is out of range for {n} objects.")
-        return self._decode(_item_at(self._store, self._selection, index % n))
+        return _item_at(self._store, self._selection, index % n)
+
+    @override
+    def __getitem__(self, index: int) -> T:
+        return self._decode(self._item(index))
+
+    def __getitems__(self, indices: Iterable[int]) -> list[T]:
+        """
+        The samples of a batch, in the order of `indices` (a `DataLoader` calls this).
+        """
+        if next(c for c in type(self).__mro__ if "__getitem__" in vars(c)) is not MapDataset:
+            # A subclass changed what a sample is, and the loader calls only this method.
+            return [self[index] for index in indices]
+        objects = ((i, i._view, i._path, i._loc) for i in map(self._item, indices))
+        ahead = self._store._read_ahead(objects, self._prefetch_bytes)
+        return [self._decode(item) for item, *_ in ahead]

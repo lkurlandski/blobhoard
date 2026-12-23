@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import collections
 import json
+import os
 import socket
 from pathlib import Path
+from typing import Any
+from typing import override
 
 import pytest
 
@@ -181,14 +184,14 @@ def _expected(
     return _batch_turns(sequences, batch_size or 1)
 
 
-def _loader(
-    ds: StreamDataset[str] | MapDataset[str],
+def _loader[T](
+    ds: StreamDataset[T] | MapDataset[T],
     *,
     start_method: str = "fork",
     persistent: bool = False,
     num_workers: int | None = None,
     batch_size: int | None = None,
-) -> DataLoader[str]:
+) -> DataLoader[T]:
     if isinstance(ds, StreamDataset):
         num_workers = ds.num_workers if num_workers is None else num_workers
         batch_size = ds.batch_size
@@ -202,7 +205,7 @@ def _loader(
     )
 
 
-def _as_batches(steps) -> list[list[str]]:
+def _as_batches(steps) -> list[list[Any]]:
     return [list(step) if isinstance(step, list) else [step] for step in steps]
 
 
@@ -358,3 +361,71 @@ def test_map_dataset_refuses_a_selection_of_another_snapshot(store: Store, tmp_p
     other.refresh()
     with pytest.raises(ValueError, match="another store"):
         MapDataset(store, other.all(), decode=digest_hex)
+
+
+def test_map_dataset_gives_the_same_samples_with_and_without_batches(store: Store):
+    sel = store.select("label != 1")
+    expected = [store.get(digest) for digest in sel]
+    ds = MapDataset(store, sel, decode=content)
+    for num_workers in (0, 1, 2):
+        assert list(_loader(ds, num_workers=num_workers)) == expected
+        for batch_size in (1, 7):
+            batches = _as_batches(_loader(ds, num_workers=num_workers, batch_size=batch_size))
+            assert [len(b) for b in batches[:-1]] == [batch_size] * (len(batches) - 1)
+            assert [sample for batch in batches for sample in batch] == expected
+
+
+@pytest.mark.parametrize("num_workers", [0, 1, 2])
+def test_a_batch_can_have_negative_and_repeated_indices(store: Store, num_workers: int):
+    expected = [store.get(digest) for digest in store.all()]
+    ds = MapDataset(store, decode=content)
+    batches = [[5, -1, 5], [-N, N - 1, 0]]
+    loader = DataLoader(ds, batch_sampler=batches, num_workers=num_workers)
+    assert [list(b) for b in loader] == [[expected[i] for i in batch] for batch in batches]
+
+
+@pytest.mark.parametrize("num_workers", [0, 1, 2])
+@pytest.mark.parametrize("index", [N, -N - 1])
+def test_a_batch_with_an_index_out_of_range_is_refused(store: Store, num_workers: int, index: int):
+    ds = MapDataset(store, decode=content)
+    loader = DataLoader(ds, batch_sampler=[[0, index]], num_workers=num_workers)
+    with pytest.raises(IndexError, match=f"Index {index} is out of range"):
+        list(loader)
+
+
+def test_a_batch_is_announced_unless_prefetch_bytes_is_0(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    announced = 0
+    advise = os.posix_fadvise
+
+    def spy(fd: int, offset: int, length: int, advice: int) -> None:
+        nonlocal announced
+        announced += length
+        advise(fd, offset, length, advice)
+
+    monkeypatch.setattr(os, "posix_fadvise", spy)
+    samples = MapDataset(store, decode=content).__getitems__(list(range(8)))
+    assert announced == sum(map(len, samples))
+    announced = 0
+    assert MapDataset(store, decode=content, prefetch_bytes=0).__getitems__(range(8)) == samples
+    assert announced == 0
+    with pytest.raises(ValueError, match="prefetch_bytes must be non-negative"):
+        MapDataset(store, decode=content, prefetch_bytes=-1)
+
+
+class _WithIndex(MapDataset[bytes]):
+    """
+    Samples that start with their index.
+    """
+
+    @override
+    def __getitem__(self, index: int) -> bytes:
+        return b"%d:" % index + super().__getitem__(index)
+
+
+def test_a_subclass_that_changes_samples_changes_them_in_batches_too(store: Store):
+    ds = _WithIndex(store, decode=content)
+    (batch,) = DataLoader(ds, batch_sampler=[[3, 1]])
+    assert batch == [ds[3], ds[1]]
+    assert batch[0].startswith(b"3:")

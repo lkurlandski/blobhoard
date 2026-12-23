@@ -21,6 +21,7 @@ import tracemalloc
 import zipfile
 from collections.abc import Buffer
 from collections.abc import Callable
+from collections.abc import Generator
 from collections.abc import Iterator
 from pathlib import Path
 from typing import IO
@@ -44,7 +45,9 @@ from blobhoard import SnapshotExpiredError
 from blobhoard import Store
 from blobhoard import _shard
 from blobhoard import _snapshot
+from blobhoard import _zip
 from blobhoard import _zstd
+from blobhoard import store as store_module
 from synthetic import MiB
 from synthetic import SyntheticObject
 
@@ -385,6 +388,268 @@ def test_shards_are_ordinary_zip_files(store: Store):
     with zipfile.ZipFile(shard) as z:
         assert sorted(z.namelist()) == sorted(Digest.of(d).hex() for d in (TEXT, b"small"))
         assert z.read(Digest.of(TEXT).hex()) == TEXT
+
+
+################################################################################
+# Reading many objects
+################################################################################
+
+
+@given(
+    objects=st.lists(
+        st.tuples(st.binary(max_size=3 * FRAME), st.booleans()), min_size=1, max_size=6
+    ),
+    picks=st.lists(st.tuples(st.integers(0, 5), st.booleans()), max_size=20),
+    offset=st.integers(0, 4 * FRAME),
+    size=st.none() | st.integers(0, 4 * FRAME),
+    prefetch_bytes=st.sampled_from([0, 1, 2 * FRAME, 64 * MiB]),
+)
+def test_get_many_equals_one_read_after_another(
+    objects: list[tuple[bytes, bool]],
+    picks: list[tuple[int, bool]],
+    offset: int,
+    size: int | None,
+    prefetch_bytes: int,
+):
+    with tempfile.TemporaryDirectory() as tmp:
+        store = blobhoard.create(Path(tmp, "s"))
+        with store.writer(frame_size=FRAME, seed=0) as w:
+            for i, (data, compress) in enumerate(objects):
+                w.put(data, key=f"k{i}", compress=compress)
+        store.refresh()
+        refs: list[str | Digest] = []
+        for number, by_digest in picks:
+            i = number % len(objects)
+            refs.append(Digest.of(objects[i][0]) if by_digest else f"k{i}")
+        whole = store.get_many(refs, prefetch_bytes=prefetch_bytes)
+        assert list(whole) == [store.get(ref) for ref in refs]
+        part = store.get_many(refs, offset=offset, size=size, prefetch_bytes=prefetch_bytes)
+        length = 3 * FRAME if size is None else size  # no object is longer
+        assert list(part) == [store.read(ref, offset, length) for ref in refs]
+        store.close()
+
+
+def _put_numbered(store: Store, n: int, *, size: int = 5000, compress: bool = False) -> list[bytes]:
+    """
+    Store `n` objects of `size` bytes under the keys k0, k1, ... and return their contents.
+    """
+    contents = [
+        SyntheticObject(index=i, size=size, kind="random", content_seed=i).read() for i in range(n)
+    ]
+    with store.writer(seed=0, compress=compress) as w:
+        for i, data in enumerate(contents):
+            w.put(data, key=f"k{i}")
+    store.refresh()
+    return contents
+
+
+@pytest.mark.parametrize("missing", ["nope", Digest.of(b"nope")])
+@pytest.mark.parametrize("prefetch_bytes", [0, 64 * MiB])
+def test_get_many_raises_for_a_missing_ref_after_correct_results(
+    store: Store, missing: str | Digest, prefetch_bytes: int
+):
+    contents = _put_numbered(store, 100)
+    refs = [*(f"k{i}" for i in range(99)), missing, "k99"]
+    results: list[bytes] = []
+    with pytest.raises(KeyError) as error:
+        results.extend(store.get_many(refs, prefetch_bytes=prefetch_bytes))
+    assert error.value.args == (missing,)
+    # `extend` keeps what came before the error. Refs are looked up at most 64 ahead.
+    assert results == contents[: len(results)]
+    assert len(results) == 99 if not prefetch_bytes else len(results) >= 99 - 64
+
+
+def test_get_many_refuses_negative_arguments_at_once(store: Store):
+    with pytest.raises(ValueError, match="offset and size must be non-negative"):
+        store.get_many([], offset=-1)
+    with pytest.raises(ValueError, match="offset and size must be non-negative"):
+        store.get_many([], size=-1)
+    with pytest.raises(ValueError, match="prefetch_bytes must be non-negative"):
+        store.get_many([], prefetch_bytes=-1)
+
+
+def test_get_many_checks_whole_objects_with_verify_reads(store: Store):
+    with store.writer() as w:
+        w.put(TEXT, key="t")
+    (shard,) = _files(store, "shards")
+    raw = bytearray(shard.read_bytes())
+    raw[raw.index(TEXT[:64])] ^= 1
+    shard.write_bytes(raw)
+    checking = blobhoard.open(store.path, verify_reads=True)
+    with pytest.raises(IntegrityError):
+        list(checking.get_many(["t"]))
+    assert list(checking.get_many(["t"], offset=1)) == [TEXT[1:]]  # a part cannot be checked
+
+
+def test_get_many_keeps_the_snapshot_it_was_called_at(store: Store):
+    with store.writer() as w:
+        w.put(b"one", key="k")
+    store.refresh()
+    results = store.get_many(["k", "k"], prefetch_bytes=0)
+    assert next(results) == b"one"
+    with store.writer(on_conflict="replace") as w:
+        w.put(b"two", key="k")
+    store.refresh()
+    assert next(results) == b"one"
+    assert store.get("k") == b"two"
+
+
+def _open_shards(store: Store) -> int:
+    shards = str(Path(store.path, "shards"))
+    count = 0
+    for fd in Path("/proc/self/fd").iterdir():
+        with contextlib.suppress(FileNotFoundError):  # the descriptor of the listing itself
+            count += str(fd.readlink()).startswith(shards)
+    return count
+
+
+def test_closing_get_many_early_leaves_no_file_open(store: Store, monkeypatch: pytest.MonkeyPatch):
+    # A cache of one shard, so that any other open shard is held by the iterator.
+    monkeypatch.setattr(store_module, "_SHARDS", _shard.ShardFiles(capacity=1))
+    _put_numbered(store, 40)
+    assert len(_files(store, "shards")) > 1
+    closed: list[bool] = []
+
+    def refs() -> Iterator[str]:
+        try:
+            yield from (f"k{i}" for i in range(40))
+        finally:
+            closed.append(True)
+
+    results = cast("Generator[bytes]", store.get_many(refs()))
+    next(results)
+    results.close()
+    assert closed == [True]
+    assert _open_shards(store) <= 1
+
+
+@pytest.mark.parametrize(("prefetch_bytes", "ahead"), [(0, 1), (20_000, 4), (64 * MiB, 64)])
+def test_get_many_takes_refs_as_reading_proceeds(store: Store, prefetch_bytes: int, ahead: int):
+    contents = _put_numbered(store, 10)
+    taken = 0
+
+    def refs() -> Iterator[str]:
+        nonlocal taken
+        for i in itertools.count():  # without end
+            taken += 1
+            yield f"k{i % 10}"
+
+    results = store.get_many(refs(), prefetch_bytes=prefetch_bytes)
+    assert taken == 0
+    for i in range(200):
+        assert next(results) == contents[i % 10]
+        assert taken == i + ahead
+
+
+@pytest.mark.parametrize("compress", [False, True])
+def test_get_many_holds_one_object_at_a_time(store: Store, compress: bool):
+    size = 4 * MiB
+    _put_numbered(store, 24, size=size, compress=compress)
+
+    def read() -> None:
+        for data in store.get_many(f"k{i}" for i in range(24)):
+            assert len(data) == size
+            del data
+
+    one = _peak(lambda: store.get("k0"))
+    assert _peak(read) < one + 1 * MiB
+    if not compress:
+        assert one < size + 1 * MiB
+
+
+type Hint = tuple[str, int, int]
+
+
+@pytest.fixture
+def hints(monkeypatch: pytest.MonkeyPatch) -> list[Hint]:
+    """
+    The hints given to the kernel from now on: shard, offset and length.
+    """
+    seen: list[Hint] = []
+    advise = os.posix_fadvise
+
+    def spy(fd: int, offset: int, length: int, advice: int) -> None:
+        assert advice == os.POSIX_FADV_WILLNEED
+        seen.append((str(Path(f"/proc/self/fd/{fd}").readlink()), offset, length))
+        advise(fd, offset, length, advice)
+
+    monkeypatch.setattr(os, "posix_fadvise", spy)
+    return seen
+
+
+def _expected_hints(store: Store, key: str, start: int, stop: int) -> list[Hint]:
+    """
+    Hints of 128 KiB for the stored bytes `start` to `stop - 1` of an object.
+    """
+    _, _, _, path, loc = store._locate(key)
+    shard = str(Path(store.path, path))
+    step = 128 << 10
+    return [(shard, loc.data_offset + at, min(step, stop - at)) for at in range(start, stop, step)]
+
+
+def test_get_many_announces_whole_objects_in_pieces(store: Store, hints: list[Hint]):
+    size = 300_000
+    _put_numbered(store, 3, size=size)
+    next(store.get_many(["k2", "k0", "k1"]))
+    assert hints == [h for key in ("k2", "k0", "k1") for h in _expected_hints(store, key, 0, size)]
+    assert [n for _, _, n in hints[:3]] == [128 << 10, 128 << 10, size - (256 << 10)]
+
+
+def test_get_many_announces_only_the_range(store: Store, hints: list[Hint]):
+    size = 300_000
+    _put_numbered(store, 2, size=size)
+    list(store.get_many(["k0", "k1"], offset=1000, size=4096))
+    assert hints == [h for key in ("k0", "k1") for h in _expected_hints(store, key, 1000, 5096)]
+    hints.clear()
+    list(store.get_many(["k0"], offset=size - 10, size=4096))  # clipped to the end
+    assert hints == _expected_hints(store, "k0", size - 10, size)
+    hints.clear()
+    list(store.get_many(["k0"], offset=size, size=4096))
+    list(store.get_many(["k0"], size=0))
+    assert hints == []
+
+
+def test_get_many_announces_compressed_objects_only_whole(store: Store, hints: list[Hint]):
+    with store.writer(compress=True, frame_size=FRAME) as w:
+        w.put(TEXT, key="t")
+    store.refresh()
+    assert store._locate("t")[4].method == _zip.METHOD_ZSTD
+    list(store.get_many(["t"], size=100))
+    list(store.get_many(["t"], offset=100))
+    assert hints == []
+    list(store.get_many(["t"]))
+    assert hints == _expected_hints(store, "t", 0, store.stat("t").stored_size)
+
+
+def test_get_many_does_not_announce_large_objects(
+    store: Store, hints: list[Hint], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(store_module, "HINT_LARGEST", 5000)
+    contents = [os.urandom(5000), os.urandom(5001)]
+    with store.writer() as w:
+        for i, data in enumerate(contents):
+            w.put(data, key=f"k{i}")
+    store.refresh()
+    assert list(store.get_many(["k1", "k0"])) == contents[::-1]
+    assert hints == _expected_hints(store, "k0", 0, 5000)
+
+
+def test_get_many_reads_ahead_within_its_budget(store: Store, hints: list[Hint]):
+    size = 10_000
+    _put_numbered(store, 20, size=size)
+    results = store.get_many((f"k{i}" for i in range(20)), prefetch_bytes=3 * size)
+    for i in range(20):
+        next(results)
+        assert len(hints) == min(20, i + 3)  # this object and the next two
+    hints.clear()
+    next(store.get_many((f"k{i}" for i in range(20)), prefetch_bytes=3 * size + 1))
+    assert len(hints) == 4  # the last one may exceed the budget
+
+
+def test_get_many_gives_no_hints_with_a_budget_of_zero(store: Store, hints: list[Hint]):
+    contents = _put_numbered(store, 5)
+    assert list(store.get_many((f"k{i}" for i in range(5)), prefetch_bytes=0)) == contents
+    assert hints == []
 
 
 ################################################################################

@@ -162,6 +162,32 @@ reads only those bytes from disk:
 header = store.read(key, 0, 4096)
 ```
 
+If you need many objects, ask for them together with `get_many`. It takes any iterable of keys and gives you the objects
+one after another, in the same order:
+
+```python
+keys = [record.key for record in store.records(prefix="cooking/")]
+for key, clip in zip(keys, store.get_many(keys), strict=True):
+    print(key, len(clip))
+```
+
+This is faster than a loop over `get`, which has to wait for the disk once per object. `get_many` looks a few objects
+ahead and tells the operating system which data comes next, so that several objects are fetched at the same time. If the
+data is in memory already, both take about the same time. Your program holds only one object at a time, so the list of
+keys can be as long as you like, or a generator.
+
+With `offset` and `size` you get the same part of every object, for example all the headers:
+
+```python
+headers = list(store.get_many(keys, size=4096))
+```
+
+What is read ahead waits in the operating system's file cache, about 64 MiB of it. `prefetch_bytes` changes that amount,
+and 0 turns reading ahead off. A key that does not exist raises `KeyError`, and because of the looking ahead this can
+happen a little before its turn.
+
+To go through a large part of the store in any order, a stream is faster still. See [Streaming](#streaming).
+
 Many libraries expect a file rather than bytes. `open` returns a read-only file object that you can pass to them. It
 supports `seek`, and reads from disk only what is asked for, so it also suits objects larger than memory:
 
@@ -412,7 +438,8 @@ From Python 3.14, PyTorch's workers start as fresh processes that import your co
 has to be defined at the top level of a module, not inside another function or in a notebook.
 
 If you want to use a sampler of your own, there is also `MapDataset`. It reads one object per index, which is slower for
-small objects.
+small objects. When the loader asks for a batch, the dataset reads ahead within it, as `get_many` does. It always reads
+ahead whole objects, so if your `decode` function needs only a small part of each, pass `prefetch_bytes=0`.
 
 ### Resuming
 
