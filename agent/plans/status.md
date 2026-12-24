@@ -2,12 +2,20 @@
 
 ## Start here: the second benchmark (2026-12-23)
 
-`agent/plans/benchmark-2.md` is approved (#118 to #121). **Step 2 is under way:** the harness is changed (`benchmarks/`),
-its tests, all checks and the guard pass, and a rehearsal at 1-4% ran through for all datasets. Now the rehearsal of `2m` at full size
-on the workstation: `/scratch/lk3591/blobhoard-bench2/full` (`log`, `results.jsonl`), started on 2026-12-23 at 15:00 from a frozen
-copy of the code in `../code`. Environments: `env-main`, `env-mds` next to it. Killed runs continue with the same command
-(`benchmarks/README.md`, step 4). The rehearsal and its follow-up are done. **Now stop: the real runs need the user's go-ahead**, and on the workstation the metadata
-helper, which needs their sudo; the rehearsal runs without it. Delete the rehearsal's data afterwards.
+**The harness is finished and rehearsed; the real runs are next.** The user approved starting them (2026-12-24) and opens a
+fresh session on each machine. The plan is `agent/plans/benchmark-2.md` (#118 to #122). To run it on a machine:
+
+1. Follow `benchmarks/README.md` ("Running Them"): two environments, the harness tests in both, then the one command for all
+   datasets. The suite is the same everywhere; do not adapt it. Results record the commit, so run from a clean clone of `dev`.
+2. Look at `df` first: about 650 GB must be free, and other people use these disks. Keep `--out` where it is not wiped.
+3. On the workstation, the user starts the metadata helper (`sudo`), and no backup should be running. On the clusters, get the
+   user's approval before submitting a job; check first that running out of memory fails only the attempt, not the job.
+4. A killed run continues with the same command. Expect about 33 h plus storing and deleting per machine (`2m` alone took
+   5.5 h in the rehearsal, with many repeats), so a job with a time limit may need several submissions.
+5. Afterwards show the user the results (`report.py`); how to analyze and present them is decided then.
+
+From the rehearsal of `2m` on the workstation (`/scratch/lk3591/blobhoard-bench2`: `full/results.jsonl`, `full/report.md`, and the
+environments `env-main` and `env-mds`):
 - Chosen by a short comparison (2 runs each): HDF5 as one byte array (faster at `2m`; at `32k` with 32 workers a dataset per object
   was 15% faster), MDS with its default shards of 64 MiB.
 - Seen in the rehearsal: from its first streams on, the workstation's disk was slower (reference 2200-3900 instead of about 4300
@@ -38,7 +46,7 @@ into `dev` (2026-12-23): `agent/design/elastic-resume.md` (#114), `agent/design/
 Reviewed by the user, who had the guide's text on both cut to a few sentences.
 **0.2.0 is released (2026-12-23)**, built from dev at fcfb2e4: on PyPI, tag `v0.2.0`, site published; an installation from
 PyPI was tested. Next: the cluster benchmarks, step 5 below.
-**The cluster's clone must not get these changes before job 1467929 has ended.**
+**The cluster's clone may be updated once job 1470939 is cancelled** (it would run from that clone); 1467929 has ended.
 `CHANGELOG.md` is new and public (#116).
 
 - Checked beyond the suite: 808 random stores for batched reads; 4,464 random epochs with 2,269 changes of setup for
