@@ -2,7 +2,18 @@
 
 ## Start here: the second benchmark (2026-12-23)
 
-**The harness is finished and rehearsed; the real runs are next.** The user approved starting them (2026-12-24) and opens a
+**Cluster A: submitted on 2026-12-24** as job 1473753 (48 h) and 1473754, which continues it or exits at once if it had finished.
+- Until both have ended, keep that clone clean and do not change `src/` or `benchmarks/` there. Commits to documents alone are harmless.
+- Read `~/blobhoard-cluster/HANDOFF.md` there first: script, environments, where the results are, what to check afterwards.
+- Checked before: the harness tests in both environments, and all of the benchmark at 1% (965 measurements, no errors). MDS works on Arm.
+- Running out of memory ends only the attempt, not the job (tested with a small job). Slurm may still call the finished job
+  OUT_OF_MEMORY; the file `benchmark-2.finished` says whether it finished.
+- `/scratch` there is wiped on 2027-01-05, with the data and the environments; the results are in the home directory.
+- Cached metadata cannot be dropped there, which favours raw files; the results must say so.
+
+The other machines are still to do.
+
+**The harness is finished and rehearsed.** The user approved starting them (2026-12-24) and opens a
 fresh session on each machine. The plan is `agent/plans/benchmark-2.md` (#118 to #122). To run it on a machine:
 
 1. Follow `benchmarks/README.md` ("Running Them"): two environments, the harness tests in both, then the one command for all
@@ -24,7 +35,7 @@ environments `env-main` and `env-mds`):
   2500-3100 MiB/s with much kernel CPU time, limit or not: probably the effect in `notes/m7-streaming-cpu.md`.
 - The rehearsal was killed at 17:28 on 2026-12-23: 64 WebDataset workers with 1 GiB shuffle buffers exceed 64 GB, and
   systemd 252 stops a whole scope then. Now started as a service with `OOMPolicy=continue` (tested; `benchmarks/README.md`).
-  Still to check on the clusters: that running out of memory fails only the attempt, not the job.
+  On cluster A running out of memory fails only the attempt, not the job (tested); still to check on cluster B.
 - **The rehearsal finished at 20:33 on 2026-12-23** (one failed attempt, the one above; its large files are deleted). Results
   and report: `full/results.jsonl` and `full/report.md` in the rehearsal's directory. Speeds are provisional: the disk was
   uneven and cached metadata was not cleared. Next: the user looks at it and decides about the real runs.
@@ -34,10 +45,10 @@ environments `env-main` and `env-mds`):
 - Settled by the user: equal physical hardware with light tuning (fewer workers than CPUs can be faster); CPU and memory use
   are not results; no multi-node runs; SQLite stays, MDS and HDF5 are added; the range of sizes is not narrowed; one system at a
   time, not alternating; an Arm node on cluster B is fine.
-- MDS works on Python 3.12 on the workstation; on Arm it only resolves. Not checked: on cluster B, whether the compute nodes
+- MDS works on Python 3.12 on the workstation and on Arm (cluster A). Not checked: on cluster B, whether the compute nodes
   mount Lustre, the quota, the charging and the memory limit. The numbers under "Time" are calculated, not measured.
-- Job 1467929 on cluster A completed on 2026-12-23 (22 h); its results were not looked at yet. Its repeat, 1470939, still
-  waited in the queue on 2026-12-24; the user wants to cancel it. `/scratch` there is wiped on 2027-01-05.
+- Job 1467929 on cluster A completed on 2026-12-23 (22 h); its results were not looked at yet. Its repeat, 1470939, was
+  cancelled on 2026-12-24. `/scratch` there is wiped on 2027-01-05.
 
 ## Two features after 0.1.0 (2026-12-23)
 
@@ -46,7 +57,6 @@ into `dev` (2026-12-23): `agent/design/elastic-resume.md` (#114), `agent/design/
 Reviewed by the user, who had the guide's text on both cut to a few sentences.
 **0.2.0 is released (2026-12-23)**, built from dev at fcfb2e4: on PyPI, tag `v0.2.0`, site published; an installation from
 PyPI was tested. Next: the cluster benchmarks, step 5 below.
-**The cluster's clone may be updated once job 1470939 is cancelled** (it would run from that clone); 1467929 has ended.
 `CHANGELOG.md` is new and public (#116).
 
 - Checked beyond the suite: 808 random stores for batched reads; 4,464 random epochs with 2,269 changes of setup for
