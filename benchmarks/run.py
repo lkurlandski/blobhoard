@@ -107,6 +107,20 @@ DETAILED = "2m"
 OPEN_OBJECTS = (10**4, 10**6, 10**8)
 TIMEOUT = 7200.0
 
+MATCHED: dict[str, Json] = {"shard_bytes": 16 * MiB, "shuffle_bytes": 512 * MiB}
+"""WebDataset's settings to mix about as well as blobhoard and MDS do."""
+ENTRIES: dict[str, list[list[dict[str, Json]]]] = {
+    "blobhoard": [[{}, {"shuffle": "exact"}]],
+    "mds": [[{}, {"shuffle": "exact"}]],
+    "webdataset": [[{}], [MATCHED]],
+}
+"""
+What is compared of a system, if not only its defaults: lists of settings that share a store. The
+search keeps them. All but streams is measured with the defaults only.
+"""
+BUFFER_LIMIT = 40 * GiB
+"""Shuffle buffers of all workers together; more would not fit into 64 GB with everything else."""
+
 DISTURBED = 1.25
 """A measurement is made again if the storage was slower than usual by this factor around it."""
 REFERENCES = 10
@@ -258,7 +272,9 @@ def mixing(names: list[Name], source: Source) -> float:
 
     def distinct(order: np.ndarray) -> float:
         rows = stretch[order[: len(order) // MAX_BATCH * MAX_BATCH]].reshape(-1, MAX_BATCH)
-        return float(np.mean([len(set(row.tolist())) for row in rows[:5000]]))
+        # Spread over the stream, since a shuffle buffer mixes less while it fills.
+        chosen = np.linspace(0, len(rows) - 1, min(len(rows), 5000)).astype(int)
+        return float(np.mean([len(set(row.tolist())) for row in rows[chosen]]))
 
     if len(positions) < MAX_BATCH:
         return 1.0
@@ -546,6 +562,8 @@ def search(
     tried: list[tuple[int, dict[str, Json], Json]] = []
 
     def attempt(workers: int, settings: dict[str, Json]) -> None:
+        if workers * cast(int, (entry | settings).get("shuffle_bytes", 0)) > BUFFER_LIMIT:
+            return
         parameters: dict[str, Json] = {"workers": workers, "repetition": SEARCH_SEED}
         result = runner.measure(
             Case("search", system, dataset, scale, entry | settings, parameters)
@@ -565,7 +583,8 @@ def search(
     if best()[0] == WORKERS[-1]:
         attempt(2 * WORKERS[-1], {})
     for workers, settings in variants_of(system, best()[0]):
-        attempt(workers, settings)
+        if not entry.keys() & settings.keys():
+            attempt(workers, settings)
     return best()
 
 
@@ -719,10 +738,11 @@ class Runner:
         made = self._run(dataclasses.replace(case, suite="ingest", parameters=parameters))
         if "error" in made:
             raise RuntimeError(f"Could not store {case.dataset} in {case.system}: {made['error']}")
-        print(
-            _summary(Case("store", case.system, case.dataset, case.scale, {}, {}), made), flush=True
-        )
-        if case.system == "webdataset":
+        print(_summary(dataclasses.replace(case, suite="store", parameters={}), made), flush=True)
+        default = dataclasses.replace(case, settings={})
+        if case.system == "webdataset" and case.store_path(self._root) == default.store_path(
+            self._root
+        ):  # only random reads need it
             index = Case("index", case.system, case.dataset, case.scale, {}, {})
             self._done.pop(index.id, None)  # a new store needs it again
             self.measure(index)
@@ -800,26 +820,30 @@ def measure_dataset(runner: Runner, args: argparse.Namespace, dataset: str, root
                     runner.measure(repetition)
         shutil.rmtree(root / "sources" / f"{dataset}-{scale:g}", ignore_errors=True)
     for system in args.system:
-        cases = cases_of(runner, args, system, dataset)
-        # In random order, so that a busy period does not hit one kind of measurement only.
-        for case in random.sample(cases, len(cases)):
-            runner.measure(case)
-        delete = Case("delete", system, dataset, args.scale, {}, {})
-        if delete.store_path(root).exists():
-            runner.measure(delete)
+        for entries in ENTRIES.get(system, [[{}]]):
+            cases = cases_of(runner, args, system, dataset, entries)
+            # In random order, so that a busy period does not hit one kind of measurement only.
+            for case in random.sample(cases, len(cases)):
+                runner.measure(case)
+            delete = Case("delete", system, dataset, args.scale, entries[0], {})
+            if delete.store_path(root).exists():
+                runner.measure(delete)
     for source in (root / "sources").glob(f"{dataset}-*"):
         shutil.rmtree(source)
 
 
-def cases_of(runner: Runner, args: argparse.Namespace, system: str, dataset: str) -> list[Case]:
+def cases_of(
+    runner: Runner,
+    args: argparse.Namespace,
+    system: str,
+    dataset: str,
+    entries: list[dict[str, Json]],
+) -> list[Case]:
     """
-    What to measure with a system's store, after the search for its best settings.
+    What to measure with one store of a system, after the search for the best settings.
     """
     cases: list[Case] = []
     streams = {"stream", "subset"} & set(args.suite)
-    entries: list[dict[str, Json]] = [{}]
-    if system in ("blobhoard", "mds"):
-        entries.append({"shuffle": "exact"})
     for entry in entries:
         if "search" not in args.suite and not streams:
             break
@@ -827,6 +851,8 @@ def cases_of(runner: Runner, args: argparse.Namespace, system: str, dataset: str
         for suite in sorted(streams if not entry else streams - {"subset"}):
             case = Case(suite, system, dataset, args.scale, settings, {"workers": workers})
             cases += numbered(case, args.repetitions)
+    if {} not in entries:
+        return cases
     if "random" in args.suite:
         for parameters in random_parameters(system, dataset):
             case = Case("random", system, dataset, args.scale, {}, parameters)

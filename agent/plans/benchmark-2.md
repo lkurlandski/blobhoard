@@ -30,7 +30,7 @@ defaults (single runs), which shows how much tuning a system needs. If "fast wit
 | Raw files | threads or hints to the kernel (`posix_fadvise`) in a dataset with `__getitems__`, `prefetch_factor` |
 | LMDB, SQLite | threads per worker (`__getitems__`), `prefetch_factor` |
 | HDF5 | `prefetch_factor`. No threads: `h5py` has one global lock |
-| WebDataset | `prefetch_factor`, a shuffle buffer of 1 GiB (see below) |
+| WebDataset | `prefetch_factor`, a shuffle buffer of 1 GiB (common setup only, see below) |
 | MDS | `prefetch_factor`. Not `predownload`: it only concerns downloads |
 
 Subsets use the settings found for full streams. Batched reads try threads, and hints for raw files, in one short run each.
@@ -45,11 +45,28 @@ Streams are compared in two groups, so that like is compared with like (User). A
 | Group | Entries |
 |---|---|
 | **Exact** (any object can come next) | blobhoard `exact`, raw files, LMDB, SQLite, HDF5, MDS with a shuffle block as large as the dataset |
-| **Approximate** (random within a window) | blobhoard `chunks` (default), WebDataset, MDS |
+| **Approximate, about equally good** | blobhoard `chunks` (default), MDS with a block of 64 shards, WebDataset with small shards |
+| **WebDataset as commonly used** | WebDataset with shards of 1 GiB, which shuffles much less; labelled apart |
 
-The approximate group gets about the same window: 256 MiB per worker, which is what blobhoard's default holds. MDS shares its
-block between the workers, so it gets 256 MiB times their number. WebDataset may also use 1 GiB, which shuffles better and was
-faster with 32 workers (+22% at `2m`). The shuffle quality of every entry is published, so that remaining differences are visible.
+The approximate group is matched by shuffle quality, not by window (User, 2026-12-24, #122): blobhoard's default has about 0.8 at
+`2m`, where 1 is a random order. MDS's block no longer depends on the number of workers. WebDataset gets 16 MiB shards and
+512 MiB buffers per worker: at full size (`2m`, workstation, 2 runs each) 0.87-0.88 and 6000 MiB/s with 64 workers, against 0.86-0.87
+and 5600 with 32 MiB shards and 1 GiB buffers, where 64 workers do not fit into memory.
+That is a second store, so it costs one more ingest and search per dataset; only its streams are measured.
+The common setup may also use a buffer of 1 GiB. No setting is tried whose buffers together need more than 40 GiB.
+
+Quality measured on miniatures (object, chunk, shard and buffer sizes divided by 1024, the real libraries), 4 and 32 workers:
+
+| | `32k` | `256k` | `2m` | `16m` | `128m` | `mixed` |
+|---|---|---|---|---|---|---|
+| blobhoard | - | 0.75 | 0.89 (full size: 0.80) | 0.97-0.99 | 0.99-1.00 | 0.81 |
+| MDS, 64 shards | 0.80 | 0.80 | 0.80 | 0.83 | 0.87 | 0.86 |
+| WebDataset, 32 MiB shards, 1 GiB buffer | - | 0.77-0.81 | 0.87-0.88 | 0.96-0.99 | 1.00 | 0.72-0.75 |
+| WebDataset, 16 MiB shards, 512 MiB buffer | - | 0.79-0.81 | 0.88 | 0.97-0.99 | 0.99 | 0.72 |
+
+So the match is close but not exact, and the quality of every entry is published. Two faults of the harness were found on the way:
+WebDataset's own shard shuffle comes after the shards were dealt to the workers and starts with 100 of them, so now the list is
+shuffled beforehand; and the quality was computed from the first 5000 batches, which at small objects is mostly warm-up.
 
 ## Systems
 

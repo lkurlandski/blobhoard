@@ -6,16 +6,30 @@
 its tests, all checks and the guard pass, and a rehearsal at 1-4% ran through for all datasets. Now the rehearsal of `2m` at full size
 on the workstation: `/scratch/lk3591/blobhoard-bench2/full` (`log`, `results.jsonl`), started on 2026-12-23 at 15:00 from a frozen
 copy of the code in `../code`. Environments: `env-main`, `env-mds` next to it. Killed runs continue with the same command
-(`benchmarks/README.md`, step 4). **Then stop: the real runs need the user's go-ahead**, and on the workstation the metadata
+(`benchmarks/README.md`, step 4). The rehearsal and its follow-up are done. **Now stop: the real runs need the user's go-ahead**, and on the workstation the metadata
 helper, which needs their sudo; the rehearsal runs without it. Delete the rehearsal's data afterwards.
 - Chosen by a short comparison (2 runs each): HDF5 as one byte array (faster at `2m`; at `32k` with 32 workers a dataset per object
   was 15% faster), MDS with its default shards of 64 MiB.
+- Seen in the rehearsal: from its first streams on, the workstation's disk was slower (reference 2200-3900 instead of about 4300
+  MiB/s), so many measurements are repeated. Not the memory limit and not a full page cache (both tested). A backup was
+  reading the same SSD, and the run had written over 1 TB; which of them it was is not known. blobhoard streams `2m` at
+  2500-3100 MiB/s with much kernel CPU time, limit or not: probably the effect in `notes/m7-streaming-cpu.md`.
+- The rehearsal was killed at 17:28 on 2026-12-23: 64 WebDataset workers with 1 GiB shuffle buffers exceed 64 GB, and
+  systemd 252 stops a whole scope then. Now started as a service with `OOMPolicy=continue` (tested; `benchmarks/README.md`).
+  Still to check on the clusters: that running out of memory fails only the attempt, not the job.
+- **The rehearsal finished at 20:33 on 2026-12-23** (one failed attempt, the one above; its large files are deleted). Results
+  and report: `full/results.jsonl` and `full/report.md` in the rehearsal's directory. Speeds are provisional: the disk was
+  uneven and cached metadata was not cleared. Next: the user looks at it and decides about the real runs.
+- After the rehearsal (2026-12-24): approximate shuffles are matched by quality (#122, `benchmark-2.md`, "Shuffling"). The rehearsal's
+  streams of WebDataset and MDS (approximate) are therefore out of date. The check for it filled the workstation's `/scratch` for
+  about 90 seconds (four copies of 256 GiB): never keep more than the source and two stores there, and look at `df` first.
 - Settled by the user: equal physical hardware with light tuning (fewer workers than CPUs can be faster); CPU and memory use
   are not results; no multi-node runs; SQLite stays, MDS and HDF5 are added; the range of sizes is not narrowed; one system at a
   time, not alternating; an Arm node on cluster B is fine.
 - MDS works on Python 3.12 on the workstation; on Arm it only resolves. Not checked: on cluster B, whether the compute nodes
   mount Lustre, the quota, the charging and the memory limit. The numbers under "Time" are calculated, not measured.
-- Job 1467929 on cluster A continues as a pilot; its state was not looked at in this session. `/scratch` there is wiped on 2027-01-05.
+- Job 1467929 on cluster A completed on 2026-12-23 (22 h); its results were not looked at yet. Its repeat, 1470939, still
+  waited in the queue on 2026-12-24; the user wants to cancel it. `/scratch` there is wiped on 2027-01-05.
 
 ## Two features after 0.1.0 (2026-12-23)
 

@@ -12,7 +12,7 @@ Common ground:
     * Objects have string keys. `data.key_of` makes them, in ingestion order.
     * `load` streams through PyTorch's `DataLoader`, always shuffled. The `shuffle` setting of a
       system says how: "exact" (any object can come next), or the system's own approximation, which
-      gets about 256 MiB of objects per worker to draw from.
+      was set to mix about as well as the others' (see `SHUFFLE_SHARDS` and `run.ENTRIES`).
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import mmap
 import multiprocessing
 import os
 import pickle
+import random
 import sqlite3
 import threading
 import warnings
@@ -67,8 +68,11 @@ GiB = 1 << 30
 MAX_BATCH = 32
 BATCH_BYTES = 64 * MiB
 
-WINDOW_BYTES = 256 * MiB
-"""What an approximate shuffle draws from, per worker."""
+SHUFFLE_SHARDS = 64
+"""
+What MDS's approximate shuffle draws from: with about this many shards it mixes as well as blobhoard
+does with its defaults.
+"""
 HINT = 128 << 10
 """Bytes announced to the kernel at once: it cuts a hint off at the disk's read-ahead size."""
 
@@ -418,7 +422,7 @@ class WebDataset:
 
     Attributes:
         write_buffer: Buffer size of each shard file being written.
-        shard_divisor: Shards are this many times smaller than asked for. A worker process reads
+        shard_bytes: Size of a shard, but at most half of what is asked for. A worker process reads
             whole shards, so with more of them the work is spread more evenly.
         shuffle_bytes: Expected content of the shuffle buffer of one process. The library counts
             items, so this is divided by the mean object size.
@@ -429,11 +433,11 @@ class WebDataset:
 
     name: ClassVar[str] = "webdataset"
     parallel_ingest: ClassVar[bool] = True
-    stored: ClassVar[tuple[str, ...]] = ("write_buffer", "shard_divisor")
+    stored: ClassVar[tuple[str, ...]] = ("write_buffer", "shard_bytes")
 
     write_buffer: int = 1 * MiB
-    shard_divisor: int = 2
-    shuffle_bytes: int = WINDOW_BYTES
+    shard_bytes: int = 1 * GiB
+    shuffle_bytes: int = 256 * MiB
     read_buffer: int = -1
     prefetch_factor: int = 2
 
@@ -474,7 +478,7 @@ class WebDataset:
         with writer.ShardWriter(
             f"{path}/{worker:02d}-%06d.tar",
             maxcount=len(source),
-            maxsize=shard_size // self.shard_divisor,
+            maxsize=min(self.shard_bytes, shard_size // 2),
             verbose=0,
             opener=opener,
             post=close,
@@ -498,7 +502,10 @@ class WebDataset:
     ) -> Iterable[list[T]]:
         os.environ["GOPEN_BUFFER"] = str(self.read_buffer)
         shards = sorted(str(p) for p in stored.path.glob("*.tar"))
-        dataset = compat.WebDataset(shards, shardshuffle=len(shards), seed=seed, empty_check=False)
+        # Not with `shardshuffle`: it comes after the shards were dealt to the workers, and starts
+        # as soon as it holds 100, so the first ones would come first.
+        random.Random(seed).shuffle(shards)
+        dataset = compat.WebDataset(shards, shardshuffle=False, seed=seed, empty_check=False)
         if positions is not None:
             chosen = frozenset(positions.tolist())
             dataset = dataset.select(lambda sample: int(sample["__key__"]) in chosen)
@@ -799,8 +806,8 @@ class Mds(Keyed):
     Attributes:
         shard_bytes: Size of a shard, or of the largest object if that is more. 64 MiB is the
             package's default; 1 GiB was not faster.
-        shuffle: "window" is the package's default algorithm with a block as large as the windows of
-            all workers together, "exact" its global shuffle.
+        shuffle: "window" is the package's default algorithm with a block of SHUFFLE_SHARDS shards,
+            "exact" its global shuffle.
     """
 
     name: ClassVar[str] = "mds"
@@ -839,7 +846,8 @@ class Mds(Keyed):
             return super().load(stored, decode, seed=seed, workers=workers, positions=positions)
         streaming = _streaming()
         streaming.base.util.clean_stale_shared_memory()  # what an interrupted run left behind
-        window = WINDOW_BYTES * max(1, workers) * stored.count / stored.total_bytes
+        shards = len(json.loads((stored.path / "index.json").read_text())["shards"])
+        window = SHUFFLE_SHARDS * stored.count / shards
         dataset = streaming.StreamingDataset(
             local=str(stored.path),
             batch_size=stored.batch_size,

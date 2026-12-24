@@ -3,8 +3,10 @@
 import gc
 import hashlib
 import importlib.util
+import threading
 import time
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
@@ -50,6 +52,21 @@ VARIANTS: list[System] = [
     *([Mds(shard_bytes=1 << 18, shuffle="exact")] if HAS_MDS else []),
 ]
 ids = [str(v) for v in VARIANTS]
+
+
+@pytest.fixture(autouse=True)
+def _threads_end() -> Iterator[None]:
+    """
+    Wait for the threads of a test's readers to end. They keep an LMDB environment open, and then
+    the next test could not open it in a forked process.
+    """
+    before = threading.active_count()
+    yield
+    gc.collect()
+    deadline = time.monotonic() + 10
+    while threading.active_count() > before and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.05)  # a thread frees what it holds just after it stops counting
 
 
 @pytest.fixture(scope="session")
@@ -120,9 +137,16 @@ def test_loading_yields_every_object_once_and_names_it(
     assert all(
         digest == (name if isinstance(name, bytes) else digests[name]) for name, digest in found
     )
-    del loader  # ends its threads, which keep an LMDB environment open
-    gc.collect()
-    time.sleep(0.1)
+
+
+def test_tar_shards_come_in_random_order(source: Source, tmp_path: Path) -> None:
+    system = WebDataset(shard_bytes=1, shuffle_bytes=1)
+    system.ingest(source, tmp_path / "store", workers=1, shard_size=1 << 20)
+    stored = Stored(tmp_path / "store", len(source), source.total_bytes)
+    assert len(list(stored.path.glob("*.tar"))) == len(source)
+    names = [name for batch in system.load(stored, _digest, seed=1, workers=0) for name, _ in batch]
+    first = np.array(names[: len(names) // 8], dtype=np.int64)
+    assert abs(first.mean() / len(source) - 0.5) < 0.15
 
 
 @pytest.mark.parametrize("objects", [1000, 50_000])

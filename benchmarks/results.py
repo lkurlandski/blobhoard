@@ -174,9 +174,11 @@ def load(paths: list[Path]) -> tuple[list[Line], list[Line]]:
 
 
 def name_of(line: Line) -> str:
-    exact = line["settings"].get("shuffle") == "exact"
+    kind = "exact" if line["settings"].get("shuffle") == "exact" else ""
+    if "shard_bytes" in line["settings"]:
+        kind = "small shards"
     method = line["parameters"].get("method", "")
-    return " ".join(filter(None, [line["system"], "exact" if exact else "", method]))
+    return " ".join(filter(None, [line["system"], kind, method]))
 
 
 def group_of(line: Line) -> tuple[str, str, str]:

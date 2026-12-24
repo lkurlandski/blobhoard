@@ -29,9 +29,13 @@ take more than a day; `--dataset` and `--system` select a part.
    into the memory of a large machine. With systemd:
 
    ```console
-   systemd-run --user --scope -p MemoryMax=64G -p MemorySwapMax=0 \
+   systemd-run --user --wait --pipe --collect --same-dir \
+       -p MemoryMax=64G -p MemorySwapMax=0 -p OOMPolicy=continue \
        <main>/bin/python benchmarks/run.py --root <root> --out <file> --mds-python <mds>/bin/python
    ```
+
+   Some settings that are tried need more memory than that. `OOMPolicy=continue` makes such an attempt
+   fail alone; with `--scope`, systemd may stop the whole run instead.
 
    Under a batch scheduler, ask for 64 GB instead. Started again with the same `--out`, a run
    continues where it stopped. `--scale 0.01 --repetitions 1` is a quick test of the whole benchmark.
