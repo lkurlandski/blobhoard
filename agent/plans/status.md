@@ -12,7 +12,9 @@
 - Cached metadata cannot be dropped there, which favours raw files; the results must say so.
 
 **Cluster B: finished on 2026-12-25** (job 298048, 20.5 h). Read `~/blobhoard-cluster/HANDOFF.md` there first; results and report are in
-`~/blobhoard-cluster/results`. Next: the user looks at them.
+`~/blobhoard-cluster/results`. Nothing is running there. The user has seen the results.
+- A copy for the workstation: `bench-data/cluster-b` in the clone there (ignored by git; the user copies it). It has the results, the
+  report, the logs, the job scripts and the handoff; `sha256sum -c SHA256SUMS` checks it.
 - WebDataset with small shards at `128m` had 1 of 5 streams, because its fastest setting needs more than 64 GB. The harness now falls back
   to the next fastest setting, and subsets have one definition of speed (#123). Make reports with the new `report.py`, also of old results.
 - The other machines run the new version. Cluster A ran the old one: look there for entries with failed streams.
@@ -20,7 +22,10 @@
 - Later, not now (User, 2026-12-28): `get_many` is about 5 times slower there than raw files read with threads (`2m`: 1518 against
   7828 MiB/s) and no faster than single reads. Probably because it relies on `WILLNEED`, which did nothing there.
 - At `2m` blobhoard's default stream is slower than MDS (29831 against 36919 MiB/s).
-- WebDataset's streams of `128m` are measured again with 96 GB (User, 2026-12-28; see the handoff there).
+- WebDataset's streams of `128m` were measured again with 96 GB (User, 2026-12-28): small shards reach 25732 MiB/s, all 5 streams worked. For
+  reports use `benchmark-2.jsonl` and `webdataset-128m-96g-small-shards.jsonl`; the results must say that this entry had 96 GB.
+- Disturbed measurements differ little from clean ones: 20 have a clean repeat (median of first/repeat 0.99, most within 5%), and
+  leaving all disturbed ones out changes 6 of 247 medians by more than 5%, at most by 13%. Keep them and publish this comparison.
 - Checked before: the harness tests in both environments, and all of the benchmark at 1% (859 measurements, no errors). Running out
   of memory ends only the attempt; Slurm may still call the finished job OUT_OF_MEMORY. `benchmark-2.finished` says whether it finished.
 - The job is free but can be preempted. It is then requeued and continues with the same `--out`.
@@ -30,7 +35,8 @@
 - `posix_fadvise(WILLNEED)` loaded nothing there, so hints probably have no effect. Cached metadata cannot be dropped.
 - Before results are shared: remove `kernel_command_line` from the environment lines; there it holds network addresses of the node.
 
-The other machines are still to do.
+**Next:** cluster A first, because of 2027-01-05: did its job finish, and did any final streams fail? Then the workstation and the server
+with the current `dev`: 1% first, since the new fallback was only tested with simulated failures.
 
 **The harness is finished and rehearsed.** The user approved starting them (2026-12-24) and opens a
 fresh session on each machine. The plan is `agent/plans/benchmark-2.md` (#118 to #122). To run it on a machine:
