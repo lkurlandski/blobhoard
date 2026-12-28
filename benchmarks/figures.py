@@ -18,6 +18,7 @@ from data import DATASETS
 from results import load
 from results import speeds
 from results import spread
+from results import without_replaced
 
 #: The systems in the figures, by the names used there.
 LABELS = {
@@ -83,7 +84,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     _, lines = load(args.results)
-    found = speeds(lines)
+    found = speeds(without_replaced(lines))
     args.out.mkdir(parents=True, exist_ok=True)
 
     def medians(suite: str, dataset: str, kind: str = "") -> dict[str, float]:

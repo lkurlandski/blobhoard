@@ -57,18 +57,18 @@ def _after(curves: list[Curve], warm_up: float) -> tuple[float, int]:
 
 def is_short(curves: list[Curve]) -> bool:
     """
-    Whether a stream ended too early to say how fast it was.
+    Whether a shuffled stream ended too early to say how fast it was.
     """
     return _after(curves, WARM_UPS[-1])[0] < MIN_MEASURED
 
 
-def speeds_of(runs: list[list[Curve]], warm_ups: tuple[float, ...] = WARM_UPS) -> list[float]:
+def speeds_of(runs: list[list[Curve]]) -> list[float]:
     """
     The steady speeds of streams that are to be compared, in MiB/s. All get the same warm-up: the
     first that leaves enough of each. A stream that is too short for any counts from its start.
     """
-    chosen = warm_ups[-1]
-    for warm_up in warm_ups:
+    chosen = WARM_UPS[-1]
+    for warm_up in WARM_UPS:
         if all(_after(curves, warm_up)[0] >= MIN_MEASURED for curves in runs):
             chosen = warm_up
             break
@@ -80,6 +80,14 @@ def speeds_of(runs: list[list[Curve]], warm_ups: tuple[float, ...] = WARM_UPS) -
             delivered = sum(curve[-1][1] for curve in curves)
         speeds.append(delivered / seconds / MiB)
     return speeds
+
+
+def subset_speed(curves: list[Curve]) -> float:
+    """
+    MiB/s of streams of subsets one after another, from the start of each. Starting counts: on fast
+    storage a subset takes about a second, so there is no steady part to look at instead.
+    """
+    return sum(curve[-1][1] for curve in curves) / sum(curve[-1][0] for curve in curves) / MiB
 
 
 ################################################################################
@@ -173,6 +181,32 @@ def load(paths: list[Path]) -> tuple[list[Line], list[Line]]:
     return environments, list(lines.values())
 
 
+def setting_of(line: Line) -> str:
+    """
+    The number of workers and the settings of a stream.
+    """
+    return json.dumps([line["parameters"]["workers"], line["settings"]], sort_keys=True)
+
+
+def without_replaced(lines: list[Line]) -> list[Line]:
+    """
+    Leave out streams with settings that were given up because some of them failed: of what is
+    compared of a system, only the settings with the most successful streams count.
+    """
+    succeeded: dict[tuple[str, str], dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    streams = [line for line in lines if line["suite"] in ("stream", "subset")]
+    for line in streams:
+        entry = succeeded[line["dataset"], name_of(line)]
+        entry[setting_of(line)] += "error" not in line["result"]
+    used = {key: max(entry, key=entry.__getitem__) for key, entry in succeeded.items()}
+    return [
+        line
+        for line in lines
+        if line["suite"] not in ("stream", "subset")
+        or setting_of(line) == used[line["dataset"], name_of(line)]
+    ]
+
+
 def name_of(line: Line) -> str:
     kind = "exact" if line["settings"].get("shuffle") == "exact" else ""
     if "shard_bytes" in line["settings"]:
@@ -206,9 +240,10 @@ def speeds(lines: list[Line]) -> dict[tuple[str, str, str], dict[str, list[float
     found: dict[tuple[str, str, str], dict[str, list[float]]] = {}
     for key, members in groups.items():
         values: list[float]
-        if key[0] in ("stream", "subset"):
-            curves: list[list[Curve]] = [line["result"]["curves"] for line in members]
-            values = speeds_of(curves, WARM_UPS if key[0] == "stream" else WARM_UPS[-1:])
+        if key[0] == "stream":
+            values = speeds_of([line["result"]["curves"] for line in members])
+        elif key[0] == "subset":
+            values = [subset_speed(line["result"]["curves"]) for line in members]
         elif key[0] == "random":
             values = []
             ordered: list[Line] = []

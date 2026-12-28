@@ -16,9 +16,11 @@ from results import is_short
 from results import load
 from results import name_of
 from results import rank
+from results import setting_of
 from results import speeds
 from results import speeds_of
 from results import spread
+from results import without_replaced
 
 
 def main() -> None:
@@ -32,13 +34,13 @@ def main() -> None:
     for line in lines:
         if "error" in line["result"]:
             print(f"- FAILED: {line['id']}: {line['result']['error']}")
-    lines = [line for line in lines if "error" not in line["result"]]
-    streams = [line for line in lines if line["suite"] in ("stream", "subset")]
+    lines = [line for line in without_replaced(lines) if "error" not in line["result"]]
+    streams = [line for line in lines if line["suite"] == "stream"]
     short = sum(is_short(line["result"]["curves"]) for line in streams)
     if short:
         print(f"- {short} streams were too short to say much.")
     _print_speeds(lines)
-    _print_search([line for line in lines if line["suite"] == "search"])
+    _print_search([line for line in lines if line["suite"] == "search"], streams)
     _print_mixing([line for line in lines if line["suite"] == "stream"])
     _print_stores([line for line in lines if line["suite"] in ("delete", "index")])
     _print_open([line for line in lines if line["suite"] == "open"])
@@ -69,7 +71,12 @@ def _print_speeds(lines: list[Line]) -> None:
         )
 
 
-def _print_search(lines: list[Line]) -> None:
+def _print_search(lines: list[Line], streams: list[Line]) -> None:
+    """
+    All settings tried, and which of them the `streams` were measured with: the fastest, unless it
+    failed there.
+    """
+    used = {(line["dataset"], name_of(line), setting_of(line)) for line in streams}
     rows = []
     entries: dict[tuple[str, str], list[Line]] = defaultdict(list)
     for line in lines:
@@ -78,13 +85,13 @@ def _print_search(lines: list[Line]) -> None:
         found = speeds_of([line["result"]["curves"] for line in tried])
         for line, speed in zip(tried, found, strict=True):
             settings = {k: v for k, v in line["settings"].items() if k != "shuffle"}
-            chosen = "yes" if speed == max(found) else ""
+            chosen = "yes" if (dataset, name, setting_of(line)) in used else ""
             workers = str(line["parameters"]["workers"])
             shown = ", ".join(f"{k}={v}" for k, v in settings.items())
             rows.append([dataset, name, workers, shown, f"{speed:.0f}", chosen])
     _print_table(
         "Search (single runs)",
-        ["dataset", "system", "workers", "settings", "MiB/s", "chosen"],
+        ["dataset", "system", "workers", "settings", "MiB/s", "used"],
         rows,
     )
 

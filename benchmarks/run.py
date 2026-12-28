@@ -5,7 +5,8 @@ Without further options it measures everything. Datasets differ only in the size
 (data.py). For each one, one system after another stores it, is measured, and is deleted again:
 
     search   Shuffled streams with different numbers of workers and settings, one run each. The
-             fastest are used for `stream` and `subset`.
+             fastest are used for `stream` and `subset`. If one of those fails, such as for lack
+             of memory, all of them are measured with the next fastest settings instead.
     stream   One shuffled pass through a data loader. Cold.
     subset   The same over random tenths of the objects, one after another.
     random   Whole objects at random with 1 and 8 reader processes, one by one and in batches; for
@@ -35,6 +36,7 @@ import dataclasses
 import gc
 import hashlib
 import importlib
+import itertools
 import json
 import multiprocessing
 import os
@@ -71,6 +73,7 @@ from results import Curve
 from results import random_kinds
 from results import random_work
 from results import speeds_of
+from results import subset_speed
 from systems import MAX_BATCH
 from systems import SYSTEMS
 from systems import Data
@@ -555,9 +558,9 @@ def random_parameters(system: str, dataset: str) -> list[dict[str, Json]]:
 
 def search(
     runner: Runner, system: str, dataset: str, scale: float, entry: dict[str, Json]
-) -> tuple[int, dict[str, Json]]:
+) -> list[tuple[int, dict[str, Json]]]:
     """
-    The fastest number of workers and settings for streams.
+    The numbers of workers and settings tried for streams, the fastest first.
     """
     tried: list[tuple[int, dict[str, Json], Json]] = []
 
@@ -571,21 +574,21 @@ def search(
         if "error" not in result:  # such as too little memory
             tried.append((workers, entry | settings, result["curves"]))
 
-    def best() -> tuple[int, dict[str, Json]]:
+    def ranking() -> list[tuple[int, dict[str, Json]]]:
         if not tried:
             raise RuntimeError(f"No stream of {dataset} in {system} succeeded.")
         speeds = speeds_of([cast(Any, curves) for _, _, curves in tried])
-        workers, settings, _ = tried[int(np.argmax(speeds))]
-        return workers, settings
+        order = sorted(range(len(tried)), key=speeds.__getitem__, reverse=True)
+        return [tried[i][:2] for i in order]
 
     for workers in WORKERS:
         attempt(workers, {})
-    if best()[0] == WORKERS[-1]:
+    if ranking()[0][0] == WORKERS[-1]:
         attempt(2 * WORKERS[-1], {})
-    for workers, settings in variants_of(system, best()[0]):
+    for workers, settings in variants_of(system, ranking()[0][0]):
         if not entry.keys() & settings.keys():
             attempt(workers, settings)
-    return best()
+    return ranking()
 
 
 ################################################################################
@@ -821,10 +824,7 @@ def measure_dataset(runner: Runner, args: argparse.Namespace, dataset: str, root
         shutil.rmtree(root / "sources" / f"{dataset}-{scale:g}", ignore_errors=True)
     for system in args.system:
         for entries in ENTRIES.get(system, [[{}]]):
-            cases = cases_of(runner, args, system, dataset, entries)
-            # In random order, so that a busy period does not hit one kind of measurement only.
-            for case in random.sample(cases, len(cases)):
-                runner.measure(case)
+            measure_store(runner, args, system, dataset, entries)
             delete = Case("delete", system, dataset, args.scale, entries[0], {})
             if delete.store_path(root).exists():
                 runner.measure(delete)
@@ -832,27 +832,53 @@ def measure_dataset(runner: Runner, args: argparse.Namespace, dataset: str, root
         shutil.rmtree(source)
 
 
-def cases_of(
+def measure_store(
     runner: Runner,
     args: argparse.Namespace,
     system: str,
     dataset: str,
     entries: list[dict[str, Json]],
-) -> list[Case]:
+) -> None:
     """
-    What to measure with one store of a system, after the search for the best settings.
+    All measurements with one store of a system, after the search for the best settings.
     """
-    cases: list[Case] = []
-    streams = {"stream", "subset"} & set(args.suite)
-    for entry in entries:
-        if "search" not in args.suite and not streams:
-            break
-        workers, settings = search(runner, system, dataset, args.scale, entry)
-        for suite in sorted(streams if not entry else streams - {"subset"}):
+    suites = {"stream", "subset"} & set(args.suite)
+
+    def streams(entry: dict[str, Json], setting: tuple[int, dict[str, Json]]) -> list[Case]:
+        workers, settings = setting
+        cases: list[Case] = []
+        for suite in sorted(suites if not entry else suites - {"subset"}):
             case = Case(suite, system, dataset, args.scale, settings, {"workers": workers})
             cases += numbered(case, args.repetitions)
-    if {} not in entries:
         return cases
+
+    def failed(cases: list[Case]) -> set[str]:
+        # In random order, so that a busy period does not hit one kind of measurement only.
+        shuffled = random.sample(cases, len(cases))
+        return {case.id for case in shuffled if "error" in runner.measure(case)}
+
+    rankings = []
+    if "search" in args.suite or suites:
+        rankings = [(e, search(runner, system, dataset, args.scale, e)) for e in entries]
+    cases = other_cases(args, system, dataset) if {} in entries else []
+    for entry, ranking in rankings:
+        cases += streams(entry, ranking[0])
+    failures = failed(cases)
+    for entry, ranking in rankings:
+        # One run in the search does not show that settings always work: they may just fit into
+        # memory. Results of several settings are not mixed, so all streams are made again.
+        for setting, following in itertools.pairwise(ranking):
+            if not failures.intersection(case.id for case in streams(entry, setting)):
+                break
+            print(f"Streams of {dataset} in {system} failed with {setting}.", flush=True)
+            failures |= failed(streams(entry, following))
+
+
+def other_cases(args: argparse.Namespace, system: str, dataset: str) -> list[Case]:
+    """
+    What to measure with one store of a system besides streams.
+    """
+    cases: list[Case] = []
     if "random" in args.suite:
         for parameters in random_parameters(system, dataset):
             case = Case("random", system, dataset, args.scale, {}, parameters)
@@ -909,7 +935,9 @@ def _summary(case: Case, result: dict[str, Json]) -> str:
     """
     shown = {k: v for k, v in result.items() if isinstance(v, (int, float, str)) and v is not False}
     if "curves" in result:
-        shown = {"MiB/s": speeds_of([cast(Any, result["curves"])])[0]} | shown
+        curves = cast(Any, result["curves"])
+        speed = subset_speed(curves) if case.suite == "subset" else speeds_of([curves])[0]
+        shown = {"MiB/s": speed} | shown
     if "latencies_ms" in result:
         latencies = [x for reader in cast(Any, result["latencies_ms"]) for x in reader]
         shown = {"reads": len(latencies), "median_ms": statistics.median(latencies)} | shown
