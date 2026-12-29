@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 (2026-12-29)
+
+- Fixed: with Python 3.13 and later, a store that was not closed could cause a `ResourceWarning` about an unclosed
+  database.
+- Fixed: reading from a snapshot at the moment its files were garbage-collected could raise SQLite's `OperationalError`
+  instead of `SnapshotExpiredError`.
+
 ## 0.2.0 (2026-12-23)
 
 - `Store.get_many` reads many objects, or the same range of each, faster than one `get` or `read` after another.
