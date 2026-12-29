@@ -18,11 +18,11 @@ object at a time.
 
 ## Performance
 
-![Bar charts of streaming and random access speed for blobhoard, raw files, WebDataset, LMDB and SQLite](https://raw.githubusercontent.com/lkurlandski/blobhoard/main/docs/figures/performance.svg)
+![Bar charts of streaming and random access speed for blobhoard, raw files, WebDataset, LMDB, SQLite, HDF5 and MDS](https://raw.githubusercontent.com/lkurlandski/blobhoard/main/docs/figures/performance.svg)
 
-Throughput for 2 MiB objects on a local NVMe disk. The
-[benchmarks](https://lukekurlandski.com/blobhoard/benchmarks.html) cover other sizes, cached
-reads and writes, including the cases where `blobhoard` is slower.
+Throughput for 256 KiB objects on a Lustre file system. The
+[benchmarks](https://lukekurlandski.com/blobhoard/benchmarks.html) cover other sizes, cached reads
+and writes on a local NVMe disk, including the cases where `blobhoard` is slower.
 
 ## Install
 
