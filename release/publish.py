@@ -1,12 +1,13 @@
-"""Add one squashed release commit to the public ``main`` branch.
+"""Add one squashed commit to the public ``main`` branch: a release, or an update without one.
 
 Usage:
     uv run python release/publish.py --version 0.1.0
+    uv run python release/publish.py --update "Update the README's figure"
 
 The repository has two branches with unrelated histories:
 
 * ``dev``: all day-to-day work, including agent files and full commit history;
-* ``main``: only release commits, each holding the allowlisted export of ``dev``.
+* ``main``: only commits made by this script, each holding the allowlisted export of ``dev``.
 
 ``main`` is checked out in a separate worktree (default ``../<repo>-main``), created on first
 use as an orphan branch.
@@ -20,6 +21,10 @@ Steps, stopping at the first failure:
 5. one commit "Release <version>" and an annotated tag v<version> are created, with commit
    hooks and templates disabled;
 6. the guard checks main's history: linear, unrelated to dev, clean messages and tags.
+
+``--update`` is for the README, documentation and benchmarks between releases. It makes the commit
+with the given message and no tag, so nothing goes to PyPI, and it refuses if the package differs
+from the one on main: that needs a release.
 
 Nothing is pushed. The push command is printed for you to run after a final look.
 """
@@ -73,20 +78,32 @@ def ensure_worktree(path: Path, branch: str) -> str | None:
     return None
 
 
+def package_changed(branch: str, dev: str) -> bool:
+    """Whether the code or the metadata of the package differ between the branches."""
+    projects = [
+        tomllib.loads(git(REPO, "show", f"{name}:pyproject.toml"))["project"]
+        for name in (branch, dev)
+    ]
+    code = git(REPO, "diff", "--name-only", branch, dev, "--", "src")
+    return bool(code or projects[0] != projects[1])
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Add a squashed release commit to main.")
-    parser.add_argument("--version", required=True)
+    parser = argparse.ArgumentParser(description="Add a squashed commit to main.")
+    kind = parser.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--version", help="make a release")
+    kind.add_argument("--update", metavar="MESSAGE", help="commit without a release")
     parser.add_argument("--branch", default="main", help="public branch (default: main)")
     parser.add_argument("--dev-branch", default="dev", help="work branch (default: dev)")
     parser.add_argument("--worktree", type=Path, help="default: ../<repo>-<branch>")
     args = parser.parse_args(argv)
     branch = str(args.branch)
     dev = str(args.dev_branch)
-    version = str(args.version)
     tree = Path(args.worktree or REPO.parent / f"{REPO.name}-{branch}").resolve()
-    tag = f"v{version}"
 
     project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
+    version = str(args.version or project["version"])
+    tag = "" if args.update else f"v{version}"
     if project["version"] != version:
         return fail(f"pyproject version is {project['version']}, not {version}")
     if "license" not in project:
@@ -95,7 +112,11 @@ def main(argv: list[str] | None = None) -> int:
         return fail(f"run this from the {dev} branch")
     if git(REPO, "status", "--porcelain"):
         return fail(f"{dev} has uncommitted changes")
-    if git(REPO, "tag", "--list", tag):
+    if args.update and not branch_exists(branch):
+        return fail(f"{branch} does not exist yet; make a release first")
+    if args.update and package_changed(branch, dev):
+        return fail(f"the package differs from the one on {branch}; make a release instead")
+    if tag and git(REPO, "tag", "--list", tag):
         return fail(f"tag {tag} already exists")
     if (error := ensure_worktree(tree, branch)) is not None:
         return fail(error)
@@ -105,11 +126,13 @@ def main(argv: list[str] | None = None) -> int:
         return fail("guard failed on the exported tree; nothing was committed")
 
     dev_head = git(REPO, "rev-parse", "--short", "HEAD")
-    message = f"Release {version}\n\nBuilt from {dev} at {dev_head}."
+    title = args.update or f"Release {version}"
+    message = f"{title}\n\nBuilt from {dev} at {dev_head}."
     no_hooks = ["-c", "core.hooksPath=/dev/null", "-c", "commit.template="]
     git(tree, "add", "--all")
     git(tree, *no_hooks, "commit", "--quiet", "--no-verify", "-m", message)
-    git(tree, *no_hooks, "tag", "-a", tag, "-m", f"Release {version}")
+    if tag:
+        git(tree, *no_hooks, "tag", "-a", tag, "-m", title)
 
     checks = ["--tree", str(tree), "--no-build", "--no-tests", "--history", branch]
     if guard.main([*checks, "--dev-branch", dev]) != 0:
@@ -117,13 +140,14 @@ def main(argv: list[str] | None = None) -> int:
         undo = "update-ref -d HEAD" if is_root else "reset --hard HEAD~1"
         print(
             f"publish: guard found problems in {branch}'s history. Undo with:\n"
-            f"  git tag -d {tag} && git -C {tree} {undo}",
+            f"  {f'git tag -d {tag} && ' if tag else ''}git -C {tree} {undo}",
             file=sys.stderr,
         )
         return 1
 
-    print(f"publish: committed {tag} on {branch} (worktree {tree}) from {dev} at {dev_head}")
-    print(f"review, then push:  git push origin {branch} {dev} {tag}")
+    made = tag or "an update"
+    print(f"publish: committed {made} on {branch} (worktree {tree}) from {dev} at {dev_head}")
+    print(f"review, then push:  {' '.join(filter(None, ['git push origin', branch, dev, tag]))}")
     return 0
 
 

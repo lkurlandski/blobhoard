@@ -103,7 +103,7 @@ def main() -> None:
         ("Random access", medians("random", "256k", "whole, cold, 1 readers")),
     ]
     if all(values for _, values in front):
-        _figure(args.out / "performance.svg", front, 2)
+        _figure(args.out / "throughput.svg", front, 2)
     for name, suite, kind in (
         ("streaming", "stream", ""),
         ("streaming-subset", "subset", ""),
