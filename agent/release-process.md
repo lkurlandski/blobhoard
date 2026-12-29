@@ -63,8 +63,8 @@ live in `agent/.gitignore` and `.claude/.gitignore`.
      history. It does not push.
 4. Review: `git -C ../blobhoard-main show --stat`.
 5. Push: `git push origin main dev vX.Y.Z`.
-6. Build and upload distributions **from `main`** (planned: a trusted-publishing workflow,
-   exported to `main`, triggered by `v*` tags).
+6. The tag starts `workflow.yml` on GitHub: it tests, builds and uploads to PyPI, then creates the GitHub release with the
+   version's part of `CHANGELOG.md` as notes. Without that part it stops before the upload.
 
 GitHub setup: make `main` the default branch once it exists (until the first release only
 `dev` exists). Contributors open pull requests against `dev`.
