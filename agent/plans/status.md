@@ -1,5 +1,10 @@
 # Status
 
+**0.2.1 is released (2026-12-29)**, built from dev at 945e289: on PyPI, tag `v0.2.1`, site published; an installation from PyPI
+was tested on Python 3.12 to 3.14. It fixes two bugs in `_catalog.py` (see `CHANGELOG.md`) and brings the README's figure with the
+results of cluster B (#124). Between releases, `publish.py --update` brings changes of the documentation to `main` (#125).
+The two benchmark pages still show the workstation's old results, apart from the section "Lustre" in the details.
+
 ## Start here: the second benchmark (2026-12-23)
 
 **Cluster A: submitted on 2026-12-24** as job 1473753 (48 h) and 1473754, which continues it or exits at once if it had finished.
