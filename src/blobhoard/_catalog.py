@@ -510,10 +510,14 @@ class _File:
 
     def __init__(self, path: Path, schema: Sequence[Column]) -> None:
         self.path = path
-        if not path.is_file():
+        try:
+            self.db = _connect_uri(path, {"mode": "ro", "immutable": "1"}, _ReadConnection)
+        except sqlite3.OperationalError:
             # SQLite reports only "unable to open"; callers need to tell a missing file apart.
-            raise FileNotFoundError(f"Catalog file {path} is missing.")
-        self.db = _connect_uri(path, {"mode": "ro", "immutable": "1"}, _ReadConnection)
+            # Checked afterwards, because a garbage collection may delete the file at any moment.
+            if path.is_file():
+                raise
+            raise FileNotFoundError(f"Catalog file {path} is missing.") from None
         try:
             present = {row[1] for row in self.db.execute("PRAGMA table_info(records)")}
             self.db.execute("SELECT 1 FROM deleted_keys LIMIT 1")

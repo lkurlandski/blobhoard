@@ -10,6 +10,7 @@ import hashlib
 import sqlite3
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -183,6 +184,21 @@ def test_catalogs_reopen_after_close(tmp_path: Path):
     assert catalogs.lookup("a") is not None
     catalogs.close()
     assert catalogs.lookup("a") is not None
+
+
+def test_file_deleted_while_it_is_opened_is_reported_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    WorkingCatalog(tmp_path / "w", SCHEMA).publish(tmp_path / "c")
+    connect = sqlite3.connect
+
+    def delete_first(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        (tmp_path / "c").unlink()
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", delete_first)
+    with pytest.raises(FileNotFoundError, match="is missing"):
+        _catalog.open_file(tmp_path / "c", SCHEMA)
 
 
 def test_forgotten_connections_close_without_a_warning(tmp_path: Path):
