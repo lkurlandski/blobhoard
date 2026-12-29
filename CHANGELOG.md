@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: with Python 3.13 and later, a store that was not closed could cause a `ResourceWarning` about an unclosed
+  database.
+
 ## 0.2.0 (2026-12-23)
 
 - `Store.get_many` reads many objects, or the same range of each, faster than one `get` or `read` after another.

@@ -5,6 +5,7 @@ several files.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import sqlite3
 import tempfile
@@ -182,6 +183,17 @@ def test_catalogs_reopen_after_close(tmp_path: Path):
     assert catalogs.lookup("a") is not None
     catalogs.close()
     assert catalogs.lookup("a") is not None
+
+
+def test_forgotten_connections_close_without_a_warning(tmp_path: Path):
+    WorkingCatalog(tmp_path / "w", SCHEMA).publish(tmp_path / "c")
+    f = _catalog.open_file(tmp_path / "c", SCHEMA)
+    # In a cycle a connection may be finalized before anything that would close it. Warnings are
+    # errors in these tests, and pytest reports those raised while objects are finalized.
+    cycle: list[object] = [f.db]
+    cycle.append(cycle)
+    del f, cycle
+    gc.collect()
 
 
 _ops = st.lists(

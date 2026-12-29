@@ -14,6 +14,7 @@ writes a compact file with its b-trees in order.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import heapq
 import itertools
@@ -153,9 +154,32 @@ def check_value(column: Column, value: object) -> MetaValue:
             )
 
 
-def _connect_uri(path: Path, params: Mapping[str, str]) -> sqlite3.Connection:
+class _ReadConnection(sqlite3.Connection):
+    """
+    A connection that closes itself when it is forgotten.
+
+    A store need not be closed, but from Python 3.13 on, a connection that is finalized while open
+    causes a ResourceWarning. Its owner cannot prevent that: a garbage collection may finalize the
+    connection first. Nothing is lost by closing late, since published files are only read.
+    """
+
+    def __del__(self) -> None:
+        # NOTE: __del__ runs even when the open failed, and then there is nothing to close.
+        with contextlib.suppress(sqlite3.ProgrammingError):
+            self.close()
+
+
+def _connect_uri(
+    path: Path,
+    params: Mapping[str, str],
+    factory: type[sqlite3.Connection] = sqlite3.Connection,
+) -> sqlite3.Connection:
     return sqlite3.connect(
-        _uri(path, params), uri=True, isolation_level=None, check_same_thread=False
+        _uri(path, params),
+        uri=True,
+        isolation_level=None,
+        check_same_thread=False,
+        factory=factory,
     )
 
 
@@ -489,7 +513,7 @@ class _File:
         if not path.is_file():
             # SQLite reports only "unable to open"; callers need to tell a missing file apart.
             raise FileNotFoundError(f"Catalog file {path} is missing.")
-        self.db = _connect_uri(path, {"mode": "ro", "immutable": "1"})
+        self.db = _connect_uri(path, {"mode": "ro", "immutable": "1"}, _ReadConnection)
         try:
             present = {row[1] for row in self.db.execute("PRAGMA table_info(records)")}
             self.db.execute("SELECT 1 FROM deleted_keys LIMIT 1")
@@ -868,9 +892,3 @@ class Catalogs:
             for f in self._files or ():
                 f.db.close()
             self._files = None
-
-    def __del__(self) -> None:
-        # NOTE: without the lock, which nobody else can hold any more. A garbage collection while
-        # the process forks may run this after `_fork` took the lock, and would wait for ever.
-        for f in self._files or ():
-            f.db.close()
