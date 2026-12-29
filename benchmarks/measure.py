@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import itertools
 import os
 import platform
 import resource
@@ -15,6 +16,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 from pathlib import Path
 from typing import Self
@@ -45,7 +47,7 @@ def environment(target: Path) -> dict[str, Json]:
     meminfo = Path("/proc/meminfo").read_text().split()
     device, fstype, options = _mount(target)
     packages: dict[str, Json] = {
-        p: version(p) for p in ("blobhoard", "lmdb", "numpy", "torch", "webdataset", "wids")
+        p: version(p) for p in ("blobhoard", "h5py", "lmdb", "numpy", "torch", "webdataset", "wids")
     }
     return {
         "commit": "".join(_run("git", "rev-parse", "HEAD")),
@@ -59,6 +61,7 @@ def environment(target: Path) -> dict[str, Json]:
         "cpus": os.cpu_count(),
         "cpus_allowed": len(os.sched_getaffinity(0)),  # a batch job may get a part of a node
         "memory_gib": round(int(meminfo[1]) / 2**20),
+        "memory_limit_bytes": memory_limit(),
         "file_system": fstype,
         "mount_options": ",".join(
             o for o in options.split(",") if o.split("=")[0] not in IDENTIFYING_OPTIONS
@@ -74,6 +77,21 @@ def environment(target: Path) -> dict[str, Json]:
         "block_devices": _block_devices(target),
         "disks": [" ".join(d.split()) for d in _run("lsblk", "-sno", "TYPE,MODEL,SIZE", device)],
     }
+
+
+def memory_limit() -> int | None:
+    """
+    The smallest limit of the control groups (version 2) this process is in, page cache included.
+    """
+    name = Path("/proc/self/cgroup").read_text().strip().rpartition("::")[2]
+    group = Path("/sys/fs/cgroup", name.lstrip("/"))
+    limits = []
+    while group != Path("/sys/fs"):
+        text = _read(str(group / "memory.max"))
+        if text.isdigit():
+            limits.append(int(text))
+        group = group.parent
+    return min(limits, default=None)
 
 
 def _read(path: str, *, hide: tuple[str, ...] = ()) -> str:
@@ -153,20 +171,27 @@ def flush(path: Path) -> None:
         os.close(fd)
 
 
-def drop_cache(path: Path) -> bool:
+def drop_cache(path: Path, *, metadata: bool = True) -> bool:
     """
     Remove the files under `path` from the page cache (they must be flushed and not mapped).
 
-    Directory entries and inodes are dropped too if the helper in metadata_cache.py is running,
-    which the return value says. Otherwise they stay cached, which favors systems with many files.
+    With `metadata`, directory entries and inodes are dropped too if the helper in metadata_cache.py
+    is running, which the return value says. Otherwise they stay cached, which favors systems with
+    many files.
     """
-    for file in files_of(path):
-        fd = os.open(file, os.O_RDONLY)
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        finally:
-            os.close(fd)
-    return metadata_cache.request()
+
+    def drop(files: tuple[Path, ...]) -> None:
+        for file in files:
+            fd = os.open(file, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+
+    with ThreadPoolExecutor(16) as pool:  # opening millions of files one by one takes minutes
+        for _ in pool.map(drop, itertools.batched(files_of(path), 1000)):
+            pass
+    return metadata and metadata_cache.request()
 
 
 def disk_usage(path: Path) -> dict[str, Json]:

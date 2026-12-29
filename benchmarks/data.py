@@ -37,10 +37,13 @@ DATASETS = {
     "2m": 2 * MiB,
     "16m": 16 * MiB,
     "128m": 128 * MiB,
+    "mixed": 512 * KiB,
 }
-DATASET_BYTES = 120e9
-SPREAD = 0.5
-"""Standard deviation of log(size): 90% of the objects are between 0.44 and 2.3 times the median."""
+#: The datasets of the smallest objects are smaller too, or they would be too many files.
+DATASET_BYTES = dict.fromkeys(DATASETS, 256 << 30) | {"32k": 128 << 30}
+#: Standard deviation of log(size). With 0.5, 90% of the objects are between 0.44 and 2.3 times the
+#: median; with 1.65, between 0.066 and 15 times.
+SPREADS = dict.fromkeys(DATASETS, 0.5) | {"mixed": 1.65}
 
 KINDS: tuple[Kind, ...] = ("random", "structured", "text")
 KIND_SHARES = (0.5, 0.3, 0.2)
@@ -106,12 +109,12 @@ def sizes_of(name: str, scale: float = 1.0) -> np.ndarray:
     Sizes are log-normal. They are the distribution's values at evenly spaced quantiles, in random
     order, instead of random draws, so a dataset has the intended shape at every scale.
     """
-    median = DATASETS[name]
-    count = max(8, round(DATASET_BYTES * scale / (median * np.exp(SPREAD**2 / 2))))
+    median, spread = DATASETS[name], SPREADS[name]
+    count = max(8, round(DATASET_BYTES[name] * scale / (median * np.exp(spread**2 / 2))))
     grid = np.linspace(-6, 6, 20001)
     levels = [NormalDist().cdf(g) for g in grid]
     z = np.interp((np.arange(count) + 0.5) / count, levels, grid)
-    sizes = np.round(median * np.exp(SPREAD * z)).astype(np.int64)
+    sizes = np.round(median * np.exp(spread * z)).astype(np.int64)
     return np.random.default_rng(0).permutation(sizes)
 
 
