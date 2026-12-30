@@ -6,12 +6,29 @@ results of cluster B (#124). Between releases, `publish.py --update` brings chan
 The two benchmark pages on `dev` show the results of clusters A and B (2026-12-30, #126), made with `report.py` and `figures.py`; they are not
 on `main` yet. The workstation's old results are gone from them until it is measured again.
 
-## Done while the user was away (2026-12-30): `agent/notes/weak-spots.md`
+## Start here (handoff of 2026-12-30)
 
-- Streaming subsets of small objects is 2-3.6 times as fast on CephFS (#127). To check on the workstation.
-- **Question for the user:** should `get_many` use hints and threads? It is slow on Lustre because hints do little there. It amends #115.
+Everything is committed and pushed to `dev`; nothing is running. Last done: the benchmark pages (#126, accepted) and faster streaming of
+sparse subsets of small objects (#127, accepted; `CHANGELOG.md`, "Unreleased"). Tests (also the slow ones) and the guard passed.
 
-## Start here: the second benchmark (2026-12-23)
+**Open, for the user to decide:**
+1. **Test `get_many` with hints and threads?** Asked on 2026-12-30, not answered: one short job on cluster B (Lustre) and the same script on
+   the workstation when it is idle, without changing the library. Do neither before the user says yes. If both together are not
+   clearly faster on Lustre, drop the idea; if they are, bring the numbers and a design that limits memory (it amends #115).
+   Numbers, costs and scripts: `agent/notes/weak-spots.md`.
+2. **Publishing the benchmark pages on `main`.** `publish.py --update` refuses when the package changed, and since #127 it has. So the pages
+   probably go out with the next release. Not discussed with the user yet.
+3. **The benchmark on the workstation and the server** (see "Next" below). The pages say nothing about local disks until then.
+
+**Not checked:** #127 on the workstation, whose read-ahead of 128 KiB differs from the node it was measured on, and on Lustre.
+
+**Working on a compute node of cluster A:**
+- GitHub over SSH is blocked there: fetch and push through the login node (`ssh <login node> 'cd <clone> && git push origin dev'`).
+- `/tmp` is small and shared. Run the tests and the guard with `TMPDIR` in `/dev/shm`, and delete the directory afterwards.
+- With the node's Python 3.14 the guard and `ty` fail: `backports.zstd` is only installed for older versions. Use `UV_PYTHON=3.12`; for `ty`, a 3.12
+  environment with all extras and the groups `docs` and `benchmarks`.
+
+## The second benchmark (2026-12-23)
 
 **Cluster A: finished on 2026-12-30** (job 1484901, 32 h, at 1b847a7 with blobhoard 0.2.0). Nothing is running there. The user has seen a
 summary of the results.
@@ -106,7 +123,7 @@ PyPI was tested. Next: the cluster benchmarks, step 5 below.
 - Not measured: `get_many` on the cluster's file system. A candidate for the next visit.
 - Known, from 0.1.0, not changed: `store.stream(worker=0, num_workers=1).state_dict()` always reports position 0.
 
-## Resume here: the way to 0.1.0 (handoff of 2026-12-22)
+## The way to 0.1.0 (handoff of 2026-12-22)
 
 The user decided (#105): 0.1.0 does not wait for the cluster results. The format and the documentation come first, then the
 release, then the benchmarks. Format before documentation is the agent's recommendation, because a change of the
@@ -287,7 +304,7 @@ submitting the real experiments. The plan says: where the data goes and why; the
 memory, exclusive or not, time limit, expected duration); the exact commands; how cold reads are made
 cold; what could distort the results; and what is cleaned up afterwards.
 
-(Progress: "The cluster job and what was done before"; what to do next: "Resume here".)
+(Progress: "The cluster job and what was done before"; then: "The way to 0.1.0".)
 
 Rules that still hold:
 - Nothing intense on the head node, including the test suite. Any job submitted from the session (also

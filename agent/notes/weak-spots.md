@@ -50,7 +50,13 @@ Cold batches of 32 random objects, median ms per batch, own process:
 - **The first batches are slow** in a large cold store, because keys are looked up one by one in a catalog that is not in memory: at 32 KiB
   on CephFS (3.7 million keys) about 500 ms for the first batches, 65-105 ms later.
 
-**Proposal:** hints and a small pool of threads, kept for the life of the store. By these numbers it would lose nothing when cold, cost about
+**Proposal:** hints and a small pool of threads, kept for the life of the store. By these numbers it would lose little or nothing when cold (CephFS, 256 KiB: 69 against 64-66 ms), cost about
 0.4 ms per batch when small objects are cached, and should reach the speed of threads on Lustre, which is not tested. #115 rejected
 threads because they cost about 6 ms per batch on the workstation; here a pool that already exists costs about 0.4 ms. To check
 before deciding: `ways.py` on the workstation and on cluster B. More `prefetch_threads` did not clearly speed up subsets.
+
+**Other costs, for the design:** `get_many` promises that only one object at a time is in memory. With threads, several finished objects
+wait for their turn, so their bytes need a limit, and very large objects should still be read one at a time. The pool also has to be
+closed with the store and to work after a fork (`DataLoader` workers). `MapDataset.__getitems__` reads the same way.
+
+**State (2026-12-30):** explained to the user, who has not yet said whether to run the tests. The test stores are deleted: `make.py` makes them again.
