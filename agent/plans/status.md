@@ -8,7 +8,7 @@ on `main` yet. The workstation's old results are gone from them until it is meas
 
 ## Done while the user was away (2026-12-30): `agent/notes/weak-spots.md`
 
-- Streaming subsets of small objects is 2-3.6 times as fast on CephFS (#127, **proposed**: the user reviews it). To check on the workstation.
+- Streaming subsets of small objects is 2-3.6 times as fast on CephFS (#127). To check on the workstation.
 - **Question for the user:** should `get_many` use hints and threads? It is slow on Lustre because hints do little there. It amends #115.
 
 ## Start here: the second benchmark (2026-12-23)

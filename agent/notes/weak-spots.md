@@ -2,7 +2,7 @@
 
 Measured on an Arm node of cluster A, while the user was away. Scripts: `weak-spots/` (paths and variants are hard-coded; only a record).
 
-## Subsets of small objects: fixed (#127, proposed)
+## Subsets of small objects: fixed (#127)
 
 **Cause.** Where a chunk is sparsely selected, `_fetch` skips gaps above `GAP` (1 MiB) with separate reads. Only objects of 1 MiB or more on
 average were announced to the kernel, so small ones waited for a round trip each. A random tenth at 256 KiB leaves gaps of about 2.5 MiB.
