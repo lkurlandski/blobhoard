@@ -2,14 +2,20 @@
 
 ## Start here: the second benchmark (2026-12-23)
 
-**Cluster A: submitted on 2026-12-24** as job 1473753 (48 h) and 1473754, which continues it or exits at once if it had finished.
-- Until both have ended, keep that clone clean and do not change `src/` or `benchmarks/` there. Commits to documents alone are harmless.
-- Read `~/blobhoard-cluster/HANDOFF.md` there first: script, environments, where the results are, what to check afterwards.
-- Checked before: the harness tests in both environments, and all of the benchmark at 1% (965 measurements, no errors). MDS works on Arm.
-- Running out of memory ends only the attempt, not the job (tested with a small job). Slurm may still call the finished job
-  OUT_OF_MEMORY; the file `benchmark-2.finished` says whether it finished.
-- `/scratch` there is wiped on 2027-01-05, with the data and the environments; the results are in the home directory.
-- Cached metadata cannot be dropped there, which favours raw files; the results must say so.
+**Cluster A: finished on 2026-12-30** (job 1484901, 32 h, at 1b847a7 with blobhoard 0.2.0). Nothing is running there. The user has seen a
+summary of the results.
+- Copies of the results of both clusters, with reports, logs, job scripts and handoffs: `bench-data/cluster-a` and `bench-data/cluster-b`, in the
+  clones on the workstation and on cluster A (ignored by git; `sha256sum -c SHA256SUMS` checks them).
+- 1897 measurements, no errors, nothing ran out of memory. No final stream failed, so the fallback of #123 is still only tested with
+  simulated failures. 8 measurements were still disturbed when repeated.
+- Shuffled streams: of the approximate group blobhoard is fastest at every size except `128m`, where MDS is (28995 against 19571 MiB/s); at `16m`
+  the ranges of the two overlap. Of the exact group, raw files are ahead or level everywhere except `128m`, where HDF5 is.
+- Weak: subsets of small objects (`256k`: 809 MiB/s, raw files 3452, full streams 12812), `get_many` (`2m`: 630, raw files with hints 1106; but
+  single reads 55, so unlike on cluster B it does help), and writing (slowest of all systems, with 1 and with 8 workers).
+- The "storage" line is below what streams reach, as on cluster B.
+- Cached metadata could not be dropped, which favours raw files; the results must say so.
+- Before results are shared: remove `kernel_command_line` from the environment lines, and the storage servers' addresses from the log.
+- `/scratch` there is wiped on 2027-01-05, with the environments; the results are in the home directory.
 
 **Cluster B: finished on 2026-12-25** (job 298048, 20.5 h). Read `~/blobhoard-cluster/HANDOFF.md` there first; results and report are in
 `~/blobhoard-cluster/results`. Nothing is running there. The user has seen the results.
@@ -17,7 +23,7 @@
   report, the logs, the job scripts and the handoff; `sha256sum -c SHA256SUMS` checks it.
 - WebDataset with small shards at `128m` had 1 of 5 streams, because its fastest setting needs more than 64 GB. The harness now falls back
   to the next fastest setting, and subsets have one definition of speed (#123). Make reports with the new `report.py`, also of old results.
-- The other machines run the new version. Cluster A ran the old one: look there for entries with failed streams.
+- The other machines run the new version, as cluster A did.
 - The "storage" line is below what streams reach.
 - Later, not now (User, 2026-12-28): `get_many` is about 5 times slower there than raw files read with threads (`2m`: 1518 against
   7828 MiB/s) and no faster than single reads. Probably because it relies on `WILLNEED`, which did nothing there.
@@ -35,7 +41,7 @@
 - `posix_fadvise(WILLNEED)` loaded nothing there, so hints probably have no effect. Cached metadata cannot be dropped.
 - Before results are shared: remove `kernel_command_line` from the environment lines; there it holds network addresses of the node.
 
-**Next:** cluster A first, because of 2027-01-05: did its job finish, and did any final streams fail? Then the workstation and the server
+**Next:** the workstation and the server
 with the current `dev`: 1% first, since the new fallback was only tested with simulated failures.
 
 **The harness is finished and rehearsed.** The user approved starting them (2026-12-24) and opens a
