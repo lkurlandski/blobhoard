@@ -39,7 +39,9 @@ take more than a day; `--dataset` and `--system` select a part.
 
    Under a batch scheduler, ask for 64 GB instead. Started again with the same `--out`, a run
    continues where it stopped. `--scale 0.01 --repetitions 1` is a quick test of the whole benchmark.
-5. `report.py <file>` prints the tables, and `figures.py --out <directory> <file>` draws figures.
+5. `report.py <file>` prints the tables of the documentation, and with `--details` everything else that was
+   measured. `figures.py --out <directory> --results <name> <file>` draws the figures; repeat `--results`
+   for each file system.
 
 | File | Contents |
 |---|---|

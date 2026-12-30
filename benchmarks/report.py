@@ -1,7 +1,8 @@
 """
-Print results as Markdown tables: `python benchmarks/report.py results/*.jsonl`.
+Print the results of one machine as Markdown tables: `python benchmarks/report.py results/*.jsonl`.
 
-Speeds are in MiB/s: the median of the repetitions, with the smallest and largest in brackets.
+These are the tables of the documentation. With `--details`, print everything instead: the smallest
+and largest value of the repetitions, the settings that were tried, system calls and so on.
 """
 
 from __future__ import annotations
@@ -11,22 +12,96 @@ from collections import defaultdict
 from pathlib import Path
 
 from data import DATASETS
+from results import LABELS
 from results import Line
+from results import by_system
 from results import is_short
 from results import load
 from results import name_of
 from results import rank
+from results import rounded
 from results import setting_of
 from results import speeds
 from results import speeds_of
 from results import spread
 from results import without_replaced
 
+type Column = tuple[str, tuple[str, str, str]]
+"""Its title, and the group of measurements it shows (see `results.group_of`)."""
+
+SIZES = dict(
+    zip(DATASETS, ("32 KiB", "256 KiB", "2 MiB", "16 MiB", "128 MiB", "Mixed"), strict=True)
+)
+STREAMS = {
+    "blobhoard exact": "blobhoard, exact shuffle",
+    "webdataset": "WebDataset, 1 GiB shards",
+    "webdataset small shards": "WebDataset, 16 MiB shards",
+    "mds exact": "MDS, exact shuffle",
+}
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path)
-    environments, lines = load(parser.parse_args().results)
+    parser.add_argument("--details", action="store_true")
+    args = parser.parse_args()
+    environments, lines = load(args.results)
+    if args.details:
+        _print_details(environments, lines)
+    else:
+        _print_summary(lines)
+
+
+def _print_summary(lines: list[Line]) -> None:
+    def sizes(suite: str, kind: str = "") -> list[Column]:
+        return [(size, (suite, dataset, kind)) for dataset, size in SIZES.items()]
+
+    tables = {
+        "Shuffled Streaming": sizes("stream"),
+        "Streaming a Random Tenth": sizes("subset"),
+        "Random Access, 1 Process": sizes("random", "whole, cold, 1 readers"),
+        "Random Access, 8 Processes": sizes("random", "whole, cold, 8 readers"),
+        "Random Access, 32 Objects per Call": sizes("random", "batch, cold, 1 readers"),
+        "Cached Reads, Ranges and Writing": [
+            ("Cached, 32 KiB", ("random", "32k", "whole, warm, 1 readers")),
+            ("Cached, 2 MiB", ("random", "2m", "whole, warm, 1 readers")),
+            ("Ranges of 64 KiB", ("random", "128m", "range, cold, 1 readers")),
+            ("Writing, 1 process", ("ingest", "2m", "1 workers")),
+            ("Writing, 8 processes", ("ingest", "2m", "8 workers")),
+        ],
+    }
+    found = speeds(without_replaced(lines))
+    for title, columns in tables.items():
+        shown = [
+            (name, found[key] if key[0] == "stream" else by_system(found[key]))
+            for name, key in columns
+            if key in found
+        ]
+        rows = summary_rows([systems for _, systems in shown])
+        _print_table(title, ["System", *(name for name, _ in shown)], rows)
+
+
+def summary_rows(columns: list[dict[str, list[float]]]) -> list[list[str]]:
+    """
+    A row of medians for each system. In every column the fastest is bold, and so is each system
+    whose range of runs overlaps with that of the fastest.
+    """
+    names = sorted({name for systems in columns for name in systems}, key=rank)
+    rows = [[STREAMS.get(n, "") if len(names) > len(LABELS) else ""] for n in names]
+    for row, name in zip(rows, names, strict=True):
+        row[0] = row[0] or LABELS[name]
+    for systems in columns:
+        slowest_best = min(max(systems.values(), key=lambda values: spread(values)[0]))
+        for row, name in zip(rows, names, strict=True):
+            if name not in systems:
+                row.append("")
+                continue
+            text = rounded(spread(systems[name])[0])
+            row.append(f"**{text}**" if max(systems[name]) >= slowest_best else text)
+    return rows
+
+
+def _print_details(environments: list[Line], lines: list[Line]) -> None:
     for environment in environments:
         print("- " + ", ".join(f"{k} {v}" for k, v in environment.items()))
     disturbed = sum(line["disturbed"] for line in lines)

@@ -21,8 +21,8 @@ object at a time.
 ![Bar charts of streaming and random access speed for blobhoard, raw files, WebDataset, LMDB, SQLite, HDF5 and MDS](https://raw.githubusercontent.com/lkurlandski/blobhoard/main/docs/figures/throughput.svg)
 
 Throughput for 256 KiB objects on a Lustre file system. The
-[benchmarks](https://lukekurlandski.com/blobhoard/benchmarks.html) cover other sizes, cached reads
-and writes on a local NVMe disk, including the cases where `blobhoard` is slower.
+[benchmarks](https://lukekurlandski.com/blobhoard/benchmarks.html) cover other sizes, writing and
+a second file system, including the cases where `blobhoard` is slower.
 
 ## Install
 

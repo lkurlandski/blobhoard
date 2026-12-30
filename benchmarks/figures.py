@@ -1,38 +1,30 @@
 """
 Draw the figures of the documentation:
-`python benchmarks/figures.py --out docs/figures results/*.jsonl`.
+`python benchmarks/figures.py --out docs/figures --results Lustre a.jsonl --results CephFS b.jsonl`.
 
-Every bar is the median over the repetitions, in MiB/s. The tables of `report.py` have the ranges.
+Every bar is the median over the repetitions, in MiB/s. The README's figure shows the first results.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
 
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 
-from data import DATASETS
+from results import LABELS
+from results import by_system
 from results import load
+from results import rounded
 from results import speeds
 from results import spread
 from results import without_replaced
 
-#: The systems in the figures, by the names used there.
-LABELS = {
-    "blobhoard": "blobhoard",
-    "files": "Raw files",
-    "webdataset": "WebDataset",
-    "lmdb": "LMDB",
-    "sqlite": "SQLite",
-    "hdf5": "HDF5",
-    "mds": "MDS",
-}
-OUTSIDE: dict[str, Any] = {"frameon": False, "loc": "upper left", "bbox_to_anchor": (1, 1)}
-NAMES = ("32 KiB", "256 KiB", "2 MiB", "16 MiB", "128 MiB", "mixed sizes")
-SIZES = dict(zip(DATASETS, NAMES, strict=True))
+#: The sizes in the figures of the benchmark page; its tables have all of them.
+SIZES = {"256k": "256 KiB", "2m": "2 MiB", "128m": "128 MiB"}
+#: Batches of 128 MiB objects are not measured.
+BATCH_SIZES = {"256k": "256 KiB", "2m": "2 MiB", "16m": "16 MiB"}
 
 
 def _bars(ax: Axes, title: str, speeds: dict[str, float], *, wide: bool) -> None:
@@ -43,7 +35,7 @@ def _bars(ax: Axes, title: str, speeds: dict[str, float], *, wide: bool) -> None
     values = [speeds.get(name, 0.0) for name in LABELS]
     colors = ["#0072B2" if name == "blobhoard" else "#B8BEC6" for name in LABELS]
     bars = ax.barh(list(LABELS.values()), values, color=colors, height=0.68)
-    texts = [f"{x:,.0f}" if x >= 10 else f"{x:.1f}" for x in values]
+    texts = [rounded(x) for x in values]
     ax.bar_label(bars, texts, padding=4, fontsize=12, color="#333333")
     font = {"fontsize": 14 if wide else 13, "fontweight": "bold", "color": "#222222"}
     ax.set_title(title, loc="left", fontdict=font, pad=24 if wide else 6)
@@ -80,40 +72,48 @@ def _figure(path: Path, panels: list[tuple[str, dict[str, float]]], columns: int
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("results", nargs="+", type=Path)
+    parser.add_argument(
+        "--results",
+        nargs="+",
+        action="append",
+        required=True,
+        metavar=("NAME", "FILE"),
+        help="the name of a file system and its result files; once for each file system",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    _, lines = load(args.results)
-    found = speeds(without_replaced(lines))
+    found = {
+        name: speeds(without_replaced(load([Path(file) for file in files])[1]))
+        for name, *files in args.results
+    }
     args.out.mkdir(parents=True, exist_ok=True)
 
-    def medians(suite: str, dataset: str, kind: str = "") -> dict[str, float]:
-        systems = found.get((suite, dataset, kind), {})
-        return {name: spread(values)[0] for name, values in systems.items()}
+    def medians(where: str, suite: str, dataset: str, kind: str = "") -> dict[str, float]:
+        systems = dict(found[where][suite, dataset, kind])
+        if suite == "stream":
+            # With its usual large shards WebDataset shuffles much less than the others.
+            systems["webdataset"] = systems["webdataset small shards"]
+            systems = {name: systems[name] for name in LABELS}
+        return {name: spread(values)[0] for name, values in by_system(systems).items()}
 
-    def panels(suite: str, kind: str = "") -> list[tuple[str, dict[str, float]]]:
-        sizes = [(size, medians(suite, dataset, kind)) for dataset, size in SIZES.items()]
-        return [(size, values) for size, values in sizes if values]
-
-    # With its usual large shards WebDataset shuffles much less than the others.
-    streams = medians("stream", "256k")
-    streams["webdataset"] = streams.get("webdataset small shards", streams.get("webdataset", 0.0))
+    first = next(iter(found))
     front = [
-        ("Shuffled streaming", streams),
-        ("Random access", medians("random", "256k", "whole, cold, 1 readers")),
+        ("Shuffled streaming", medians(first, "stream", "256k")),
+        ("Random access", medians(first, "random", "256k", "whole, cold, 1 readers")),
     ]
-    if all(values for _, values in front):
-        _figure(args.out / "throughput.svg", front, 2)
-    for name, suite, kind in (
-        ("streaming", "stream", ""),
-        ("streaming-subset", "subset", ""),
-        ("random", "random", "whole, cold, 1 readers"),
-        ("random-parallel", "random", "whole, cold, 8 readers"),
-        ("random-cached", "random", "whole, warm, 1 readers"),
-        ("writing", "ingest", "1 workers"),
+    _figure(args.out / "throughput.svg", front, 2)
+    for name, suite, kind, sizes in (
+        ("streaming", "stream", "", SIZES),
+        ("streaming-subset", "subset", "", SIZES),
+        ("random", "random", "whole, cold, 1 readers", SIZES),
+        ("random-batches", "random", "batch, cold, 1 readers", BATCH_SIZES),
     ):
-        if chosen := panels(suite, kind):
-            _figure(args.out / f"{name}.svg", chosen, len(chosen))
+        panels = [
+            (f"{where}, {size}", medians(where, suite, dataset, kind))
+            for where in found
+            for dataset, size in sizes.items()
+        ]
+        _figure(args.out / f"{name}.svg", panels, len(sizes))
 
 
 if __name__ == "__main__":

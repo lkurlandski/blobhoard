@@ -35,7 +35,17 @@ RANGES = "128m"
 BATCHES = ("batch", "batch 2")
 BATCH = 32
 
-ORDER = ("blobhoard", "files", "webdataset", "lmdb", "sqlite", "hdf5", "mds")
+LABELS = {
+    "blobhoard": "blobhoard",
+    "files": "Raw files",
+    "webdataset": "WebDataset",
+    "lmdb": "LMDB",
+    "sqlite": "SQLite",
+    "hdf5": "HDF5",
+    "mds": "MDS",
+}
+"""The systems as readers see them, in the order of tables and figures."""
+ORDER = tuple(LABELS)
 
 ################################################################################
 # Streams
@@ -263,6 +273,25 @@ def speeds(lines: list[Line]) -> dict[tuple[str, str, str], dict[str, list[float
             by_name["storage" if key[0] == "storage" else name_of(line)].append(value)
         found[key] = dict(sorted(by_name.items(), key=lambda item: rank(item[0])))
     return found
+
+
+def by_system(systems: dict[str, list[float]]) -> dict[str, list[float]]:
+    """
+    The fastest entry of each system, where several ways to read were measured.
+    """
+    best: dict[str, list[float]] = {}
+    for name, values in systems.items():
+        system = name.split(maxsplit=1)[0]
+        if system not in best or statistics.median(values) > statistics.median(best[system]):
+            best[system] = values
+    return best
+
+
+def rounded(value: float) -> str:
+    """
+    A speed for readers. The runs differ by more than the digits left out.
+    """
+    return f"{value:.1f}" if value < 10 else f"{float(f'{value:.3g}'):,.0f}"
 
 
 def spread(values: list[float]) -> tuple[float, float, float]:
