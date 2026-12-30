@@ -183,6 +183,43 @@ objects, 2-4 from about 1 MiB). In a separate run on 10% of the datasets, with o
 machine, one thread reached 871 MiB/s on `2m` without the SHA-256 and 1268 without both checksums,
 and 4 threads with both reached 1143.
 
+## Lustre
+
+The figure in the README comes from a newer version of the benchmark, run on one node of a shared
+cluster with a Lustre file system. It has two more systems, HDF5 and MDS (MosaicML Streaming), and every
+system streams with the number of workers and the settings that were fastest there in a search. These are
+its numbers for `256k`, which the figure shows, and `2m`, in MiB/s, with one process for random access:
+
+| System | Streaming, `256k` | Streaming, `2m` | Random access, `256k` | Random access, `2m` |
+|---|---|---|---|---|
+| blobhoard | 31368 [31060-32327] | 29831 [29095-32149] | 319 [315-327] | 1498 [1480-1515] |
+| blobhoard, exact shuffle | 18041 [16784-19531] | 34964 [28639-40159] | | |
+| raw files | 5873 [5669-5918] | 36584 [28350-37068] | 275 [256-280] | 1232 [1223-1243] |
+| WebDataset, 16 MiB shards | 29089 [23507-30626] | 37013 [27240-37474] | | |
+| WebDataset, 1 GiB shards | 23526 [19830-24597] | 26068 [20005-27531] | 157 [156-161] | 551 [544-554] |
+| LMDB | 5075 [4752-5304] | 10421 [9027-10714] | 110 [109-112] | 437 [432-441] |
+| SQLite | 1497 [1475-1548] | 2116 [1980-2525] | 108 [105-109] | 442 [421-447] |
+| HDF5 | 10976 [10030-11451] | 21548 [15814-21634] | 295 [293-302] | 1393 [1352-1404] |
+| MDS | 7889 [7876-7928] | 36919 [36430-37188] | 200 [196-204] | 890 [874-893] |
+| MDS, exact shuffle | 5882 [5873-5916] | 20422 [19940-20963] | | |
+
+On `256k`, `blobhoard` is the fastest at both. On `2m` it still leads random access, but MDS streams faster,
+and raw files and WebDataset have higher medians with overlapping ranges.
+
+- **Shuffling.** `blobhoard`, MDS and WebDataset with 16 MiB shards shuffle approximately and about equally
+  well. The figure shows these three. WebDataset with 1 GiB shards, the more common setup, shuffles much
+  less. The other systems shuffle exactly.
+- **Data and memory.** Each dataset has 256 GiB, and each run had 64 GB of memory, page cache included.
+- **Cold reads.** The page cache was emptied, but cached file metadata can only be dropped by root. That
+  favours raw files.
+- **Striping.** Lustre's default was used for every system. It puts everything beyond the first 64 GiB of
+  a file on slower flash, which affects LMDB, SQLite and HDF5, because they keep all objects in one file.
+- **Shared storage.** Other jobs use the same servers. A measurement was repeated once if a reference read
+  before or after it was more than 25% slower than usual.
+- **Machine.** Arm Neoverse-V2 (144 CPUs), Linux 6.8, Python 3.12.3, PyTorch 2.15 (CPU), blobhoard 0.2.0,
+  webdataset 1.0.2, wids 0.1.11, mosaicml-streaming 0.13.0, h5py 3.16.0, lmdb 3.0.0, SQLite 3.45.1, commit
+  491b6f6 of the `dev` branch.
+
 ## All Results
 
 Streams. MiB/s, CPU seconds per GiB delivered, peak memory of the loader and its workers, seconds to the first object, and bytes read from disk per byte delivered.

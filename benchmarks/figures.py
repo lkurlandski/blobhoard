@@ -24,7 +24,7 @@ from results import without_replaced
 LABELS = {
     "blobhoard": "blobhoard",
     "files": "Raw files",
-    "webdataset": "WebDataset (tar)",
+    "webdataset": "WebDataset",
     "lmdb": "LMDB",
     "sqlite": "SQLite",
     "hdf5": "HDF5",
@@ -48,7 +48,7 @@ def _bars(ax: Axes, title: str, speeds: dict[str, float], *, wide: bool) -> None
     font = {"fontsize": 14 if wide else 13, "fontweight": "bold", "color": "#222222"}
     ax.set_title(title, loc="left", fontdict=font, pad=24 if wide else 6)
     if wide:
-        unit = "MiB/s, higher is better"
+        unit = "MiB/s"
         ax.text(0, 1.04, unit, transform=ax.transAxes, fontsize=11, color="#666666")
     ax.set_xlim(0, max(values) * (1.12 if wide else 1.3))
     ax.set_xticks([])
@@ -95,12 +95,15 @@ def main() -> None:
         sizes = [(size, medians(suite, dataset, kind)) for dataset, size in SIZES.items()]
         return [(size, values) for size, values in sizes if values]
 
+    # With its usual large shards WebDataset shuffles much less than the others.
+    streams = medians("stream", "256k")
+    streams["webdataset"] = streams.get("webdataset small shards", streams.get("webdataset", 0.0))
     front = [
-        ("Shuffled streaming", medians("stream", "2m")),
-        ("Random access", medians("random", "2m", "whole, cold, 1 readers")),
+        ("Shuffled streaming", streams),
+        ("Random access", medians("random", "256k", "whole, cold, 1 readers")),
     ]
     if all(values for _, values in front):
-        _figure(args.out / "performance.svg", front, 2)
+        _figure(args.out / "throughput.svg", front, 2)
     for name, suite, kind in (
         ("streaming", "stream", ""),
         ("streaming-subset", "subset", ""),

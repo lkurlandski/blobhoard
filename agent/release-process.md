@@ -7,7 +7,7 @@ One public repository, two branches whose histories never touch:
 | Branch | Contains | Who writes to it |
 |--------|----------|------------------|
 | `dev`  | all work: code, agent files, plans, full commit history with trailers | you and agents, normally |
-| `main` | one squashed commit per release: the allowlisted export of `dev` | only `release/publish.py` |
+| `main` | one squashed commit per release or update: the allowlisted export of `dev` | only `release/publish.py` |
 
 `dev` is pushed to the same public remote, so it is visible. That's intended: the goal is a
 clean `main`, not secrecy. `main` starts as an **orphan** branch and is never merged with
@@ -63,14 +63,21 @@ live in `agent/.gitignore` and `.claude/.gitignore`.
      history. It does not push.
 4. Review: `git -C ../blobhoard-main show --stat`.
 5. Push: `git push origin main dev vX.Y.Z`.
-6. Build and upload distributions **from `main`** (planned: a trusted-publishing workflow,
-   exported to `main`, triggered by `v*` tags).
+6. The tag starts `workflow.yml` on GitHub: it tests, builds and uploads to PyPI, then creates the GitHub release with the
+   version's part of `CHANGELOG.md` as notes. Without that part it stops before the upload.
 
 GitHub setup: make `main` the default branch once it exists (until the first release only
 `dev` exists). Contributors open pull requests against `dev`.
 
 `.claude/settings.json` allows an agent to run `git push origin dev`. `release/publish.py` and all
 other pushes (`main`, tags, with options) are `ask` rules: only after the user approves each time.
+
+## Updating the README or documentation without a release
+
+`uv run python release/publish.py --update "Message"`, then `git push origin main`. It makes the same guarded
+export as a release, but no tag, so nothing goes to PyPI. It refuses if `src/` or the package's metadata differ from
+`main`. The site is published again; PyPI's page keeps its text, but loads its images from `main`. So give a figure a new
+file name if the old caption does not fit it, and delete the old file with the next release.
 
 ## Commit attribution settings (Claude Code)
 
