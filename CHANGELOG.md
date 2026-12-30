@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Streaming a small part of a store's small objects is faster, above all on network file systems: the reads between
+  which much is skipped no longer wait for one another.
+
 ## 0.2.1 (2026-12-29)
 
 - Fixed: with Python 3.13 and later, a store that was not closed could cause a `ResourceWarning` about an unclosed

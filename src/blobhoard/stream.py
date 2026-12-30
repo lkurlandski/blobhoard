@@ -69,6 +69,7 @@ from blobhoard._errors import FormatError
 from blobhoard._errors import IntegrityError
 from blobhoard.select import Selection
 from blobhoard.select import SelectionSpec
+from blobhoard.store import HINT_BLOCK
 from blobhoard.store import Digest
 from blobhoard.store import ObjectReader
 
@@ -1190,6 +1191,12 @@ class Stream(Iterable[Item]):
         data: list[bytes | memoryview | None] = [None] * len(locs)
         if alone:
             _announce(shard.fd, starts[small].tolist(), locs["stored_size"][small].tolist())
+        elif (starts[small][1:] - ends[small][:-1] > GAP).any():
+            # Several short reads, where the unit is sparsely selected. Whole hints would be cut
+            # off on local disks, and the rest of each object would then be a second request.
+            _announce(
+                shard.fd, starts[small].tolist(), locs["stored_size"][small].tolist(), HINT_BLOCK
+            )
         run: list[int] = []
 
         def flush() -> None:
@@ -1240,10 +1247,11 @@ class Stream(Iterable[Item]):
         )
 
 
-def _announce(fd: int, offsets: list[int], sizes: list[int]) -> None:
+def _announce(fd: int, offsets: list[int], sizes: list[int], block: int | None = None) -> None:
     """
     Tell the kernel which ranges of a file will be read soon, so that it starts fetching them.
-    The ranges are in file order; each run of them without a gap above `GAP` gets one hint.
+    The ranges are in file order; each run of them without a gap above `GAP` gets one hint, or one
+    for every `block` bytes.
 
     Reads that follow one another otherwise wait for a round trip each, which is slow on network
     file systems.
@@ -1255,7 +1263,9 @@ def _announce(fd: int, offsets: list[int], sizes: list[int]) -> None:
     for i in range(1, len(offsets) + 1):
         end = offsets[i - 1] + sizes[i - 1]
         if i == len(offsets) or offsets[i] - end > GAP:
-            os.posix_fadvise(fd, offsets[first], end - offsets[first], os.POSIX_FADV_WILLNEED)
+            step = block or end - offsets[first]
+            for at in range(offsets[first], end, step):
+                os.posix_fadvise(fd, at, min(step, end - at), os.POSIX_FADV_WILLNEED)
             first = i
 
 
