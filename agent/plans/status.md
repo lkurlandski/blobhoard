@@ -6,6 +6,11 @@ results of cluster B (#124). Between releases, `publish.py --update` brings chan
 The two benchmark pages on `dev` show the results of clusters A and B (2026-12-30, #126), made with `report.py` and `figures.py`; they are not
 on `main` yet. The workstation's old results are gone from them until it is measured again.
 
+## Done while the user was away (2026-12-30): `agent/notes/weak-spots.md`
+
+- Streaming subsets of small objects is 2-3.6 times as fast on CephFS (#127, **proposed**: the user reviews it). To check on the workstation.
+- **Question for the user:** should `get_many` use hints and threads? It is slow on Lustre because hints do little there. It amends #115.
+
 ## Start here: the second benchmark (2026-12-23)
 
 **Cluster A: finished on 2026-12-30** (job 1484901, 32 h, at 1b847a7 with blobhoard 0.2.0). Nothing is running there. The user has seen a

@@ -30,3 +30,27 @@ A full stream (CephFS, 256 KiB, 16 workers): 10147 before, 10867 after, ranges o
 - A `GAP` of 256 KiB instead of 1 MiB: no clear gain, not changed.
 - **Not checked:** the workstation (busy that day), Lustre. On cluster B `WILLNEED` loaded nothing, so no gain is expected there.
 - The published benchmark still shows version 0.2.0.
+
+## `get_many`: understood, the user decides (concerns #115)
+
+Cold batches of 32 random objects, median ms per batch, own process:
+
+| Storage | Objects | One by one | Hints (now) | 8 threads | 32 threads | Hints and 8 threads |
+|---|---|---|---|---|---|---|
+| CephFS | 256 KiB | 1002 | 64-66 | 141-162 | 69 | 69 |
+| CephFS | 2 MiB | 1260 | 74-79 | 170-178 | 129 | 73 |
+| local NVMe | 256 KiB | 5.5 | 2.1 | 2.3 | 2.4 | 2.0 |
+| local NVMe, cached | 32 KiB | 0.14 | 0.19 | 0.57 | | 0.61 |
+| local NVMe, cached | 256 KiB | 0.79 | 0.85 | 0.62 | | 0.70 |
+
+- **Lustre (cluster B's results):** hints do little there. Raw files at 256 KiB take 32 ms per batch with hints and 5 ms with 8 threads.
+  blobhoard, with hints, takes 21 ms. That is the whole difference in the benchmark.
+- **CephFS:** hints are already as good as 32 threads. Nothing is gained by fetching differently.
+  Raw files take 32 ms per batch in the benchmark, blobhoard 71-77; why is not known.
+- **The first batches are slow** in a large cold store, because keys are looked up one by one in a catalog that is not in memory: at 32 KiB
+  on CephFS (3.7 million keys) about 500 ms for the first batches, 65-105 ms later.
+
+**Proposal:** hints and a small pool of threads, kept for the life of the store. By these numbers it would lose nothing when cold, cost about
+0.4 ms per batch when small objects are cached, and should reach the speed of threads on Lustre, which is not tested. #115 rejected
+threads because they cost about 6 ms per batch on the workstation; here a pool that already exists costs about 0.4 ms. To check
+before deciding: `ways.py` on the workstation and on cluster B. More `prefetch_threads` did not clearly speed up subsets.
