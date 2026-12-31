@@ -8,30 +8,23 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
 
 ## Start here (handoff of 2026-12-31)
 
-**If the user just says "Continue": do step 1.** The session is then on the head node of cluster B (Lustre), in the repository, on `dev`.
-Everything is committed and pushed; nothing is running. Last done: `publish.py --update` works while `dev` has unreleased code (#128).
+**If the user just says "Continue": ask for the decisions of step 1.**
+Everything is committed and pushed; nothing is running. Last done: the test of `get_many` on Lustre.
 Unreleased on `dev`: #127 (`CHANGELOG.md`, "Unreleased"); it goes out with the next release.
 
-1. **Test on Lustre whether threads make `get_many` faster** (approved by the user on 2026-12-31 for the head node, in small). Cluster B has no
-   interactive sessions, so the head node decides whether the idea is worth more; a batch job only confirms it.
-   - `git pull`, then read `agent/notes/weak-spots.md` and, on cluster B, `~/blobhoard-cluster/HANDOFF.md`.
-   - Look at `uptime` and the quota, then run:
-     `uv run python agent/notes/weak-spots/head_node.py /ddn/scratch/rit/$USER`
-     It writes about 5 GB with 2 threads and then reads one batch at a time. Try it with a `SCALE` of 0.3 first (second argument). Tried on
-     cluster A at 0.3, not yet on Lustre. `env-main` there is for Arm only; the head node is x86, so let `uv run` make the usual `.venv`. Work in the
-     repository that is there; make no other clones, worktrees or branches (User).
-   - Run it two or three times; the node is shared and has 2 CPUs, so only large differences count. It also compares #127 before and after:
-     no gain is expected on Lustre, but it must not be slower.
-   - Nothing intense on the head node: no test suite, no guard, no benchmark. Every batch job needs the user's approval first.
-   - Afterwards write the numbers to `weak-spots.md`, delete `blobhoard-headnode` on scratch, and report to the user.
-   - If hints with threads are not clearly faster than `get_many`, drop the idea. If they are, bring the numbers and a design that limits memory
-     (it amends #115), and propose one batch job on an Arm node. Do not change the library before the user approves the design.
-     The check on a local disk (does it slow down cached reads?) waits for an idle machine.
+1. **Threads in `get_many`: tested on Lustre, waits for the user** (2026-12-31, cluster B's head node). Hints with 8 threads are clearly faster than
+   `get_many`: 4-5 times at 256 KiB, 2-5 times at 2 MiB (median batch). #127 makes no difference there. Numbers, limits of the test and the
+   proposed design: `agent/notes/weak-spots.md`.
+   - The user decides on (a) one batch job on an Arm node of cluster B that repeats the test, and (b) the design, which amends #115.
+     Submit nothing and do not change the library before that.
+   - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
+     session included (cgroup). The user's limit is 4 CPUs and about 32 GB. `uv` there is older than the project requires: use `.venv/bin/python`.
+   - The check on a local disk (does it slow down cached reads?) waits for an idle machine.
 2. Then: what the next release should contain (#127, and `get_many` if it works out).
 3. **The benchmark on the workstation and the server**: postponed (User, 2026-12-31), the shared server is too busy; wait until the user
    has another system online. The pages say nothing about local disks until then.
 
-**Not checked:** #127 on the workstation, whose read-ahead of 128 KiB differs from the node it was measured on, and on Lustre.
+**Not checked:** #127 on the workstation, whose read-ahead of 128 KiB differs from the node it was measured on.
 
 **Working on a compute node of cluster A:**
 - GitHub over SSH is blocked there: fetch and push through the login node (`ssh <login node> 'cd <clone> && git push origin dev'`).
