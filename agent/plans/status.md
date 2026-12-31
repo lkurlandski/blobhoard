@@ -9,23 +9,19 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
 ## Start here (handoff of 2026-12-31)
 
 **If the user just says "Continue": do step 1.**
-Unreleased on `dev`: #127 and #129 (`CHANGELOG.md`, "Unreleased"); they go out with the next release.
 
 1. **Threads in `get_many` and `MapDataset` (#129)**: finished and merged into `dev` (User, 2026-12-31); measured on cluster B
    (`agent/notes/weak-spots.md`, last section). All public tests passed on a compute node; of the guard only the scan was run.
-   - **The next release is 0.3.0, and the benchmark numbers on `dev` are updated for it first** (User, #130). The version is set. Proposed:
-     measure all of blobhoard again on clusters A and B with `benchmarks/run.py --system blobhoard` (2.7 h on B last time), keep the other
-     systems' results, and say so on the pages. Results that should not have changed (single reads, full streams) show whether the
-     storage is comparable. Do not mix in the numbers of `threads.py`: another method.
-     Cluster B: `~/blobhoard-cluster/jobs/benchmark-0.3.0.sh` is ready; submitting needs the user's approval. Cluster A: not reachable from
-     cluster B, needs a session there; its environments on `/scratch` are wiped on 2027-01-05. Figures need the results of both.
-   - `docs/guide.md` now describes `prefetch_threads` of `get_many`, which 0.2.1 does not have: no `publish.py --update` before the release.
+   - **Next: update the benchmark numbers on `dev`** (User). Measure all of blobhoard again on clusters A and B with
+     `benchmarks/run.py --system blobhoard` (2.7 h on B last time) and keep the other systems' results. Single reads and full streams
+     should not have changed, so they show whether the storage is comparable. Do not mix in the numbers of `threads.py`: another method.
+     Cluster B: `~/blobhoard-cluster/jobs/benchmark-0.3.0.sh` is ready; submitting needs the user's approval. Cluster A: needs a session
+     there; its environments on `/scratch` are wiped on 2027-01-05. Figures need the results of both.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
-   - Before a release: the same comparison on the workstation's local disk, where #115 found threads slow for small objects.
+   - Not measured: local disks. On the workstation #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
      session included (cgroup). The user's limit is 4 CPUs and about 32 GB. `uv` there is older than the project requires: use `.venv/bin/python`.
-2. Then: what the next release should contain besides #127 and #129.
-3. **The benchmark on the workstation and the server**: postponed (User, 2026-12-31), the shared server is too busy; wait until the user
+2. **The benchmark on the workstation and the server**: postponed (User, 2026-12-31), the shared server is too busy; wait until the user
    has another system online. The pages say nothing about local disks until then.
 
 **Not checked:** #127 on the workstation, whose read-ahead of 128 KiB differs from the node it was measured on.
