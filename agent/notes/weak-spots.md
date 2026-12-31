@@ -59,4 +59,6 @@ before deciding: `ways.py` on the workstation and on cluster B. More `prefetch_t
 wait for their turn, so their bytes need a limit, and very large objects should still be read one at a time. The pool also has to be
 closed with the store and to work after a fork (`DataLoader` workers). `MapDataset.__getitems__` reads the same way.
 
-**State (2026-12-30):** explained to the user, who has not yet said whether to run the tests. The test stores are deleted: `make.py` makes them again.
+**State (2026-12-31):** the user agreed to a small test on cluster B's head node: `weak-spots/head_node.py`, self-contained; steps in
+`plans/status.md`. The script empties the page cache before every batch, because in a small store read-ahead otherwise loads the next batches too.
+The test stores of the measurements above are deleted: `make.py` makes them again.

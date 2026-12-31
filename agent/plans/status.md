@@ -3,20 +3,30 @@
 **0.2.1 is released (2026-12-29)**, built from dev at 945e289: on PyPI, tag `v0.2.1`, site published; an installation from PyPI
 was tested on Python 3.12 to 3.14. It fixes two bugs in `_catalog.py` (see `CHANGELOG.md`) and brings the README's figure with the
 results of cluster B (#124). Between releases, `publish.py --update` brings changes of the documentation to `main` (#125).
-The two benchmark pages on `dev` show the results of clusters A and B (2026-12-30, #126), made with `report.py` and `figures.py`; they are not
-on `main` yet. The workstation's old results are gone from them until it is measured again.
+The two benchmark pages show the results of clusters A and B (#126), made with `report.py` and `figures.py`; published on `main` on
+2026-12-31 (5f7b755), without a release. The workstation's old results are gone from them until it is measured again.
 
-## Start here (handoff of 2026-12-30)
+## Start here (handoff of 2026-12-31)
 
-Everything is committed and pushed to `dev`; nothing is running. Last done: the benchmark pages (#126, accepted) and faster streaming of
-sparse subsets of small objects (#127, accepted; `CHANGELOG.md`, "Unreleased"). Tests (also the slow ones) and the guard passed.
+**If the user just says "Continue": do step 1.** The session is then on the head node of cluster B (Lustre), in a clone of `dev`.
+Everything is committed and pushed; nothing is running. Last done: `publish.py --update` works while `dev` has unreleased code (#128).
+Unreleased on `dev`: #127 (`CHANGELOG.md`, "Unreleased"); it goes out with the next release.
 
-**Open, for the user to decide:**
-1. **Test `get_many` with hints and threads?** Asked on 2026-12-30, not answered: one short job on cluster B (Lustre) and the same script on
-   the workstation when it is idle, without changing the library. Do neither before the user says yes. If both together are not
-   clearly faster on Lustre, drop the idea; if they are, bring the numbers and a design that limits memory (it amends #115).
-   Numbers, costs and scripts: `agent/notes/weak-spots.md`.
-2. **Publishing the benchmark pages on `main`.** Possible without a release since #128 (`publish.py --update`); needs the user's approval to run.
+1. **Test on Lustre whether threads make `get_many` faster** (approved by the user on 2026-12-31 for the head node, in small). Cluster B has no
+   interactive sessions, so the head node decides whether the idea is worth more; a batch job only confirms it.
+   - `git pull`, then read `agent/notes/weak-spots.md` and, on cluster B, `~/blobhoard-cluster/HANDOFF.md`.
+   - Look at `uptime` and the quota, then run, in the clone:
+     `uv run python agent/notes/weak-spots/head_node.py /ddn/scratch/rit/$USER`
+     It writes about 5 GB with 2 threads and then reads one batch at a time. Try it with a `SCALE` of 0.3 first (second argument). Tried on
+     cluster A at 0.3, not yet on Lustre. `env-main` there is for Arm only; the head node is x86, so use the clone's own `.venv`.
+   - Run it two or three times; the node is shared and has 2 CPUs, so only large differences count. It also compares #127 before and after:
+     no gain is expected on Lustre, but it must not be slower.
+   - Nothing intense on the head node: no test suite, no guard, no benchmark. Every batch job needs the user's approval first.
+   - Afterwards write the numbers to `weak-spots.md`, delete `blobhoard-headnode` on scratch, and report to the user.
+   - If hints with threads are not clearly faster than `get_many`, drop the idea. If they are, bring the numbers and a design that limits memory
+     (it amends #115), and propose one batch job on an Arm node. Do not change the library before the user approves the design.
+     The check on a local disk (does it slow down cached reads?) waits for an idle machine.
+2. Then: what the next release should contain (#127, and `get_many` if it works out).
 3. **The benchmark on the workstation and the server**: postponed (User, 2026-12-31), the shared server is too busy; wait until the user
    has another system online. The pages say nothing about local disks until then.
 
