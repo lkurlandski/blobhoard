@@ -17,8 +17,11 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
      the storage is comparable. Do not mix in the numbers of `threads.py`: another method. Figures need the results of both clusters.
      - **Cluster B:** `~/blobhoard-cluster/jobs/benchmark-get-many.sh`, submitted on 2026-12-31. Random reads only, because #127 made no
        difference on Lustre. Results: `~/blobhoard-cluster/results/get-many.jsonl`; `get-many.jsonl.finished` exists once done.
-     - **Cluster A: to be submitted by the user's session there** (approved by the user, 2026-12-31); see "Cluster A" below. The environments
-       on `/scratch` there are wiped on 2027-01-05.
+     - **Cluster A:** job 1488949, submitted on 2026-12-31 (steps 1 to 3 of "Cluster A" below are done; step 4 is left). Script:
+       `~/blobhoard-cluster/7-get-many.sh`; results: `~/blobhoard-cluster/get-many.jsonl`; `get-many.finished` exists once done, else look at
+       `bh-get-many-1488949.log`. A trial at 1% had no errors, and a dry run showed 100 measurements and no search.
+       Until it has ended: no uncommitted change in the clone there, and no change to `src/`, `benchmarks/`, `pyproject.toml` or `uv.lock` (it
+       refuses to start). Submitted again, it continues where it stopped. The environments on `/scratch` there are wiped on 2027-01-05.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
    - Not measured: local disks. On the workstation #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
