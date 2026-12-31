@@ -1,0 +1,20 @@
+ 09:37:49 up 20 days, 12:51, 109 users,  load average: 2.92, 5.55, 6.64
+made 256k-4800: 1.3 GiB in 8 s
+256k: batches of 32, cold
+  one by one         median    51.6 ms  [41.8-71.7]     166 MiB/s  n=25
+  get_many (hints)   median    54.7 ms  [41.1-70.4]     163 MiB/s  n=25
+  8 threads          median    13.0 ms  [10.5-71.9]     376 MiB/s  n=25
+  32 threads         median    33.4 ms  [9.0-72.0]     276 MiB/s  n=25
+  hints, 8 threads   median    12.4 ms  [11.1-64.1]     415 MiB/s  n=25
+  hints, 32 threads  median    36.9 ms  [8.2-82.6]     245 MiB/s  n=25
+  random tenth, before #127: median 382 MiB/s  [346-443]  n=5
+  random tenth, after #127: median 393 MiB/s  [349-419]  n=5
+made 2m-1536: 3.4 GiB in 17 s
+2m: batches of 32, cold
+  one by one         median   191.9 ms  [167.7-256.2]     337 MiB/s  n=8
+  get_many (hints)   median   210.6 ms  [168.3-226.8]     344 MiB/s  n=8
+  8 threads          median    87.5 ms  [36.8-268.6]     618 MiB/s  n=8
+  32 threads         median   163.0 ms  [91.6-285.2]     435 MiB/s  n=8
+  hints, 8 threads   median    86.8 ms  [37.4-212.7]     730 MiB/s  n=8
+  hints, 32 threads  median    74.6 ms  [38.8-332.0]     721 MiB/s  n=8
+55.47 s, 146% CPU, 242856 KB peak RSS

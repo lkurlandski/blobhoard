@@ -63,7 +63,8 @@ closed with the store and to work after a fork (`DataLoader` workers). `MapDatas
 
 ### Lustre: threads help, hints do not (2026-12-31)
 
-`weak-spots/head_node.py` on cluster B's head node (x86), at a scale of 1, three runs. Cold batches of 32, median ms per batch:
+`weak-spots/head_node.py` on cluster B's head node (x86), at a scale of 1, three runs (raw output:
+`weak-spots/lustre-2026-12-31/`). Cold batches of 32, median ms per batch:
 
 | Way | 256 KiB (25 batches per run) | 2 MiB (8 batches per run) |
 |---|---|---|
@@ -80,19 +81,42 @@ closed with the store and to work after a fork (`DataLoader` workers). `MapDatas
 - 32 threads are not better than 8 here.
 - **Limits of this test:** the account may use 2 CPUs and 8 GB on the head node (cgroup), and the kernel paused the process for exceeding the
   CPU quota (11 periods in a run of 9 s at a scale of 0.3). That probably explains at least part of the slow batches with threads (up to 84 ms at
-  256 KiB), and is worse for 32 threads. The node is shared, and the servers may have had the data in memory. So the direction is
-  certain, the factor is not.
+  256 KiB), and is worse for 32 threads. The node is shared, and the servers may have had the data in memory. Single process only.
 - The runs used at most 0.3 GB of memory. The test stores are deleted.
 
-### Proposed design (not approved; amends #115)
+### Discussion with the user (2026-12-31): nothing decided
 
-- `get_many` keeps its hints, and 8 threads read the announced objects. Results come in the same order, errors when their turn comes.
-- Memory: finished and running reads together hold at most `prefetch_bytes` (64 MiB by default). An object that does not fit is read
-  alone by the caller, as now. The promise "only one object at a time is held in memory" changes to this limit.
-- `prefetch_bytes=0` uses no threads and behaves as now.
-- The pool is made by the first `get_many`, kept for the life of the store, closed with it, and made again after a fork.
-- No new parameter and no new dependency.
-- Known cost: about 0.4 ms per batch of small cached objects (measured on cluster A's NVMe).
+The user ended this discussion because the proposals had become poor, and wants a fresh session to review the work and work out the next steps.
+The ideas below are a record, not a recommendation. Nothing is implemented, no batch job was submitted, and `decisions.md` has no entry.
 
-To confirm first: one batch job on an Arm node of cluster B with the same script, where no CPU quota disturbs it. To check when a
-machine is idle: cached reads on the workstation.
+**What the user said**
+- "Roughly" approved the first two points of the first proposal: (1) `get_many` keeps its hints and a pool of 8 threads that lives as long as
+  the store reads the objects; (2) results stay in order, without a new parameter or dependency. In the same message the user asked whether
+  hints or threads should be controllable through the API, perhaps with a default chosen by detecting the file system.
+- The memory promise ("only one object at a time") may be relaxed: most users have much memory and care about speed. Arguments could
+  let the others limit it.
+- Small objects that are already in memory are an unlikely case for the intended uses.
+- Suspects that even a few `DataLoader` workers make threads largely redundant, and asked, as devil's advocate, whether threads are then
+  worth adding at all.
+- If `MapDataset` used threads, or left them out, without the user being able to control their number, that would be unacceptable.
+- Different defaults for the same setting in different places of the API are usually a bad choice.
+- Has not answered the requests to submit a batch job, so none is approved.
+
+**What was proposed, in order**
+- Memory limited by `prefetch_bytes`, larger objects read alone; later a default of 256 instead of 64 MiB. 256 MiB was never measured.
+- An argument `threads=8` for `get_many` (0: as now), and no detection of the file system.
+- `MapDataset` left without threads; the user objected.
+- `prefetch_threads` as the name, 8 in `get_many` and 0 in `MapDataset`, with 256 and 64 MiB; the user objected to the different defaults.
+- A batch job on one Arm node comparing numbers of threads, `MapDataset` with 0 to 16 workers, larger objects and both memory limits.
+
+**Facts from the code**
+- `Store.stream` and `StreamDataset` have `prefetch_threads` (default 4, at least 1) and `prefetch_bytes`. Streams do not use `get_many`.
+- `get_many` and `MapDataset` have `prefetch_bytes` (default 64 MiB, 0: no hints) and no argument for threads.
+- `MapDataset.__getitems__` does not call `get_many`; both use `Store._read_ahead`. It passes `Item`s to `decode`, which may read only a part.
+- Hints put data into the page cache, which the kernel can reclaim. Results of threads would be in the memory of the process.
+
+**Not measured**
+- Threads together with several processes or `DataLoader` workers, on any system.
+- Lustre from a compute node, without the head node's CPU quota.
+- Objects larger than 2 MiB, other memory limits, and numbers of threads other than 8 and 32 on Lustre.
+- A pool that stays open on the workstation. #115 measured about 6 ms per batch for threads there.

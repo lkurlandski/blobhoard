@@ -8,18 +8,16 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
 
 ## Start here (handoff of 2026-12-31)
 
-**If the user just says "Continue": ask for the decisions of step 1.**
+**If the user just says "Continue": do step 1.**
 Everything is committed and pushed; nothing is running. Last done: the test of `get_many` on Lustre.
 Unreleased on `dev`: #127 (`CHANGELOG.md`, "Unreleased"); it goes out with the next release.
 
-1. **Threads in `get_many`: tested on Lustre, waits for the user** (2026-12-31, cluster B's head node). Hints with 8 threads are clearly faster than
-   `get_many`: 4-5 times at 256 KiB, 2-5 times at 2 MiB (median batch). #127 makes no difference there. Numbers, limits of the test and the
-   proposed design: `agent/notes/weak-spots.md`.
-   - The user decides on (a) one batch job on an Arm node of cluster B that repeats the test, and (b) the design, which amends #115.
-     Submit nothing and do not change the library before that.
+1. **Threads in `get_many`: review the work so far and determine the next steps** (User, 2026-12-31). Measured on cluster B's head node; the
+   discussion of a design ended without a decision. Measurements, what the user said, earlier proposals and what is not measured:
+   `agent/notes/weak-spots.md`, from "`get_many`" on. Judge it independently; the earlier proposals are only a record.
+   - Not approved: any design, any batch job, any change of the library.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
      session included (cgroup). The user's limit is 4 CPUs and about 32 GB. `uv` there is older than the project requires: use `.venv/bin/python`.
-   - The check on a local disk (does it slow down cached reads?) waits for an idle machine.
 2. Then: what the next release should contain (#127, and `get_many` if it works out).
 3. **The benchmark on the workstation and the server**: postponed (User, 2026-12-31), the shared server is too busy; wait until the user
    has another system online. The pages say nothing about local disks until then.
