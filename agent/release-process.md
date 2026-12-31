@@ -74,9 +74,10 @@ other pushes (`main`, tags, with options) are `ask` rules: only after the user a
 
 ## Updating the README or documentation without a release
 
-`uv run python release/publish.py --update "Message"`, then `git push origin main`. It makes the same guarded
-export as a release, but no tag, so nothing goes to PyPI. It refuses if `src/` or the package's metadata differ from
-`main`. The site is published again; PyPI's page keeps its text, but loads its images from `main`. So give a figure a new
+`uv run python release/publish.py --update "Message"`, then `git push origin main`. It takes only `README.md`,
+`docs/` and `benchmarks/` from `dev`; the rest of `main` (package, tests, changelog, workflows) stays as released, so unreleased code
+on `dev` does not matter (#128). The guard checks the result; there is no tag, so nothing goes to PyPI. Do not publish documentation
+of features that are not released yet. The site is published again; PyPI's page keeps its text, but loads its images from `main`. So give a figure a new
 file name if the old caption does not fit it, and delete the old file with the next release.
 
 ## Commit attribution settings (Claude Code)

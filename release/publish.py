@@ -22,9 +22,9 @@ Steps, stopping at the first failure:
    hooks and templates disabled;
 6. the guard checks main's history: linear, unrelated to dev, clean messages and tags.
 
-``--update`` is for the README, documentation and benchmarks between releases. It makes the commit
-with the given message and no tag, so nothing goes to PyPI, and it refuses if the package differs
-from the one on main: that needs a release.
+``--update`` is for the README, documentation and benchmarks between releases. Only they are taken
+from dev; everything else, above all the package, stays as it is on main until the next release. It
+makes the commit with the given message and no tag, so nothing goes to PyPI.
 
 Nothing is pushed. The push command is printed for you to run after a final look.
 """
@@ -40,6 +40,9 @@ from pathlib import Path
 import guard
 from export import REPO
 from export import export
+
+# What --update takes from the work branch.
+UPDATED = ("README.md", "docs", "benchmarks")
 
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
@@ -78,14 +81,11 @@ def ensure_worktree(path: Path, branch: str) -> str | None:
     return None
 
 
-def package_changed(branch: str, dev: str) -> bool:
-    """Whether the code or the metadata of the package differ between the branches."""
-    projects = [
-        tomllib.loads(git(REPO, "show", f"{name}:pyproject.toml"))["project"]
-        for name in (branch, dev)
-    ]
-    code = git(REPO, "diff", "--name-only", branch, dev, "--", "src")
-    return bool(code or projects[0] != projects[1])
+def keep_released(tree: Path) -> None:
+    """Undo all changes in the worktree ``tree`` except those an update may publish."""
+    others = [".", *(f":(exclude){path}" for path in UPDATED)]
+    git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", *others)
+    git(tree, "clean", "-d", "--force", "--quiet", "--", *others)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -114,14 +114,16 @@ def main(argv: list[str] | None = None) -> int:
         return fail(f"{dev} has uncommitted changes")
     if args.update and not branch_exists(branch):
         return fail(f"{branch} does not exist yet; make a release first")
-    if args.update and package_changed(branch, dev):
-        return fail(f"the package differs from the one on {branch}; make a release instead")
     if tag and git(REPO, "tag", "--list", tag):
         return fail(f"tag {tag} already exists")
     if (error := ensure_worktree(tree, branch)) is not None:
         return fail(error)
 
     export(tree, force=True)
+    if args.update:
+        keep_released(tree)
+        if not git(tree, "status", "--porcelain"):
+            return fail(f"nothing to update on {branch}")
     if guard.main(["--tree", str(tree)]) != 0:
         return fail("guard failed on the exported tree; nothing was committed")
 

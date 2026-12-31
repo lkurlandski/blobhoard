@@ -16,9 +16,9 @@ sparse subsets of small objects (#127, accepted; `CHANGELOG.md`, "Unreleased"). 
    the workstation when it is idle, without changing the library. Do neither before the user says yes. If both together are not
    clearly faster on Lustre, drop the idea; if they are, bring the numbers and a design that limits memory (it amends #115).
    Numbers, costs and scripts: `agent/notes/weak-spots.md`.
-2. **Publishing the benchmark pages on `main`.** `publish.py --update` refuses when the package changed, and since #127 it has. So the pages
-   probably go out with the next release. Not discussed with the user yet.
-3. **The benchmark on the workstation and the server** (see "Next" below). The pages say nothing about local disks until then.
+2. **Publishing the benchmark pages on `main`.** Possible without a release since #128 (`publish.py --update`); needs the user's approval to run.
+3. **The benchmark on the workstation and the server**: postponed (User, 2026-12-31), the shared server is too busy; wait until the user
+   has another system online. The pages say nothing about local disks until then.
 
 **Not checked:** #127 on the workstation, whose read-ahead of 128 KiB differs from the node it was measured on, and on Lustre.
 
