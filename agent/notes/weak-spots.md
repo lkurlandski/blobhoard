@@ -52,7 +52,7 @@ Cold batches of 32 random objects, median ms per batch, own process:
 - **The first batches are slow** in a large cold store, because keys are looked up one by one in a catalog that is not in memory: at 32 KiB
   on CephFS (3.7 million keys) about 500 ms for the first batches, 65-105 ms later.
 
-**Proposal:** hints and a small pool of threads, kept for the life of the store. By these numbers it would lose little or nothing when cold (CephFS, 256 KiB: 69 against 64-66 ms), cost about
+**Earlier proposal (before the test on Lustre; a record, not decided):** hints and a small pool of threads, kept for the life of the store. By these numbers it would lose little or nothing when cold (CephFS, 256 KiB: 69 against 64-66 ms), cost about
 0.4 ms per batch when small objects are cached, and should reach the speed of threads on Lustre, which is not tested. #115 rejected
 threads because they cost about 6 ms per batch on the workstation; here a pool that already exists costs about 0.4 ms. To check
 before deciding: `ways.py` on the workstation and on cluster B. More `prefetch_threads` did not clearly speed up subsets.
@@ -81,7 +81,7 @@ closed with the store and to work after a fork (`DataLoader` workers). `MapDatas
 - 32 threads are not better than 8 here.
 - **Limits of this test:** the account may use 2 CPUs and 8 GB on the head node (cgroup), and the kernel paused the process for exceeding the
   CPU quota (11 periods in a run of 9 s at a scale of 0.3). That probably explains at least part of the slow batches with threads (up to 84 ms at
-  256 KiB), and is worse for 32 threads. The node is shared, and the servers may have had the data in memory. Single process only.
+  256 KiB); not measured per way of reading. The node is shared, and the servers may have had the data in memory. Single process only.
 - The runs used at most 0.3 GB of memory. The test stores are deleted.
 
 ### Discussion with the user (2026-12-31): nothing decided
