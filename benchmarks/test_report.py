@@ -13,6 +13,7 @@ from typing import cast
 import numpy as np
 import pytest
 
+import report
 import results
 from data import DATASET_BYTES
 from data import DATASETS
@@ -114,6 +115,25 @@ def test_sizes_have_the_intended_shape_at_every_scale(name: str, scale: float) -
     assert relative.std() == pytest.approx(SPREADS[name], rel=0.03)
     assert sizes.sum() == pytest.approx(DATASET_BYTES[name] * scale, rel=0.02)
     assert sizes.max() < 1e9  # SQLite's limit
+
+
+def test_systems_that_may_be_as_fast_are_bold() -> None:
+    column = {
+        "blobhoard": [90.0, 100.0, 110.0],
+        "files": [80.0, 85.0, 95.0],  # overlaps with the fastest
+        "lmdb": [60.0, 70.0, 80.0],
+    }
+    rows = report.summary_rows([column, {"files": [1234.0]}])
+    assert rows == [
+        ["blobhoard", "**100**", ""],
+        ["Raw files", "**85**", "**1,230**"],
+        ["LMDB", "70", ""],
+    ]
+
+
+def test_the_fastest_way_to_read_counts_for_a_system() -> None:
+    systems = {"files threads": [1.0, 5.0, 9.0], "files hints": [6.0, 6.0, 6.0], "mds": [2.0]}
+    assert results.by_system(systems) == {"files": [6.0, 6.0, 6.0], "mds": [2.0]}
 
 
 class _Runner:
