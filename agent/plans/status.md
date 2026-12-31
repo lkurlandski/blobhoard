@@ -12,17 +12,41 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
 
 1. **Threads in `get_many` and `MapDataset` (#129)**: finished and merged into `dev` (User, 2026-12-31); measured on cluster B
    (`agent/notes/weak-spots.md`, last section). All public tests passed on a compute node; of the guard only the scan was run.
-   - **Next: update the benchmark numbers on `dev`** (User). Measure all of blobhoard again on clusters A and B with
-     `benchmarks/run.py --system blobhoard` (2.7 h on B last time) and keep the other systems' results. Single reads and full streams
-     should not have changed, so they show whether the storage is comparable. Do not mix in the numbers of `threads.py`: another method.
-     Cluster B: `~/blobhoard-cluster/jobs/benchmark-0.3.0.sh` is ready; submitting needs the user's approval. Cluster A: needs a session
-     there; its environments on `/scratch` are wiped on 2027-01-05. Figures need the results of both.
+   - **Next: update the benchmark numbers on `dev`** (User): measure again only what changed, and keep all other results. Then update
+     tables, figures and text of the two pages, and say there which results are newer. Single reads did not change, so they show whether
+     the storage is comparable. Do not mix in the numbers of `threads.py`: another method. Figures need the results of both clusters.
+     - **Cluster B:** `~/blobhoard-cluster/jobs/benchmark-get-many.sh`, submitted on 2026-12-31. Random reads only, because #127 made no
+       difference on Lustre. Results: `~/blobhoard-cluster/results/get-many.jsonl`; `get-many.jsonl.finished` exists once done.
+     - **Cluster A: to be submitted by the user's session there** (approved by the user, 2026-12-31); see "Cluster A" below. The environments
+       on `/scratch` there are wiped on 2027-01-05.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
    - Not measured: local disks. On the workstation #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
      session included (cgroup). The user's limit is 4 CPUs and about 32 GB. `uv` there is older than the project requires: use `.venv/bin/python`.
 2. **The benchmark on the workstation and the server**: postponed (User, 2026-12-31), the shared server is too busy; wait until the user
    has another system online. The pages say nothing about local disks until then.
+
+**Cluster A: measuring `get_many` (#129) and random tenths of small objects (#127) again**
+
+Pull `dev`, and run in a job like the one of the last benchmark (one node to itself, 64 GB, requeue; its script is in `bench-data/cluster-a`).
+`<old>` is the result file of job 1484901, `<new>` a new file in the home directory, `<main>` and `<mds>` the environments.
+
+1. `UV_PROJECT_ENVIRONMENT=<main> uv sync --frozen --python 3.12 --group benchmarks`. Check that `<main>` imports blobhoard from the pulled
+   clone and that `Store.get_many` has `prefetch_threads`.
+2. Once, before the first start: copy the old search for the best settings, so that the subsets use them and nothing is searched again:
+   `grep '"suite": "search", "system": "blobhoard"' <old> > <new>`
+3. In the job, first both commands with `--scale 0.01 --repetitions 1`, another `--root` and another `--out`, without the copied search:
+
+   ```console
+   <main>/bin/python benchmarks/run.py --root <root> --out <new> --mds-python <mds>/bin/python \
+       --system blobhoard --suite random subset --dataset 32k 256k mixed
+   <main>/bin/python benchmarks/run.py --root <root> --out <new> --mds-python <mds>/bin/python \
+       --system blobhoard --suite random --dataset 2m 16m
+   ```
+
+   A dry run with cluster B's results showed 110 measurements in all and no search. If lines with "search" appear in the full run, stop: the
+   copied lines do not match.
+4. Copy `<new>` to where the results of both clusters are. When merging, leave out its copied search lines.
 
 **Not checked:** #127 on the workstation, whose read-ahead of 128 KiB differs from the node it was measured on.
 
