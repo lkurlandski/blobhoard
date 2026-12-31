@@ -8,14 +8,17 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
 
 ## Start here (handoff of 2026-12-31)
 
-**If the user just says "Continue": do step 2.**
+**If the user just says "Continue": do step 1.**
 Unreleased on `dev`: #127 and #129 (`CHANGELOG.md`, "Unreleased"); they go out with the next release.
 
 1. **Threads in `get_many` and `MapDataset` (#129)**: finished and merged into `dev` (User, 2026-12-31); measured on cluster B
    (`agent/notes/weak-spots.md`, last section). All public tests passed on a compute node; of the guard only the scan was run.
-   - The benchmark pages stay as they are: they show 0.2.0 and say so. Once this is released, measure blobhoard's "32 objects per call"
-     (#129) and random tenths (#127) again on clusters A and B with `benchmarks/run.py`, and update tables, figures and the text about them.
-     Do not mix in the numbers of `threads.py`: another method. Each job needs the user's approval.
+   - **The next release is 0.3.0, and the benchmark numbers on `dev` are updated for it first** (User, #130). The version is set. Proposed:
+     measure all of blobhoard again on clusters A and B with `benchmarks/run.py --system blobhoard` (2.7 h on B last time), keep the other
+     systems' results, and say so on the pages. Results that should not have changed (single reads, full streams) show whether the
+     storage is comparable. Do not mix in the numbers of `threads.py`: another method.
+     Cluster B: `~/blobhoard-cluster/jobs/benchmark-0.3.0.sh` is ready; submitting needs the user's approval. Cluster A: not reachable from
+     cluster B, needs a session there; its environments on `/scratch` are wiped on 2027-01-05. Figures need the results of both.
    - `docs/guide.md` now describes `prefetch_threads` of `get_many`, which 0.2.1 does not have: no `publish.py --update` before the release.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
    - Before a release: the same comparison on the workstation's local disk, where #115 found threads slow for small objects.
