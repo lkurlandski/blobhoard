@@ -44,7 +44,7 @@ Pull `dev`, and run in a job like the one of the last benchmark (one node to its
        --system blobhoard --suite random --dataset 2m 16m
    ```
 
-   A dry run with cluster B's results showed 110 measurements in all and no search. If lines with "search" appear in the full run, stop: the
+   A dry run with cluster B's results showed 100 measurements in all (and one deletion per dataset) and no search. If lines with "search" appear in the full run, stop: the
    copied lines do not match.
 4. Copy `<new>` to where the results of both clusters are. When merging, leave out its copied search lines.
 
