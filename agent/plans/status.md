@@ -9,13 +9,12 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
 ## Start here (handoff of 2026-12-31)
 
 **If the user just says "Continue": do step 1.**
-Everything is committed and pushed; nothing is running. Last done: the test of `get_many` on Lustre.
 Unreleased on `dev`: #127 (`CHANGELOG.md`, "Unreleased"); it goes out with the next release.
 
-1. **Threads in `get_many`: review the work so far and determine the next steps** (User, 2026-12-31). Measured on cluster B's head node; the
-   discussion of a design ended without a decision. Measurements, what the user said, earlier proposals and what is not measured:
-   `agent/notes/weak-spots.md`, from "`get_many`" on. Judge it independently; the earlier proposals are only a record.
-   - Not approved: any design, any batch job, any change of the library.
+1. **Threads in `get_many` and `MapDataset` (#129)**: implemented, tested and measured on cluster B (`agent/notes/weak-spots.md`, last
+   section), on the local branch `get-many-threads`. All public tests passed on a compute node; of the guard only the scan was run.
+   - Next: the user decides about merging into `dev`. The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
+   - Before a release: the same comparison on the workstation's local disk, where #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
      session included (cgroup). The user's limit is 4 CPUs and about 32 GB. `uv` there is older than the project requires: use `.venv/bin/python`.
 2. Then: what the next release should contain (#127, and `get_many` if it works out).

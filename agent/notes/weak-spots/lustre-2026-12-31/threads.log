@@ -1,0 +1,97 @@
+stores written in 14 s
+get_many, 32k, cold
+  hints         108 MiB/s [105-113]  batch    10.41 ms
+  1             107 MiB/s [107-108]  batch    10.34 ms
+  2             201 MiB/s [198-203]  batch     5.51 ms
+  4             337 MiB/s [332-341]  batch     3.24 ms
+  8             379 MiB/s [372-385]  batch     2.88 ms
+  16            347 MiB/s [294-355]  batch     3.20 ms
+  4 kept        389 MiB/s [387-397]  batch     2.81 ms
+  8 kept        588 MiB/s [583-596]  batch     1.78 ms
+get_many, 256k, cold
+  hints         423 MiB/s [410-443]  batch    20.55 ms
+  1             436 MiB/s [433-472]  batch    20.55 ms
+  2             828 MiB/s [811-843]  batch     9.99 ms
+  4            1313 MiB/s [1283-1322]  batch     5.77 ms
+  8            1761 MiB/s [1725-2393]  batch     3.81 ms
+  16           1733 MiB/s [1387-1910]  batch     3.93 ms
+  4 kept       1456 MiB/s [1355-1591]  batch     5.36 ms
+  8 kept       2043 MiB/s [1576-2095]  batch     3.09 ms
+get_many, 2m, cold
+  hints        1388 MiB/s [1387-1401]  batch    50.27 ms
+  1            1400 MiB/s [1397-1456]  batch    49.26 ms
+  2            2800 MiB/s [2787-2867]  batch    24.68 ms
+  4            5207 MiB/s [4500-5266]  batch    13.72 ms
+  8            7322 MiB/s [6733-7810]  batch     8.25 ms
+  16           7607 MiB/s [6831-8953]  batch     6.78 ms
+  4 kept       5098 MiB/s [4548-5416]  batch    13.04 ms
+  8 kept       9143 MiB/s [6586-9172]  batch     7.66 ms
+get_many, 16m, cold
+  hints        3520 MiB/s [3073-3660]  batch   157.63 ms
+  1            3401 MiB/s [3045-3974]  batch   152.78 ms
+  2            7245 MiB/s [6917-7462]  batch    76.33 ms
+  4            9640 MiB/s [9362-10368]  batch    53.19 ms
+  8           10796 MiB/s [9099-10991]  batch    53.21 ms
+  16          11169 MiB/s [10573-11772]  batch    50.22 ms
+  4 kept      10961 MiB/s [10891-11044]  batch    52.23 ms
+  8 kept      10366 MiB/s [9751-11274]  batch    51.75 ms
+get_many, 32k, cached
+  hints        1595 MiB/s [1515-1658]  batch     0.73 ms
+  1             696 MiB/s [663-734]  batch     1.61 ms
+  2             562 MiB/s [543-595]  batch     2.01 ms
+  4             495 MiB/s [490-502]  batch     2.27 ms
+  8             478 MiB/s [477-485]  batch     2.36 ms
+  16            482 MiB/s [477-482]  batch     2.37 ms
+  4 kept        679 MiB/s [665-689]  batch     1.67 ms
+  8 kept        651 MiB/s [646-662]  batch     1.73 ms
+get_many, 256k, cached
+  hints        5295 MiB/s [5280-6023]  batch     1.69 ms
+  1            5174 MiB/s [5141-5223]  batch     1.73 ms
+  2            4312 MiB/s [3943-4327]  batch     2.11 ms
+  4            3632 MiB/s [3619-3680]  batch     2.47 ms
+  8            3019 MiB/s [2951-3061]  batch     2.97 ms
+  16           2865 MiB/s [2848-2937]  batch     3.11 ms
+  4 kept       5070 MiB/s [4858-5074]  batch     1.78 ms
+  8 kept       5063 MiB/s [4921-5079]  batch     1.78 ms
+MapDataset, 256k, 0 workers, cold
+  hints         452 MiB/s [450-467]
+  2             888 MiB/s [696-897]
+  4            1519 MiB/s [1310-1557]
+  8            2170 MiB/s [1519-2234]
+MapDataset, 256k, 2 workers, cold
+  hints         811 MiB/s [808-911]
+  2            1606 MiB/s [1576-1660]
+  4            2671 MiB/s [1569-2692]
+  8            1544 MiB/s [1174-3485]
+MapDataset, 256k, 8 workers, cold
+  hints        3577 MiB/s [3564-3616]
+  2            6224 MiB/s [6124-6303]
+  4            8745 MiB/s [6126-9617]
+  8            7780 MiB/s [5610-9988]
+MapDataset, 256k, 32 workers, cold
+  hints       12854 MiB/s [12223-13236]
+  2           15905 MiB/s [14114-15944]
+  4           16813 MiB/s [11234-17230]
+  8           17100 MiB/s [16086-23313]
+MapDataset, 2m, 0 workers, cold
+  hints        1448 MiB/s [1417-1484]
+  2            2860 MiB/s [2814-2976]
+  4            5027 MiB/s [4265-5191]
+  8            8582 MiB/s [8074-8823]
+MapDataset, 2m, 2 workers, cold
+  hints        2872 MiB/s [2830-2913]
+  2            5404 MiB/s [5049-5529]
+  4            9072 MiB/s [8013-9789]
+  8           14359 MiB/s [13688-15190]
+MapDataset, 2m, 8 workers, cold
+  hints       10646 MiB/s [10585-11280]
+  2           19841 MiB/s [18185-20597]
+  4           27349 MiB/s [18769-33711]
+  8           25271 MiB/s [24960-37024]
+MapDataset, 2m, 32 workers, cold
+  hints       35727 MiB/s [34823-45594]
+  2           40628 MiB/s [37918-58380]
+  4           39894 MiB/s [33090-63151]
+  8           33957 MiB/s [29901-61120]
+finished in 140 s
+exit code 0

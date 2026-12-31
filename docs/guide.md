@@ -162,8 +162,9 @@ reads only those bytes from disk:
 header = store.read(key, 0, 4096)
 ```
 
-If you need many objects, `store.get_many(keys)` gives you one after another, faster than a loop over `get` because it
-reads ahead. With `size=4096`, for example, you get only the first 4096 bytes of each.
+If you need many objects, `store.get_many(keys)` gives you one after another, faster than a loop over `get` because
+threads read the next ones ahead. It holds about 64 MiB in memory for that, which `prefetch_bytes` changes. With
+`size=4096`, for example, you get only the first 4096 bytes of each.
 
 Many libraries expect a file rather than bytes. `open` returns a read-only file object that you can pass to them. It
 supports `seek`, and reads from disk only what is asked for, so it also suits objects larger than memory:
@@ -415,7 +416,8 @@ From Python 3.14, PyTorch's workers start as fresh processes that import your co
 has to be defined at the top level of a module, not inside another function or in a notebook.
 
 If you want to use a sampler of your own, there is also `MapDataset`. It reads one object per index, which is slower for
-small objects. If your `decode` function needs only a small part of each object, pass `prefetch_bytes=0`.
+small objects. If your `decode` function needs only a small part of each object, pass `prefetch_bytes=0`. On a network
+file system with few workers, more `prefetch_threads` than the default of 4 can be faster.
 
 ### Resuming
 

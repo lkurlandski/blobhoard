@@ -425,9 +425,17 @@ def read_object(fd: int, loc: Location) -> bytes:
     Raises:
         FormatError: The data is corrupt or the shard is truncated.
     """
-    if loc.method == _zip.METHOD_STORED:
-        return pread_exact(fd, loc.data_offset, loc.size)
-    return _zstd.decompress(pread_exact(fd, loc.data_offset, loc.stored_size), loc.size)
+    return decode_object(pread_exact(fd, loc.data_offset, loc.stored_size), loc)
+
+
+def decode_object(stored: bytes, loc: Location) -> bytes:
+    """
+    The original object, from all of its stored bytes.
+
+    Raises:
+        FormatError: The data is corrupt.
+    """
+    return stored if loc.method == _zip.METHOD_STORED else _zstd.decompress(stored, loc.size)
 
 
 def seek_table(fd: int, loc: Location) -> _zstd.SeekTable:

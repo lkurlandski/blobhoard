@@ -120,3 +120,58 @@ The ideas below are a record, not a recommendation. Nothing is implemented, no b
 - Lustre from a compute node, without the head node's CPU quota.
 - Objects larger than 2 MiB, other memory limits, and numbers of threads other than 8 and 32 on Lustre.
 - A pool that stays open on the workstation. #115 measured about 6 ms per batch for threads there.
+
+### Review (2026-12-31): what the benchmark of cluster B already answers
+
+No new measurement; taken from `report.md` of job 298048 (compute node, 144 CPUs, no quota like the head node's). Cold, MiB/s.
+
+**One process:** raw files with 8 threads against `get_many`: 1812 / 355 at 256 KiB, 7828 / 1518 at 2 MiB, 17700 / 3485 at 16 MiB. So the
+factor of about 5 does not come from the head node.
+
+**Are threads redundant with `DataLoader` workers?** Only with many. No run compares `MapDataset` with and without threads, but two
+measurements of blobhoard come close: 8 processes with single reads ("random whole, 8 readers"), and the exact stream with 8 workers and 4
+threads each (one read per object, one search run).
+
+| Objects | 8 processes, single reads | 8 workers, 4 threads each |
+|---|---|---|
+| 32 KiB | 422 | 2415 |
+| 256 KiB | 2992 | 11285 |
+| 2 MiB | 11374 | 32650 |
+| 16 MiB | 21652 | 33075 |
+
+- The two harnesses agree where they can be compared: raw files without threads at 2 MiB reach 9289 with 8 readers and 8126 with 8 workers.
+- With many workers threads gain little. Raw files at 2 MiB: 26044 with 32 workers, 35622 with threads as well, 36838 with 64 workers and no
+  threads. At 256 KiB they gain nothing from 32 workers on.
+- Exact streams with 64 workers at 2 MiB: 27314, 35300 and 21403 with 2, 4 and 8 threads (single runs, so uncertain).
+
+**Decided (#129), on branch `get-many-threads`:** `prefetch_threads=4` in `get_many` and `MapDataset`, the name, default and meaning of the streams; hints stay;
+a pool per call instead of one kept by the store, if measuring shows that this is cheap enough.
+
+### Measured on a compute node (2026-12-31): 4 threads and a pool per call
+
+`weak-spots/threads.py` on an Arm node of cluster B (144 CPUs), cold, three rounds taking turns; output in
+`weak-spots/lustre-2026-12-31/threads.log`. Medians in MiB/s; "hints" is the code of 0.2.1.
+
+| `get_many`, batches of 32 | hints | 4 threads | 8 threads | 4, pool kept | 8, pool kept |
+|---|---|---|---|---|---|
+| 32 KiB | 108 | 337 | 379 | 389 | 588 |
+| 256 KiB | 423 | 1313 | 1761 | 1456 | 2043 |
+| 2 MiB | 1388 | 5207 | 7322 | 5098 | 9143 |
+| 16 MiB | 3520 | 9640 | 10796 | 10961 | 10366 |
+| 32 KiB, cached | 1595 | 495 | 478 | 679 | 651 |
+| 256 KiB, cached | 5295 | 3632 | 3019 | 5070 | 5063 |
+
+| `MapDataset` | hints | 4 threads | 8 threads |
+|---|---|---|---|
+| 256 KiB, 0 / 2 / 8 / 32 workers | 452 / 811 / 3577 / 12854 | 1519 / 2671 / 8745 / 16813 | 2170 / 1544 / 7780 / 17100 |
+| 2 MiB, 0 / 2 / 8 / 32 workers | 1448 / 2872 / 10646 / 35727 | 5027 / 9072 / 27349 / 39894 | 8582 / 14359 / 25271 / 33957 |
+
+- 4 threads are 2.7 to 3.8 times faster than hints in one process, and 2.4 to 3.5 times with 2 to 8 workers. With 32 workers the ranges
+  overlap: there threads are indeed redundant, but do no clear harm.
+- 8 threads gain another 12-41% in one process, and nothing clear with 8 or more workers. So 4 stays the default, as for streams.
+- One thread is no better than hints: the gain comes from reads in parallel.
+- Cached batches get slower: by 1.5 ms at 32 KiB and 0.8 ms at 256 KiB. More than half of that is the pool per call.
+- A kept pool of 4 gains 15% at 32 KiB cold and nothing clear at 256 KiB and 2 MiB; at 16 MiB 14%, which a cost per call does not explain.
+  With 8 threads and small objects it gains more (55% at 32 KiB). Not worth handling closing and `fork` at the default of 4.
+- The servers may have had the data in memory, since it was just written. Local disks are not measured.
+- All public tests passed on that node. (A test of Ctrl-C hung at first: background commands of a job script ignore SIGINT.)

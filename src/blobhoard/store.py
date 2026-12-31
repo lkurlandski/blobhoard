@@ -98,8 +98,9 @@ DIGEST_KEY_LENGTH = 64  # a digest in hex, the key of an object put without one
 # Bytes per hint to the kernel. Linux cuts a longer hint off at the device's read-ahead size,
 # which is 128 KiB by default.
 HINT_BLOCK = 128 << 10
-# Reads of more bytes than this get no hint: they are sequential already.
-HINT_LARGEST = 64 << 20
+# Reads of more bytes than this are not done ahead: they are sequential already, and would take
+# much memory.
+AHEAD_LARGEST = 64 << 20
 # Objects looked up ahead of the one being read at most, whatever their size.
 MAX_AHEAD = 64
 
@@ -895,7 +896,12 @@ class Store:
 
     def _read_whole(self, view: View, digest: bytes, path: str, loc: _shard.Location) -> bytes:
         shard = self._open_shard(view, path)
-        data = _shard.read_object(shard.fd, loc)
+        return self._checked(_shard.read_object(shard.fd, loc), digest, path)
+
+    def _checked(self, data: bytes, digest: bytes, path: str) -> bytes:
+        """
+        The content of a whole object, compared with its digest if the store verifies reads.
+        """
         if self._verify_reads and hashlib.sha256(data).digest() != digest:
             raise IntegrityError(f"Object {digest.hex()} in {path} does not match its digest.")
         return data
@@ -929,6 +935,7 @@ class Store:
         offset: int = 0,
         size: int | None = None,
         prefetch_bytes: int = 64 << 20,
+        prefetch_threads: int = 4,
     ) -> Iterator[bytes]:
         """
         The objects of `refs`, or the same range of each, one after another in the order given.
@@ -937,23 +944,25 @@ class Store:
         ...     print(key, len(data))
 
         Faster than one `get` or `read` after another when the data is not in memory yet: the
-        next objects are looked up ahead and announced to the kernel, which fetches them in
-        parallel. A repeated ref gives a repeated result.
+        next objects are looked up ahead and read in parallel by threads. A repeated ref gives a
+        repeated result.
 
-        Only one object at a time is held in memory; what is read ahead is in the kernel's page
-        cache. `refs` can be a generator of any length. It is consumed as reading proceeds, up to
-        64 refs ahead of the results. All objects come from the snapshot the store is at when
-        this is called.
+        Memory: about `prefetch_bytes`, plus the object in use. Objects stored in more than 64 MiB
+        are not read ahead, but when their turn comes. `refs` can be a generator of any length. It
+        is consumed as reading proceeds, up to 64 refs ahead of the results. All objects come from
+        the snapshot the store is at when this is called.
 
         Args:
             refs: Keys or digests.
             offset: Where to start in every object.
             size: Bytes to read of every object, clipped to its end (None: up to the end).
             prefetch_bytes: About how much is read ahead; the last object read ahead can exceed
-                it. 0 reads nothing ahead and takes each ref only when its turn comes.
+                it. 0 reads nothing ahead, takes each ref only when its turn comes, and holds
+                only one object at a time.
+            prefetch_threads: Reads in flight at most. More can help on network file systems.
 
         Raises:
-            ValueError: An argument is negative.
+            ValueError: An argument is negative, or `prefetch_threads` is less than 1.
             KeyError: The snapshot has no such key or object. Raised while iterating, when the
                 ref is looked up, which can be before the results of the refs in front of it.
             IntegrityError: With verify_reads, a whole object does not match its digest. Raised
@@ -963,79 +972,100 @@ class Store:
             raise ValueError(f"offset and size must be non-negative, got {offset} and {size}.")
         if prefetch_bytes < 0:
             raise ValueError(f"prefetch_bytes must be non-negative, got {prefetch_bytes}.")
-        return self._iter_many(self._view, refs, offset, size, prefetch_bytes)
+        if prefetch_threads < 1:
+            raise ValueError(f"prefetch_threads must be at least 1, got {prefetch_threads}.")
+        return self._iter_many(
+            self._view,
+            refs,
+            offset,
+            size,
+            prefetch_bytes=prefetch_bytes,
+            prefetch_threads=prefetch_threads,
+        )
 
     def _iter_many(
-        self, view: View, refs: Iterable[Ref], offset: int, size: int | None, prefetch_bytes: int
+        self,
+        view: View,
+        refs: Iterable[Ref],
+        offset: int,
+        size: int | None,
+        *,
+        prefetch_bytes: int,
+        prefetch_threads: int,
     ) -> Iterator[bytes]:
         def locate(ref: Ref) -> tuple[bytes, View, str, _shard.Location]:
             _, digest, _, path, loc = self._locate(ref, view)
             return digest, view, path, loc
 
-        # NOTE: no result is kept in a variable, which would hold it while the next one is read.
-        for digest, _, path, loc in self._read_ahead(
-            map(locate, refs), prefetch_bytes, offset, size
+        whole = size is None and not offset
+        # NOTE: no result read here is kept in a variable, which would hold it while the next one
+        # is read.
+        for digest, _, path, loc, data in self._read_ahead(
+            map(locate, refs), prefetch_bytes, prefetch_threads, offset, size
         ):
-            if size is None and not offset:
+            if not whole:
+                yield (
+                    self._read_part(view, path, loc, offset, loc.size if size is None else size)
+                    if data is None
+                    else data
+                )
+            elif data is None:
                 yield self._read_whole(view, digest, path, loc)
             else:
-                yield self._read_part(view, path, loc, offset, loc.size if size is None else size)
+                yield self._checked(_shard.decode_object(data, loc), digest, path)
 
     def _read_ahead[T](
         self,
         objects: Iterable[tuple[T, View, str, _shard.Location]],
         prefetch_bytes: int,
+        prefetch_threads: int,
         offset: int = 0,
         size: int | None = None,
-    ) -> Iterator[tuple[T, View, str, _shard.Location]]:
+    ) -> Iterator[tuple[T, View, str, _shard.Location, bytes | None]]:
         """
-        Yield `objects` unchanged, each after telling the kernel to fetch it and those after it,
-        about `prefetch_bytes` in all. The caller reads each one when it gets it.
+        Yield `objects` in order, each with its stored bytes, while threads read those after it,
+        about `prefetch_bytes` in all.
+
+        The bytes are None where the caller has to read the object itself: see `_range_ahead`,
+        and with `prefetch_bytes=0`.
 
         Args:
             objects: Anything that stands for an object, with its view, shard and location.
-            prefetch_bytes: Objects are taken ahead until this many bytes are announced.
-            offset, size: The range of each object that will be read.
+            prefetch_bytes: Objects are taken ahead until this many bytes are being read or wait
+                for their turn.
+            prefetch_threads: Reads in flight at most.
+            offset, size: The range of each object to read.
         """
         objects = iter(objects)
-        pending: deque[tuple[tuple[T, View, str, _shard.Location], int]] = deque()
+        pending: deque[tuple[tuple[T, View, str, _shard.Location], int, Future[bytes] | None]] = (
+            deque()
+        )
         ahead = 0
-        while True:
-            while not pending or (ahead < prefetch_bytes and len(pending) < MAX_AHEAD):
-                found = next(objects, None)
-                if found is None:
-                    break
-                _, view, path, loc = found
-                announced = self._announce(view, path, loc, offset, size) if prefetch_bytes else 0
-                pending.append((found, announced))
-                ahead += announced
-            if not pending:
-                return
-            found, announced = pending.popleft()
-            ahead -= announced
-            yield found
-
-    def _announce(
-        self, view: View, path: str, loc: _shard.Location, offset: int, size: int | None
-    ) -> int:
-        """
-        Tell the kernel that a range of an object will be read soon, so that it starts fetching it.
-
-        Returns:
-            The bytes announced: 0 for reads above `HINT_LARGEST`, and for a part of a
-            compressed object, whose place is known only after reading the frame table.
-        """
-        whole = size is None and not offset
-        if loc.method == _zip.METHOD_ZSTD and not whole:
-            return 0
-        stop = loc.stored_size if size is None else min(offset + size, loc.stored_size)
-        if offset >= stop or stop - offset > HINT_LARGEST:
-            return 0
-        shard = self._open_shard(view, path)
-        for start in range(offset, stop, HINT_BLOCK):
-            n = min(HINT_BLOCK, stop - start)
-            os.posix_fadvise(shard.fd, loc.data_offset + start, n, os.POSIX_FADV_WILLNEED)
-        return stop - offset
+        # The pool starts a thread only when there is a read for it.
+        pool = ThreadPoolExecutor(prefetch_threads, thread_name_prefix="blobhoard-prefetch")
+        try:
+            while True:
+                while not pending or (ahead < prefetch_bytes and len(pending) < MAX_AHEAD):
+                    found = next(objects, None)
+                    if found is None:
+                        break
+                    _, view, path, loc = found
+                    start, n = _range_ahead(loc, offset, size) if prefetch_bytes else (0, 0)
+                    future = None
+                    if n:
+                        shard = self._open_shard(view, path)
+                        _announce(shard.fd, start, n)
+                        future = pool.submit(_read_shard, shard, start, n)
+                    pending.append((found, n, future))
+                    ahead += n
+                if not pending:
+                    return
+                found, n, future = pending.popleft()
+                ahead -= n
+                yield (*found, None if future is None else future.result())
+        finally:
+            # If the caller stops early, reads that have not started are not worth waiting for.
+            pool.shutdown(cancel_futures=True)
 
     def readinto(self, ref: Ref, buffer: Buffer, /, offset: int = 0) -> int:
         """
@@ -1120,6 +1150,40 @@ class Store:
         if sha is not None and sha.digest() != digest:
             raise IntegrityError(f"Object {digest.hex()} in {path} does not match its digest.")
         return written
+
+
+def _range_ahead(loc: _shard.Location, offset: int, size: int | None) -> tuple[int, int]:
+    """
+    Where in its shard a range of an object is stored, if it should be read ahead.
+
+    Returns:
+        Position and length. The length is 0 for an empty range, for more than `AHEAD_LARGEST`
+        bytes, and for a part of a compressed object, whose place is known only after reading the
+        frame table.
+    """
+    if loc.method == _zip.METHOD_ZSTD and (offset or size is not None):
+        return 0, 0
+    stop = loc.stored_size if size is None else min(offset + size, loc.stored_size)
+    n = stop - offset
+    return (loc.data_offset + offset, n) if 0 < n <= AHEAD_LARGEST else (0, 0)
+
+
+def _announce(fd: int, start: int, size: int) -> None:
+    """
+    Tell the kernel that a range of a file will be read soon, so that it starts fetching it.
+
+    This gets reads going that still wait for a thread. Some file systems, such as Lustre, ignore
+    it, and only the threads help there.
+    """
+    for at in range(start, start + size, HINT_BLOCK):
+        os.posix_fadvise(fd, at, min(HINT_BLOCK, start + size - at), os.POSIX_FADV_WILLNEED)
+
+
+def _read_shard(shard: _shard.OpenShard, start: int, size: int) -> bytes:
+    """
+    Bytes of a shard, which stays open until they are read.
+    """
+    return _shard.pread_exact(shard.fd, start, size)
 
 
 def _preadinto(fd: int, out: memoryview, offset: int) -> None:

@@ -11,6 +11,7 @@ import collections
 import json
 import os
 import socket
+import threading
 from pathlib import Path
 from typing import Any
 from typing import cast
@@ -26,6 +27,7 @@ import blobhoard  # noqa: E402 (needs the importorskip above)
 from blobhoard import Selection  # noqa: E402 (needs the importorskip above)
 from blobhoard import Store  # noqa: E402 (needs the importorskip above)
 from blobhoard import StreamState  # noqa: E402 (needs the importorskip above)
+from blobhoard import _shard  # noqa: E402 (needs the importorskip above)
 from blobhoard.torch import MapDataset  # noqa: E402 (needs the importorskip above)
 from blobhoard.torch import StreamDataset  # noqa: E402 (needs the importorskip above)
 from loader_probes import EpochProbe  # noqa: E402 (needs the importorskip above)
@@ -574,6 +576,23 @@ def test_a_batch_is_announced_unless_prefetch_bytes_is_0(
     assert announced == 0
     with pytest.raises(ValueError, match="prefetch_bytes must be non-negative"):
         MapDataset(store, decode=content, prefetch_bytes=-1)
+    with pytest.raises(ValueError, match="prefetch_threads must be at least 1"):
+        MapDataset(store, decode=content, prefetch_threads=0)
+
+
+def test_a_batch_is_read_by_threads(store: Store, monkeypatch: pytest.MonkeyPatch):
+    readers: set[str] = set()
+    read = _shard.pread_exact
+
+    def spy(fd: int, offset: int, size: int) -> bytes:
+        readers.add(threading.current_thread().name.rsplit("_", 1)[0])
+        return read(fd, offset, size)
+
+    monkeypatch.setattr(_shard, "pread_exact", spy)
+    ds = MapDataset(store, decode=content)
+    samples = ds.__getitems__(range(8))
+    assert readers == {"blobhoard-prefetch"}
+    assert samples == [ds[i] for i in range(8)]
 
 
 class _WithIndex(MapDataset[bytes]):
