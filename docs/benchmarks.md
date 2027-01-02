@@ -11,7 +11,7 @@ settings that were fastest for it.
   faster.
 - **Random access** is as fast as with raw files or faster on Lustre, except at 128 MiB. On CephFS, raw files are
   faster below 16 MiB.
-- **Batches of random reads** are a weak spot: raw files are two to five times as fast.
+- **Batches of random reads** are a weak spot: raw files are 1.5 to 5 times as fast.
 - **Writing** is slower than with any other system.
 
 ## Shuffled Streaming

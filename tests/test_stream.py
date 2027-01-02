@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import itertools
 import json
 import multiprocessing
 import os
@@ -815,6 +816,35 @@ def test_members_read_one_by_one_are_announced_first(store: Store, monkeypatch: 
     assert calls[0][0] == "announce"
 
 
+def test_small_objects_with_gaps_between_them_are_announced(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    calls: list[tuple[str, int, int]] = []
+    read = stream_module._shard.pread_exact
+
+    def record(fd: int, offset: int, size: int, advice: int) -> None:
+        calls.append(("announce", offset, size))
+
+    def counting(fd: int, offset: int, size: int) -> bytes:
+        calls.append(("read", offset, size))
+        return read(fd, offset, size)
+
+    monkeypatch.setattr(stream_module, "GAP", 0)
+    sel = store.select("label = 0").sample(30, seed=1)
+    expected = [item.read() for item in store.stream(sel)]
+    monkeypatch.setattr(os, "posix_fadvise", record)
+    monkeypatch.setattr(stream_module._shard, "pread_exact", counting)
+    assert [item.read() for item in store.stream(sel, prefetch_threads=1)] == expected
+    # Units one after another, each with its hints first; a single read in a unit gets none.
+    units = [list(group) for _, group in itertools.groupby(calls, key=lambda call: call[0])]
+    assert any(unit[0][0] == "announce" for unit in units)
+    for hints, reads in itertools.pairwise(units):
+        if hints[0][0] == "announce":
+            announced = [call[1:] for call in hints]
+            assert len(announced) > 1
+            assert announced == [call[1:] for call in reads[: len(announced)]]
+
+
 def test_one_hint_covers_each_run_of_objects(monkeypatch: pytest.MonkeyPatch):
     hints: list[tuple[int, int]] = []
 
@@ -827,6 +857,9 @@ def test_one_hint_covers_each_run_of_objects(monkeypatch: pytest.MonkeyPatch):
     assert hints == []
     stream_module._announce(0, [100, 300 + gap, 1000 + 2 * gap], [200, 10, 5])
     assert hints == [(100, 210 + gap), (1000 + 2 * gap, 5)]  # a gap of exactly GAP is bridged
+    hints.clear()
+    stream_module._announce(0, [100, 2000 + gap], [1000, 5], 400)
+    assert hints == [(100, 400), (500, 400), (900, 200), (2000 + gap, 5)]
 
 
 def test_a_selection_of_another_snapshot_is_refused(store: Store, tmp_path: Path):

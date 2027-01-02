@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 (2027-01-02)
+
+- Streaming a small part of a store's small objects is faster, above all on network file systems: the reads between
+  which much is skipped no longer wait for one another.
+- `Store.get_many` and `MapDataset` read ahead with threads, `prefetch_threads=4` by default. On Lustre, which ignores
+  hints to read ahead, one process reads about 3 times as fast. What is read ahead, about `prefetch_bytes`, is now held
+  in the memory of the process. Batches of objects that are in memory already take about 1 ms longer.
+
 ## 0.2.1 (2026-12-29)
 
 - Fixed: with Python 3.13 and later, a store that was not closed could cause a `ResourceWarning` about an unclosed

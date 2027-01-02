@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import io
 import itertools
@@ -403,6 +404,7 @@ def test_shards_are_ordinary_zip_files(store: Store):
     offset=st.integers(0, 4 * FRAME),
     size=st.none() | st.integers(0, 4 * FRAME),
     prefetch_bytes=st.sampled_from([0, 1, 2 * FRAME, 64 * MiB]),
+    prefetch_threads=st.sampled_from([1, 4]),
 )
 def test_get_many_equals_one_read_after_another(
     objects: list[tuple[bytes, bool]],
@@ -410,6 +412,7 @@ def test_get_many_equals_one_read_after_another(
     offset: int,
     size: int | None,
     prefetch_bytes: int,
+    prefetch_threads: int,
 ):
     with tempfile.TemporaryDirectory() as tmp:
         store = blobhoard.create(Path(tmp, "s"))
@@ -421,9 +424,12 @@ def test_get_many_equals_one_read_after_another(
         for number, by_digest in picks:
             i = number % len(objects)
             refs.append(Digest.of(objects[i][0]) if by_digest else f"k{i}")
-        whole = store.get_many(refs, prefetch_bytes=prefetch_bytes)
+        many = functools.partial(
+            store.get_many, prefetch_bytes=prefetch_bytes, prefetch_threads=prefetch_threads
+        )
+        whole = many(refs)
         assert list(whole) == [store.get(ref) for ref in refs]
-        part = store.get_many(refs, offset=offset, size=size, prefetch_bytes=prefetch_bytes)
+        part = many(refs, offset=offset, size=size)
         length = 3 * FRAME if size is None else size  # no object is longer
         assert list(part) == [store.read(ref, offset, length) for ref in refs]
         store.close()
@@ -459,13 +465,15 @@ def test_get_many_raises_for_a_missing_ref_after_correct_results(
     assert len(results) == 99 if not prefetch_bytes else len(results) >= 99 - 64
 
 
-def test_get_many_refuses_negative_arguments_at_once(store: Store):
+def test_get_many_refuses_bad_arguments_at_once(store: Store):
     with pytest.raises(ValueError, match="offset and size must be non-negative"):
         store.get_many([], offset=-1)
     with pytest.raises(ValueError, match="offset and size must be non-negative"):
         store.get_many([], size=-1)
     with pytest.raises(ValueError, match="prefetch_bytes must be non-negative"):
         store.get_many([], prefetch_bytes=-1)
+    with pytest.raises(ValueError, match="prefetch_threads must be at least 1"):
+        store.get_many([], prefetch_threads=0)
 
 
 def test_get_many_checks_whole_objects_with_verify_reads(store: Store):
@@ -476,8 +484,9 @@ def test_get_many_checks_whole_objects_with_verify_reads(store: Store):
     raw[raw.index(TEXT[:64])] ^= 1
     shard.write_bytes(raw)
     checking = blobhoard.open(store.path, verify_reads=True)
-    with pytest.raises(IntegrityError):
-        list(checking.get_many(["t"]))
+    for prefetch_bytes in (0, 64 * MiB):
+        with pytest.raises(IntegrityError):
+            list(checking.get_many(["t"], prefetch_bytes=prefetch_bytes))
     assert list(checking.get_many(["t"], offset=1)) == [TEXT[1:]]  # a part cannot be checked
 
 
@@ -542,17 +551,20 @@ def test_get_many_takes_refs_as_reading_proceeds(store: Store, prefetch_bytes: i
 
 
 @pytest.mark.parametrize("compress", [False, True])
-def test_get_many_holds_one_object_at_a_time(store: Store, compress: bool):
+@pytest.mark.parametrize("ahead", [0, 4])
+def test_get_many_bounds_its_memory(store: Store, compress: bool, ahead: int):
     size = 4 * MiB
     _put_numbered(store, 24, size=size, compress=compress)
 
     def read() -> None:
-        for data in store.get_many(f"k{i}" for i in range(24)):
+        keys = (f"k{i}" for i in range(24))
+        for data in store.get_many(keys, prefetch_bytes=ahead * size):
             assert len(data) == size
             del data
 
     one = _peak(lambda: store.get("k0"))
-    assert _peak(read) < one + 1 * MiB
+    # The stored bytes of the object in use are held as well if they were read ahead.
+    assert _peak(read) < one + (ahead + 1 if ahead else 0) * size + 1 * MiB
     if not compress:
         assert one < size + 1 * MiB
 
@@ -624,7 +636,7 @@ def test_get_many_announces_compressed_objects_only_whole(store: Store, hints: l
 def test_get_many_does_not_announce_large_reads(
     store: Store, hints: list[Hint], monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setattr(store_module, "HINT_LARGEST", 5000)
+    monkeypatch.setattr(store_module, "AHEAD_LARGEST", 5000)
     contents = [os.urandom(5000), os.urandom(5001)]
     with store.writer() as w:
         for i, data in enumerate(contents):
@@ -653,6 +665,41 @@ def test_get_many_gives_no_hints_with_a_budget_of_zero(store: Store, hints: list
     contents = _put_numbered(store, 5)
     assert list(store.get_many((f"k{i}" for i in range(5)), prefetch_bytes=0)) == contents
     assert hints == []
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_get_many_has_as_many_reads_in_flight_as_threads(
+    store: Store, monkeypatch: pytest.MonkeyPatch, threads: int
+):
+    contents = _put_numbered(store, 4 * threads)
+    # Every read waits until `threads` of them are in flight, and none may be on this thread.
+    together = threading.Barrier(threads, timeout=30)
+    readers: set[int] = set()
+    read = _shard.pread_exact
+
+    def spy(fd: int, offset: int, size: int) -> bytes:
+        readers.add(threading.get_ident())
+        together.wait()
+        return read(fd, offset, size)
+
+    monkeypatch.setattr(_shard, "pread_exact", spy)
+    keys = [f"k{i}" for i in range(4 * threads)]
+    assert list(store.get_many(keys, prefetch_threads=threads)) == contents
+    assert len(readers) == threads
+    assert threading.get_ident() not in readers
+
+
+def test_get_many_raises_a_failed_read_when_its_turn_comes(store: Store):
+    contents = _put_numbered(store, 1)
+    with store.writer(shard_size=1 * MiB) as w:
+        w.put(TEXT, key="cut")
+    store.refresh()
+    _, _, _, path, loc = store._locate("cut")
+    os.truncate(Path(store.path, path), loc.data_offset + 1)
+    results = store.get_many(["k0", "cut", "k0"])
+    assert next(results) == contents[0]
+    with pytest.raises(FormatError):
+        next(results)
 
 
 ################################################################################

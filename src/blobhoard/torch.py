@@ -380,19 +380,21 @@ class MapDataset[T](Dataset[T]):
     Use it with any sampler (`DistributedSampler` and so on). Each object is one random read with
     no catalog access, which suits large objects; for higher throughput on small ones prefer
     `StreamDataset`, which reads adjacent objects with one request. When a `DataLoader` asks for
-    a whole batch, the kernel is told about its objects first, so it can fetch them in parallel.
+    a whole batch, threads read its objects in parallel.
 
     Args:
         store: The store to read.
         selection: The objects (default: every object).
         decode: Turns each `Item` into a sample; it runs in the worker.
-        prefetch_bytes: About how much of a batch each worker reads ahead, into the kernel's page
-            cache. Whole objects are read ahead, so use 0 (nothing) if `decode` reads only a
-            small part of each.
+        prefetch_bytes: About how much of a batch each worker reads ahead and holds in memory.
+            Whole objects are read ahead, so use 0 (nothing) if `decode` reads only a small part
+            of each. Objects stored in more than 64 MiB are read only when used.
+        prefetch_threads: Reads that each worker has in flight at most. More can help on network
+            file systems, above all with few workers.
 
     Raises:
-        ValueError: The selection belongs to another store or snapshot, or `prefetch_bytes` is
-            negative.
+        ValueError: The selection belongs to another store or snapshot, `prefetch_bytes` is
+            negative, or `prefetch_threads` is less than 1.
     """
 
     def __init__(
@@ -402,15 +404,19 @@ class MapDataset[T](Dataset[T]):
         *,
         decode: Callable[[Item], T],
         prefetch_bytes: int = 64 << 20,
+        prefetch_threads: int = 4,
     ) -> None:
         if prefetch_bytes < 0:
             raise ValueError(f"prefetch_bytes must be non-negative, got {prefetch_bytes}.")
+        if prefetch_threads < 1:
+            raise ValueError(f"prefetch_threads must be at least 1, got {prefetch_threads}.")
         selection = store.all() if selection is None else selection
         selection._check_store(store)
         self._store = store
         self._selection = selection
         self._decode = decode
         self._prefetch_bytes = prefetch_bytes
+        self._prefetch_threads = prefetch_threads
 
     def __len__(self) -> int:
         return len(self._selection)
@@ -434,5 +440,10 @@ class MapDataset[T](Dataset[T]):
             # A subclass changed what a sample is, and the loader calls only this method.
             return [self[index] for index in indices]
         objects = ((i, i._view, i._path, i._loc) for i in map(self._item, indices))
-        ahead = self._store._read_ahead(objects, self._prefetch_bytes)
-        return [self._decode(item) for item, *_ in ahead]
+        samples: list[T] = []
+        for item, *_, data in self._store._read_ahead(
+            objects, self._prefetch_bytes, self._prefetch_threads
+        ):
+            item._data = data  # None: `Item.read` reads it
+            samples.append(self._decode(item))
+        return samples
