@@ -15,8 +15,10 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
    - **Next: update the benchmark numbers on `dev`** (User): measure again only what changed, and keep all other results. Then update
      tables, figures and text of the two pages, and say there which results are newer. Single reads did not change, so they show whether
      the storage is comparable. Do not mix in the numbers of `threads.py`: another method. Figures need the results of both clusters.
-     - **Cluster B:** `~/blobhoard-cluster/jobs/benchmark-get-many.sh`, submitted on 2026-12-31. Random reads only, because #127 made no
-       difference on Lustre. Results: `~/blobhoard-cluster/results/get-many.jsonl`; `get-many.jsonl.finished` exists once done.
+     - **Cluster B: finished on 2026-12-31** (job 313044, 57 min, no errors, no search). Nothing is running there. `get_many` is 2.2 to 3.4
+       times as fast (`2m`: 1518 -> 5209), and the storage was comparable: cold single reads, unchanged, reach 0.92 to 1.07 of the old speeds
+       (`agent/notes/weak-spots.md`, end). Added to the copy for the other machines: `~/blobhoard-cluster/transfer/bench-data/cluster-b`
+       (`results/get-many.jsonl`, checksums renewed). The user copies it, since logging in there needs Duo.
      - **Cluster A: finished on 2026-12-31** (job 1488949, 2 h 11 min, no errors, no search). Nothing is running there. Copied to
        `bench-data/cluster-a` in the clone there (`results/get-many.jsonl`, checksums added); the workstation's clone does not have it yet.
        Random tenths are faster (`256k`: 809 -> 1698), but the storage was slower: single reads, unchanged, reach 0.72 to 0.93 of the old
@@ -24,7 +26,7 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
        (`agent/notes/weak-spots.md`, end).
      - **Open, for the user:** which `get_many` numbers the pages show for CephFS. Proposal: keep the old ones and say that
        threads made no difference there; take only the new random tenths.
-     - **Then:** needs cluster B's `get-many.jsonl`, since the figures show both clusters.
+     - **Then:** update the pages where the results of both clusters are, since the figures show both. Cluster A's are not on cluster B.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
    - Not measured: local disks. On the workstation #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the

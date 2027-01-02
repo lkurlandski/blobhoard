@@ -193,3 +193,19 @@ to be loaded together; speeds of the new file alone are misleading.
   `weak-spots/cephfs-2027-01-02/turns.log`. Median of the ratios to hints per round: 4 threads 1.00 / 1.10 / 1.08 / 1.01 at 32 KiB / 256 KiB / 2 MiB /
   16 MiB, 8 threads 1.05 / 1.10 / 1.01 / 0.91. All ranges overlap. So on CephFS threads neither help nor harm clearly.
 - It ran on a shared node without a memory limit, on stores that had just been written.
+
+### Cluster B (Lustre): measured again with 0.3.0 (job 313044, 2026-12-31)
+
+New against old (job 298048) in MiB/s, medians of 5, loaded together as for cluster A.
+
+| | 32 KiB | 256 KiB | 2 MiB | 16 MiB | Mixed |
+|---|---|---|---|---|---|
+| `get_many` (#129) | 45 -> 100 | 355 -> 919 | 1518 -> 5209 | 3485 -> 8276 | 1603 -> 4498 |
+| Raw files, the fastest way (old run) | 243 | 1812 | 7828 | 17700 | 6681 |
+| Single reads, 1 process (code unchanged), new/old | 1.03 | 0.92 | 0.94 | 1.06 | 0.95 |
+| Single reads, 8 processes (code unchanged), new/old | 1.01 | 0.92 | 0.96 | 1.07 | 0.92 |
+
+- The storage was comparable, so the `get_many` row can be used: 2.2 to 3.4 times as fast, and no ranges overlap.
+- Raw files are still 1.5 to 2.4 times as fast, before 4.2 to 5.4 times.
+- Cached single reads: 0.98 at 32 KiB, but 0.83 at 2 MiB (11618 -> 9658), and there the ranges do not overlap. Cause not known.
+- 3 of the 85 measurements were still disturbed when repeated.
