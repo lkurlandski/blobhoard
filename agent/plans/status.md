@@ -12,21 +12,13 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
 
 1. **Threads in `get_many` and `MapDataset` (#129)**: finished and merged into `dev` (User, 2026-12-31); measured on cluster B
    (`agent/notes/weak-spots.md`, last section). All public tests passed on a compute node; of the guard only the scan was run.
-   - **Next: update the benchmark numbers on `dev`** (User): measure again only what changed, and keep all other results. Then update
-     tables, figures and text of the two pages, and say there which results are newer. Single reads did not change, so they show whether
-     the storage is comparable. Do not mix in the numbers of `threads.py`: another method. Figures need the results of both clusters.
-     - **Cluster B: finished on 2026-12-31** (job 313044, 57 min, no errors, no search). Nothing is running there. `get_many` is 2.2 to 3.4
-       times as fast (`2m`: 1518 -> 5209), and the storage was comparable: cold single reads, unchanged, reach 0.92 to 1.07 of the old speeds
-       (`agent/notes/weak-spots.md`, end). Added to the copy for the other machines: `~/blobhoard-cluster/transfer/bench-data/cluster-b`
-       (`results/get-many.jsonl`, checksums renewed). The user copies it, since logging in there needs Duo.
-     - **Cluster A: finished on 2026-12-31** (job 1488949, 2 h 11 min, no errors, no search). Nothing is running there. Copied to
-       `bench-data/cluster-a` in the clone there (`results/get-many.jsonl`, checksums added); the workstation's clone does not have it yet.
-       Random tenths are faster (`256k`: 809 -> 1698), but the storage was slower: single reads, unchanged, reach 0.72 to 0.93 of the old
-       speeds. So the lower `get_many` (`2m`: 630 -> 408) is not a regression: in turns, hints and threads are equally fast there
-       (`agent/notes/weak-spots.md`, end).
-     - **Open, for the user:** which `get_many` numbers the pages show for CephFS. Proposal: keep the old ones and say that
-       threads made no difference there; take only the new random tenths.
-     - **Then:** update the pages where the results of both clusters are, since the figures show both. Cluster A's are not on cluster B.
+   - **The benchmark numbers on `dev` are updated** (2027-01-02), with only what changed: 32 objects per call on Lustre (`2m`: 1518 -> 5209) and random
+     tenths of `32k`, `256k` and `mixed` on CephFS. The page keeps the old `get_many` numbers of CephFS (User): the storage was slower in the new run, and in turns
+     hints and threads are equally fast there (`agent/notes/weak-spots.md`, the last two sections). The pages need no such explanations, only accurate numbers (User).
+     - To make tables and figures, give `report.py` and `figures.py` also `results/get-many-published.jsonl` of each cluster, after `benchmark-2.jsonl`
+       (`bench-data/`, on cluster A; not on the workstation yet). It holds only the lines that are used of `get-many.jsonl`.
+     - **Next:** the release of 0.3.0 (#130), with the user's approval. #129 wants local disks measured before a release, but that is postponed
+       (step 2): ask the user.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
    - Not measured: local disks. On the workstation #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the

@@ -63,7 +63,7 @@ cell was not measured.
 
 | System | 32 KiB | 256 KiB | 2 MiB | 16 MiB | Mixed |
 | --- | --- | --- | --- | --- | --- |
-| blobhoard | 45 | 355 | 1,520 | 3,480 | 1,600 |
+| blobhoard | 100 | 919 | 5,210 | 8,280 | 4,500 |
 | Raw files | **243** | **1,810** | **7,830** | **17,700** | **6,680** |
 | WebDataset | 56 | 162 | 548 | 1,620 | 692 |
 | LMDB | 190 | 586 | 699 | 770 | 610 |
@@ -104,7 +104,7 @@ cell was not measured.
 
 | System | 32 KiB | 256 KiB | 2 MiB | 16 MiB | 128 MiB | Mixed |
 | --- | --- | --- | --- | --- | --- | --- |
-| blobhoard | **770** | 809 | 5,340 | **10,700** | **11,500** | 6,170 |
+| blobhoard | **1,020** | 1,700 | 5,340 | **10,700** | **11,500** | 6,300 |
 | Raw files | 333 | **3,450** | **11,100** | **11,900** | **14,000** | **9,340** |
 | WebDataset | **826** | 1,310 | 1,330 | 1,220 | 1,180 | 1,380 |
 | LMDB | 160 | 994 | 5,020 | 8,880 | 7,340 | 4,250 |
@@ -224,15 +224,17 @@ each system, for each dataset. The results are from separate runs with these set
 | Linux | 6.8 | 6.18 |
 | SQLite | 3.45.1 | 3.55.0 |
 
-Both ran blobhoard 0.2.0, PyTorch 2.15, webdataset 1.0.2, wids 0.1.11, mosaicml-streaming 0.13.0, h5py 3.16.0 and
-lmdb 3.0.0. Each run had one node to itself and 64 GB of memory, page cache included, so no dataset fits in memory.
+Both ran PyTorch 2.15, webdataset 1.0.2, wids 0.1.11, mosaicml-streaming 0.13.0, h5py 3.16.0, lmdb 3.0.0 and
+blobhoard 0.2.0. Two sets of results are from blobhoard 0.3.0: 32 objects per call on Lustre, and random tenths of the
+32 KiB, 256 KiB and mixed datasets on CephFS. Each run had one node to itself and 64 GB of memory, page cache
+included, so no dataset fits in memory.
 
 ### Limitations
 
 - **Cached metadata favours raw files.** The page cache was emptied before cold reads, but dropping cached file
   metadata needs root.
 - **The storage is shared** with other users. A measurement was repeated once if the storage was more than 25% slower
-  than usual just before or after it. Still slow when repeated were 107 of 1,897 measurements on Lustre and 8 of 1,897
+  than usual just before or after it. Still slow when repeated were 108 of 1,897 measurements on Lustre and 9 of 1,897
   on CephFS. They are included. Without them, 5 of 264 medians on Lustre change by more than 5%,
   and none on CephFS. The largest change is `blobhoard` streaming a random tenth at 2 MiB on Lustre: 12,900 instead
   of 19,200.
