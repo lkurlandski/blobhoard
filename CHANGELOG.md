@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2027-01-02)
 
 - Streaming a small part of a store's small objects is faster, above all on network file systems: the reads between
   which much is skipped no longer wait for one another.

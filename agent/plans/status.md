@@ -17,8 +17,8 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
      hints and threads are equally fast there (`agent/notes/weak-spots.md`, the last two sections). The pages need no such explanations, only accurate numbers (User).
      - To make tables and figures, give `report.py` and `figures.py` also `results/get-many-published.jsonl` of each cluster, after `benchmark-2.jsonl`
        (`bench-data/`, on cluster A; not on the workstation yet). It holds only the lines that are used of `get-many.jsonl`.
-     - **Next:** the release of 0.3.0 (#130), with the user's approval. #129 wants local disks measured before a release, but that is postponed
-       (step 2): ask the user.
+     - **Next:** the release of 0.3.0 (#130), without measuring local disks first (#131). `dev` is prepared. Left: `publish.py --version 0.3.0`, a look at
+       the commit, and the push of `main` and the tag, both only with the user's approval.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
    - Not measured: local disks. On the workstation #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
