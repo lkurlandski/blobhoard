@@ -17,11 +17,14 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
      the storage is comparable. Do not mix in the numbers of `threads.py`: another method. Figures need the results of both clusters.
      - **Cluster B:** `~/blobhoard-cluster/jobs/benchmark-get-many.sh`, submitted on 2026-12-31. Random reads only, because #127 made no
        difference on Lustre. Results: `~/blobhoard-cluster/results/get-many.jsonl`; `get-many.jsonl.finished` exists once done.
-     - **Cluster A:** job 1488949, submitted on 2026-12-31 (steps 1 to 3 of "Cluster A" below are done; step 4 is left). Script:
-       `~/blobhoard-cluster/7-get-many.sh`; results: `~/blobhoard-cluster/get-many.jsonl`; `get-many.finished` exists once done, else look at
-       `bh-get-many-1488949.log`. A trial at 1% had no errors, and a dry run showed 100 measurements and no search.
-       Until it has ended: no uncommitted change in the clone there, and no change to `src/`, `benchmarks/`, `pyproject.toml` or `uv.lock` (it
-       refuses to start). Submitted again, it continues where it stopped. The environments on `/scratch` there are wiped on 2027-01-05.
+     - **Cluster A: finished on 2026-12-31** (job 1488949, 2 h 11 min, no errors, no search). Nothing is running there. Copied to
+       `bench-data/cluster-a` in the clone there (`results/get-many.jsonl`, checksums added); the workstation's clone does not have it yet.
+       Random tenths are faster (`256k`: 809 -> 1698), but the storage was slower: single reads, unchanged, reach 0.72 to 0.93 of the old
+       speeds. So the lower `get_many` (`2m`: 630 -> 408) is not a regression: in turns, hints and threads are equally fast there
+       (`agent/notes/weak-spots.md`, end).
+     - **Open, for the user:** which `get_many` numbers the pages show for CephFS. Proposal: keep the old ones and say that
+       threads made no difference there; take only the new random tenths.
+     - **Then:** needs cluster B's `get-many.jsonl`, since the figures show both clusters.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
    - Not measured: local disks. On the workstation #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
@@ -29,7 +32,7 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
 2. **The benchmark on the workstation and the server**: postponed (User, 2026-12-31), the shared server is too busy; wait until the user
    has another system online. The pages say nothing about local disks until then.
 
-**Cluster A: measuring `get_many` (#129) and random tenths of small objects (#127) again**
+**Cluster A: measuring `get_many` (#129) and random tenths of small objects (#127) again** (done, a record)
 
 Pull `dev`, and run in a job like the one of the last benchmark (one node to itself, 64 GB, requeue; its script is in `bench-data/cluster-a`).
 `<old>` is the result file of job 1484901, `<new>` a new file in the home directory, `<main>` and `<mds>` the environments.

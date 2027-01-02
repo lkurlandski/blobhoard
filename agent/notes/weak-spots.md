@@ -175,3 +175,21 @@ a pool per call instead of one kept by the store, if measuring shows that this i
   With 8 threads and small objects it gains more (55% at 32 KiB). Not worth handling closing and `fork` at the default of 4.
 - The servers may have had the data in memory, since it was just written. Local disks are not measured.
 - All public tests passed on that node. (A test of Ctrl-C hung at first: background commands of a job script ignore SIGINT.)
+
+### Cluster A (CephFS): measured again with 0.3.0 (job 1488949, 2026-12-31), and hints against threads (2027-01-02)
+
+New against old (job 1484901) in MiB/s, medians of 5. Random reads are compared over the objects that all systems read, so old and new have
+to be loaded together; speeds of the new file alone are misleading.
+
+| | 32 KiB | 256 KiB | 2 MiB | 16 MiB | Mixed |
+|---|---|---|---|---|---|
+| Random tenth (#127) | 770 -> 1019 | 809 -> 1698 | | | 6171 -> 6298 |
+| `get_many` (#129) | 3.2 -> 2.5 | 57 -> 45 | 630 -> 408 | 1194 -> 863 | 486 -> 383 |
+| Single reads, 1 process (code unchanged), new/old | 0.85 | 0.85 | 0.88 | 0.72 | 0.90 |
+| Single reads, 8 processes (code unchanged), new/old | 0.89 | 0.88 | 0.93 | 0.80 | 0.87 |
+
+- The storage was slower than in the old run, so the two `get_many` rows are not comparable. The random tenths gained in spite of it.
+- `weak-spots/turns.py` therefore compared hints (0.2.1) with threads in turns, 8 rounds, no object read twice; output in
+  `weak-spots/cephfs-2027-01-02/turns.log`. Median of the ratios to hints per round: 4 threads 1.00 / 1.10 / 1.08 / 1.01 at 32 KiB / 256 KiB / 2 MiB /
+  16 MiB, 8 threads 1.05 / 1.10 / 1.01 / 0.91. All ranges overlap. So on CephFS threads neither help nor harm clearly.
+- It ran on a shared node without a memory limit, on stores that had just been written.

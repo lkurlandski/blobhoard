@@ -1,0 +1,19 @@
+blobhoard /home/lk3591/Documents/code/blobhoard/src/blobhoard/__init__.py
+written in 57 s
+32k   hints      32.7 MiB/s [10.3-54.1]  median of ratios to hints 1.00
+32k   4          37.0 MiB/s [22.3-58.7]  median of ratios to hints 1.00
+32k   8          36.1 MiB/s [22.1-54.9]  median of ratios to hints 1.05
+32k   single     18.8 MiB/s [4.2-24.2]  median of ratios to hints 0.44
+256k  hints      63.1 MiB/s [42.4-76.2]  median of ratios to hints 1.00
+256k  4          69.9 MiB/s [53.6-87.1]  median of ratios to hints 1.10
+256k  8          73.3 MiB/s [66.0-85.4]  median of ratios to hints 1.10
+256k  single      9.9 MiB/s [8.5-11.3]  median of ratios to hints 0.15
+2m    hints     391.8 MiB/s [286.7-449.1]  median of ratios to hints 1.00
+2m    4         425.5 MiB/s [348.1-488.6]  median of ratios to hints 1.08
+2m    8         368.5 MiB/s [259.2-499.5]  median of ratios to hints 1.01
+2m    single     50.4 MiB/s [37.9-59.9]  median of ratios to hints 0.13
+16m   hints     691.4 MiB/s [504.5-906.4]  median of ratios to hints 1.00
+16m   4         590.1 MiB/s [420.4-841.4]  median of ratios to hints 1.01
+16m   8         662.4 MiB/s [505.7-753.4]  median of ratios to hints 0.91
+16m   single    259.2 MiB/s [189.4-294.5]  median of ratios to hints 0.35
+finished in 304 s
