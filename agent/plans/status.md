@@ -1,14 +1,17 @@
 # Status
 
+**0.3.0 is released (2027-01-02)**, built from dev at 165a653: on PyPI, tag `v0.3.0`, GitHub release, site published; an installation from
+PyPI was tested on Python 3.12 to 3.14. Threads on local disks are not measured (#131).
+
 **0.2.1 is released (2026-12-29)**, built from dev at 945e289: on PyPI, tag `v0.2.1`, site published; an installation from PyPI
 was tested on Python 3.12 to 3.14. It fixes two bugs in `_catalog.py` (see `CHANGELOG.md`) and brings the README's figure with the
 results of cluster B (#124). Between releases, `publish.py --update` brings changes of the documentation to `main` (#125).
 The two benchmark pages show the results of clusters A and B (#126), made with `report.py` and `figures.py`; published on `main` on
 2026-12-31 (5f7b755), without a release. The workstation's old results are gone from them until it is measured again.
 
-## Start here (handoff of 2026-12-31)
+## Start here (handoff of 2027-01-02)
 
-**If the user just says "Continue": do step 1.**
+**Step 1 is done. Step 2 waits for a machine, so ask the user what is next.**
 
 1. **Threads in `get_many` and `MapDataset` (#129)**: finished and merged into `dev` (User, 2026-12-31); measured on cluster B
    (`agent/notes/weak-spots.md`, last section). All public tests passed on a compute node; of the guard only the scan was run.
@@ -17,8 +20,7 @@ The two benchmark pages show the results of clusters A and B (#126), made with `
      hints and threads are equally fast there (`agent/notes/weak-spots.md`, the last two sections). The pages need no such explanations, only accurate numbers (User).
      - To make tables and figures, give `report.py` and `figures.py` also `results/get-many-published.jsonl` of each cluster, after `benchmark-2.jsonl`
        (`bench-data/`, on cluster A; not on the workstation yet). It holds only the lines that are used of `get-many.jsonl`.
-     - **Next:** the release of 0.3.0 (#130), without measuring local disks first (#131). `dev` is prepared. Left: `publish.py --version 0.3.0`, a look at
-       the commit, and the push of `main` and the tag, both only with the user's approval.
+     - Released with 0.3.0. Nothing is left here except local disks, once the workstation can be used.
    - The job script is `~/blobhoard-cluster/jobs/threads.sh` (not in git: account and paths).
    - Not measured: local disks. On the workstation #115 found threads slow for small objects.
    - Nothing intense on the head node: no test suite, no guard, no benchmark. The account has 2 CPUs and 8 GB there, page cache and the
